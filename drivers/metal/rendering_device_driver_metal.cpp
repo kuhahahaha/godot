@@ -2476,75 +2476,87 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 		archive_disk_write_disabled.store(true, std::memory_order_release);
 		return;
 	}
+	MutexLock disk_flush_lock(archive_disk_flush_mutex);
 	std::unique_lock<std::shared_mutex> serialize_lock(archive_serialize_mutex);
 	++archive_serialize_calls;
-	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-	DirAccess::make_dir_recursive_absolute(p_cache_path.get_base_dir());
-	String tmp_path = p_cache_path + ".tmp";
-	CharString tmp_utf8 = tmp_path.utf8();
-	NS::String *ns_tmp = NS::String::string(tmp_utf8.get_data(), NS::UTF8StringEncoding);
-	NS::URL *target = NS::URL::fileURLWithPath(ns_tmp);
-	NS::Error *error = nullptr;
-	if (p_archive->serializeToURL(target, &error)) {
-		if (enforce_cap) {
-			const int64_t serialized_size = FileAccess::get_size(tmp_path);
-			if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > archive_max_bytes) {
-				WARN_PRINT(vformat("Metal binary archive serialize skipped ('%s' is %.1f MiB, exceeds %s MiB cap); disabling further disk writes for this session.",
-						p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes / (1024ull * 1024ull))));
-				archive_disk_write_disabled.store(true, std::memory_order_release);
-				DirAccess::remove_absolute(tmp_path);
-				if (FileAccess::exists(p_cache_path)) {
-					const int64_t existing_size = FileAccess::get_size(p_cache_path);
-					if (existing_size >= 0 && static_cast<uint64_t>(existing_size) > archive_max_bytes) {
-						DirAccess::remove_absolute(p_cache_path);
+	{
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		DirAccess::make_dir_recursive_absolute(p_cache_path.get_base_dir());
+		String tmp_path = p_cache_path + ".tmp";
+		CharString tmp_utf8 = tmp_path.utf8();
+		NS::String *ns_tmp = NS::String::string(tmp_utf8.get_data(), NS::UTF8StringEncoding);
+		NS::URL *target = NS::URL::fileURLWithPath(ns_tmp);
+		NS::Error *error = nullptr;
+		if (p_archive->serializeToURL(target, &error)) {
+			if (enforce_cap) {
+				const int64_t serialized_size = FileAccess::get_size(tmp_path);
+				if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > archive_max_bytes) {
+					WARN_PRINT(vformat("Metal binary archive serialize skipped ('%s' is %.1f MiB, exceeds %s MiB cap); disabling further disk writes for this session.",
+							p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes / (1024ull * 1024ull))));
+					archive_disk_write_disabled.store(true, std::memory_order_release);
+					DirAccess::remove_absolute(tmp_path);
+					if (FileAccess::exists(p_cache_path)) {
+						const int64_t existing_size = FileAccess::get_size(p_cache_path);
+						if (existing_size >= 0 && static_cast<uint64_t>(existing_size) > archive_max_bytes) {
+							DirAccess::remove_absolute(p_cache_path);
+						}
 					}
+					return;
 				}
-				return;
 			}
+			DirAccess::rename_absolute(tmp_path, p_cache_path);
+		} else {
+			if (error != nullptr) {
+				print_verbose(String("Metal binary archive serialize skipped: ") + error->localizedDescription()->utf8String());
+			}
+			DirAccess::remove_absolute(tmp_path);
 		}
-		DirAccess::rename_absolute(tmp_path, p_cache_path);
-	} else {
-		if (error != nullptr) {
-			print_verbose(String("Metal binary archive serialize skipped: ") + error->localizedDescription()->utf8String());
-		}
-		DirAccess::remove_absolute(tmp_path);
 	}
+#ifdef __APPLE__
+	_apple_malloc_pressure_relief_all_zones();
+#endif
 }
 
 void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path) {
 	if (!p_archive || p_cache_path.is_empty() || compute_archive_disk_write_disabled.load(std::memory_order_acquire)) {
 		return;
 	}
+	MutexLock disk_flush_lock(archive_disk_flush_mutex);
 	std::unique_lock<std::shared_mutex> serialize_lock(compute_archive_serialize_mutex);
-	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-	DirAccess::make_dir_recursive_absolute(p_cache_path.get_base_dir());
-	String tmp_path = p_cache_path + ".tmp";
-	CharString tmp_utf8 = tmp_path.utf8();
-	NS::String *ns_tmp = NS::String::string(tmp_utf8.get_data(), NS::UTF8StringEncoding);
-	NS::URL *target = NS::URL::fileURLWithPath(ns_tmp);
-	NS::Error *error = nullptr;
-	if (p_archive->serializeToURL(target, &error)) {
-		const int64_t serialized_size = FileAccess::get_size(tmp_path);
-		if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > COMPUTE_ARCHIVE_MAX_DISK_BYTES) {
-			WARN_PRINT(vformat("Metal compute binary archive serialize skipped ('%s' is %.1f MiB, exceeds %s MiB cap); disabling further disk writes for this session.",
-					p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(COMPUTE_ARCHIVE_MAX_DISK_BYTES / (1024ull * 1024ull))));
-			compute_archive_disk_write_disabled.store(true, std::memory_order_release);
-			DirAccess::remove_absolute(tmp_path);
-			if (FileAccess::exists(p_cache_path)) {
-				const int64_t existing_size = FileAccess::get_size(p_cache_path);
-				if (existing_size >= 0 && static_cast<uint64_t>(existing_size) > COMPUTE_ARCHIVE_MAX_DISK_BYTES) {
-					DirAccess::remove_absolute(p_cache_path);
+	{
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		DirAccess::make_dir_recursive_absolute(p_cache_path.get_base_dir());
+		String tmp_path = p_cache_path + ".tmp";
+		CharString tmp_utf8 = tmp_path.utf8();
+		NS::String *ns_tmp = NS::String::string(tmp_utf8.get_data(), NS::UTF8StringEncoding);
+		NS::URL *target = NS::URL::fileURLWithPath(ns_tmp);
+		NS::Error *error = nullptr;
+		if (p_archive->serializeToURL(target, &error)) {
+			const int64_t serialized_size = FileAccess::get_size(tmp_path);
+			if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > COMPUTE_ARCHIVE_MAX_DISK_BYTES) {
+				WARN_PRINT(vformat("Metal compute binary archive serialize skipped ('%s' is %.1f MiB, exceeds %s MiB cap); disabling further disk writes for this session.",
+						p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(COMPUTE_ARCHIVE_MAX_DISK_BYTES / (1024ull * 1024ull))));
+				compute_archive_disk_write_disabled.store(true, std::memory_order_release);
+				DirAccess::remove_absolute(tmp_path);
+				if (FileAccess::exists(p_cache_path)) {
+					const int64_t existing_size = FileAccess::get_size(p_cache_path);
+					if (existing_size >= 0 && static_cast<uint64_t>(existing_size) > COMPUTE_ARCHIVE_MAX_DISK_BYTES) {
+						DirAccess::remove_absolute(p_cache_path);
+					}
 				}
+				return;
 			}
-			return;
+			DirAccess::rename_absolute(tmp_path, p_cache_path);
+		} else {
+			if (error != nullptr) {
+				print_verbose(String("Metal compute binary archive serialize skipped: ") + error->localizedDescription()->utf8String());
+			}
+			DirAccess::remove_absolute(tmp_path);
 		}
-		DirAccess::rename_absolute(tmp_path, p_cache_path);
-	} else {
-		if (error != nullptr) {
-			print_verbose(String("Metal compute binary archive serialize skipped: ") + error->localizedDescription()->utf8String());
-		}
-		DirAccess::remove_absolute(tmp_path);
 	}
+#ifdef __APPLE__
+	_apple_malloc_pressure_relief_all_zones();
+#endif
 }
 
 void RenderingDeviceDriverMetal::_flush_compute_archive_task_func(void *p_userdata) {
