@@ -397,9 +397,11 @@ Error ParticlesStorage::_production_output_preparation_finish_row_locked(Externa
 		}
 		material[material_count++] = physical;
 	}
-	// The generated geometry roots share slot-owned allocations with the
-	// writer's SSBO sets. The draw group borrows only its VA/IA dependencies.
-	const auto geometry_disposal_mode = row.owner->slots[row.owner_slot].generated_indexed_mesh.is_valid() ?
+	// Generated indexed144 geometry shares slot-owned SSBOs, and Instance192 meshes
+	// share MeshStorage's global mesh_default_rd_buffers[] with unrelated scene meshes.
+	// In both cases the draw group borrows only its own VA/IA dependency closure.
+	const auto geometry_disposal_mode = (row.owner->slots[row.owner_slot].generated_indexed_mesh.is_valid() ||
+			row.owner->config.profile == ExternalOutputConfig::INSTANCE_192) ?
 			RD::NativeClosureMode::DEPENDENCIES : RD::NativeClosureMode::BIDIRECTIONAL;
 	const auto material_disposal_mode = (row.owner->config.profile == ExternalOutputConfig::INSTANCE_192 || row.owner->config.profile == ExternalOutputConfig::INDEXED_144) ?
 			RD::NativeClosureMode::MATERIAL_DISPOSAL :
