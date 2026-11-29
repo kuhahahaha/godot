@@ -486,7 +486,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_request_requirements_inter
 			}
 		}
 		uint32_t occupied_uses = 0;
-		for (uint32_t r_idx = 0; r_idx < pool.requests; ++r_idx) {
+		for (uint32_t r_idx : attachment->active_request_slots) {
 			const auto &live_req = attachment->requests[r_idx];
 			if (live_req.serial) {
 				occupied_uses += live_req.capacity.resource_uses;
@@ -524,18 +524,39 @@ GDExtensionDeviceSessionResultV1 Registry::production_request_requirements_inter
 		}
 		capacity.resource_uses += projected[i].required_output_use_cells;
 	}
+	bool uploads_sorted = true;
+	for (uint32_t j = 1; j < upload_count; ++j) {
+		if (uploads[j].action_ordinal < uploads[j - 1].action_ordinal) {
+			uploads_sorted = false;
+			break;
+		}
+	}
+	uint32_t upload_cursor = 0;
 	uint64_t upload_bytes = 0;
 	for (uint32_t i = 0; i < action_count; ++i) {
 		const auto &action = actions[i];
 		uint32_t graphs = 1;
 		if (action.action_kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
 			const GDExtensionProductionUploadV2 *upload = nullptr;
-			for (uint32_t j = 0; j < upload_count; ++j) {
-				if (uploads[j].action_ordinal == i) {
+			if (uploads_sorted) {
+				while (upload_cursor < upload_count && uploads[upload_cursor].action_ordinal < i) {
+					++upload_cursor;
+				}
+				while (upload_cursor < upload_count && uploads[upload_cursor].action_ordinal == i) {
 					if (upload) {
 						return result(ERR_INVALID_DATA);
 					}
-					upload = &uploads[j];
+					upload = &uploads[upload_cursor];
+					++upload_cursor;
+				}
+			} else {
+				for (uint32_t j = 0; j < upload_count; ++j) {
+					if (uploads[j].action_ordinal == i) {
+						if (upload) {
+							return result(ERR_INVALID_DATA);
+						}
+						upload = &uploads[j];
+					}
 				}
 			}
 			if (!upload || !production_dto_valid(*upload) || upload->reserved || upload->source_recipe_reserved || upload->canonical_suboperation != action.canonical_suboperation || upload->source_recipe_substep != action.source_recipe_substep || upload->destination_slot >= resource_count || resources[upload->destination_slot].resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || !range(upload->destination_offset, upload->bytes, resources[upload->destination_slot].physical_bytes) || upload->bytes > payload_bytes - upload_bytes) {
@@ -755,6 +776,27 @@ struct ProductionRequestLoc {
 struct ProductionSerialIndex {
 	HashMap<uint64_t, uint32_t> attachment_slot_by_serial;
 	HashMap<uint64_t, ProductionRequestLoc> request_loc_by_serial;
+	LocalVector<uint32_t> active_attachment_slots;
+	void track_attachment_slot(uint32_t p_slot) {
+		for (uint32_t i = 0; i < active_attachment_slots.size(); ++i) {
+			if (active_attachment_slots[i] == p_slot) {
+				return;
+			}
+			if (active_attachment_slots[i] > p_slot) {
+				active_attachment_slots.insert(i, p_slot);
+				return;
+			}
+		}
+		active_attachment_slots.push_back(p_slot);
+	}
+	void untrack_attachment_slot(uint32_t p_slot) {
+		for (uint32_t i = 0; i < active_attachment_slots.size(); ++i) {
+			if (active_attachment_slots[i] == p_slot) {
+				active_attachment_slots.remove_at(i);
+				return;
+			}
+		}
+	}
 };
 
 static HashMap<const Registry *, ProductionSerialIndex> &production_non_singleton_serial_indices() {
@@ -783,7 +825,7 @@ static void production_serial_index_prune_if_empty(const Registry &p_registry) {
 	}
 	auto &map = production_non_singleton_serial_indices();
 	if (ProductionSerialIndex *idx = map.getptr(&p_registry)) {
-		if (idx->attachment_slot_by_serial.is_empty() && idx->request_loc_by_serial.is_empty()) {
+		if (idx->attachment_slot_by_serial.is_empty() && idx->request_loc_by_serial.is_empty() && idx->active_attachment_slots.is_empty()) {
 			map.erase(&p_registry);
 		}
 	}
@@ -807,6 +849,47 @@ uint32_t production_serial_index_attachment_count(const Registry &p_registry) {
 uint32_t production_serial_index_request_count(const Registry &p_registry) {
 	const ProductionSerialIndex *idx = production_serial_index_find(p_registry);
 	return idx ? idx->request_loc_by_serial.size() : 0u;
+}
+
+const LocalVector<uint32_t> *production_active_attachment_slots(const Registry &p_registry) {
+	const ProductionSerialIndex *idx = production_serial_index_find(p_registry);
+	return (idx && !idx->active_attachment_slots.is_empty()) ? &idx->active_attachment_slots : nullptr;
+}
+
+bool production_serial_index_lookup_attachment_slot(const Registry &p_registry, uint64_t p_serial, uint32_t &r_slot) {
+	r_slot = UINT32_MAX;
+	if (!p_serial) {
+		return false;
+	}
+	const ProductionSerialIndex *idx = production_serial_index_find(p_registry);
+	if (!idx) {
+		return false;
+	}
+	const uint32_t *slot = idx->attachment_slot_by_serial.getptr(p_serial);
+	if (!slot) {
+		return false;
+	}
+	r_slot = *slot;
+	return true;
+}
+
+bool production_serial_index_lookup_request(const Registry &p_registry, uint64_t p_serial, uint32_t &r_attachment_slot, uint32_t &r_request_index) {
+	r_attachment_slot = UINT32_MAX;
+	r_request_index = UINT32_MAX;
+	if (!p_serial) {
+		return false;
+	}
+	const ProductionSerialIndex *idx = production_serial_index_find(p_registry);
+	if (!idx) {
+		return false;
+	}
+	const ProductionRequestLoc *loc = idx->request_loc_by_serial.getptr(p_serial);
+	if (!loc) {
+		return false;
+	}
+	r_attachment_slot = loc->attachment_slot;
+	r_request_index = loc->request_index;
+	return true;
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_accept(const GDExtensionDeviceExitAbi *a, GDExtensionDeviceExitSceneReadyContextRef frame, GDExtensionProducerRegistrationRefV1 producer, GDExtensionDeviceRegistryContextRef context, GDExtensionOriginalDeviceSessionRef session, GDExtensionDeviceExitLibraryCodeHoldRef code, const GDExtensionProductionMetadataQuoteV1 *input, GDExtensionProductionAttachmentRefV1 *out, GDExtensionProductionInstallationReportV1 *report) {
@@ -934,7 +1017,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_accept(const GDExtensionDe
 	record.last_attachment_serial = attachment->serial;
 	attachment->registry_slot = slot;
 	production_attachments[slot] = attachment;
-	production_serial_index_for(*this).attachment_slot_by_serial[attachment->serial] = slot;
+	ProductionSerialIndex &serial_index = production_serial_index_for(*this);
+	serial_index.attachment_slot_by_serial[attachment->serial] = slot;
+	serial_index.track_attachment_slot(slot);
 	*out = { instance, attachment->serial };
 	*report = { production_dto_abi<GDExtensionProductionInstallationReportV1>(), GDEXTENSION_PRODUCTION_INSTALL_ACCEPTED_V1, 0, quote.allocation_bytes, 0, result(OK) };
 	return result(OK);
@@ -1304,14 +1389,22 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			return ERR_PARAMETER_RANGE_ERROR;
 		}
 	}
-	ProductionRequest *r = nullptr;
-	for (uint32_t i = 0; i < a.quote.capacity.requests; ++i) {
-		auto &candidate = a.requests[i];
+	for (uint32_t i : a.active_request_slots) {
+		const auto &candidate = a.requests[i];
 		if (candidate.serial && candidate.operation.owner_request_nonce == op.owner_request_nonce && candidate.operation.record_generation == op.record_generation) {
 			return ERR_ALREADY_IN_USE;
 		}
-		if (!candidate.serial) {
-			r = &candidate;
+	}
+	ProductionRequest *r = nullptr;
+	const uint32_t req_cap = a.quote.capacity.requests;
+	if (a.active_request_slots.size() < req_cap) {
+		const uint32_t start = a.next_request_slot_hint < req_cap ? a.next_request_slot_hint : 0u;
+		for (uint32_t step = 0; step < req_cap; ++step) {
+			const uint32_t slot = (start + step) % req_cap;
+			if (!a.requests[slot].serial) {
+				r = &a.requests[slot];
+				break;
+			}
 		}
 	}
 	if (production_serials.exhausted) {
@@ -1344,6 +1437,42 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 		out_need_hwm = start + count;
 		return &cells[start];
 	};
+	auto find_free_uses = [&](uint32_t count, uint32_t total, uint32_t hwm, uint32_t free_cursor, uint32_t &out_need_hwm) -> ProductionUseCell * {
+		out_need_hwm = hwm;
+		if (!count) {
+			return a.uses;
+		}
+		if (!a.uses || count > total) {
+			return nullptr;
+		}
+		uint32_t offset = MIN(free_cursor, hwm);
+		for (;;) {
+			if (offset > total - count) {
+				return nullptr;
+			}
+			bool moved = false;
+			for (uint32_t i : a.active_request_slots) {
+				const auto &q = a.requests[i];
+				if (!q.serial || !q.uses || !q.capacity.resource_uses) {
+					continue;
+				}
+				const uint64_t start = uint64_t(q.uses - a.uses);
+				const uint64_t end = start + q.capacity.resource_uses;
+				if (uint64_t(offset) < end && start < uint64_t(offset) + count) {
+					if (end > total) {
+						return nullptr;
+					}
+					offset = uint32_t(end);
+					moved = true;
+					break;
+				}
+			}
+			if (!moved) {
+				out_need_hwm = MAX(hwm, offset + count);
+				return &a.uses[offset];
+			}
+		}
+	};
 	auto free_natives = [&](uint32_t count, uint32_t total, bool top_down, uint32_t &offset) {
 		offset = 0;
 		if (!count) {
@@ -1356,7 +1485,7 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			offset = total - count;
 			for (;;) {
 				bool moved = false;
-				for (uint32_t i = 0; i < a.quote.capacity.requests; ++i) {
+				for (uint32_t i : a.active_request_slots) {
 					const auto &q = a.requests[i];
 					if (!q.serial || !q.capacity.native_memberships) {
 						continue;
@@ -1382,7 +1511,7 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 				return false;
 			}
 			bool moved = false;
-			for (uint32_t i = 0; i < a.quote.capacity.requests; ++i) {
+			for (uint32_t i : a.active_request_slots) {
 				const auto &q = a.requests[i];
 				if (!q.serial || !q.capacity.native_memberships) {
 					continue;
@@ -1408,7 +1537,7 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	uint32_t need_commands_hwm = a.commands_hwm, need_frames_hwm = a.frames_hwm;
 	auto *ac = find_free_cells(a.actions, a.quote.capacity.suboperations, a.actions_hwm, a.actions_free_cursor, c.suboperations, need_actions_hwm);
 	auto *rc = find_free_cells(a.resources, a.quote.capacity.resources, a.resources_hwm, a.resources_free_cursor, c.resources, need_resources_hwm);
-	auto *uc = find_free_cells(a.uses, a.quote.capacity.resource_uses, a.uses_hwm, a.uses_free_cursor, c.resource_uses, need_uses_hwm);
+	auto *uc = find_free_uses(c.resource_uses, a.quote.capacity.resource_uses, a.uses_hwm, a.uses_free_cursor, need_uses_hwm);
 	auto *bc = find_free_cells(a.readbacks, a.quote.capacity.readbacks, a.readbacks_hwm, a.readbacks_free_cursor, c.readbacks, need_readbacks_hwm);
 	auto *gc = find_free_cells(a.graphs, a.quote.capacity.graph_memberships, a.graphs_hwm, a.graphs_free_cursor, c.graph_memberships, need_graphs_hwm);
 	uint32_t natives_offset = 0;
@@ -1448,7 +1577,7 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			offset = total - bytes;
 			for (;;) {
 				bool moved = false;
-				for (uint32_t i = 0; i < a.quote.capacity.requests; ++i) {
+				for (uint32_t i : a.active_request_slots) {
 					const auto &q = a.requests[i];
 					if (!q.serial) {
 						continue;
@@ -1475,7 +1604,7 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 				return false;
 			}
 			bool moved = false;
-			for (uint32_t i = 0; i < a.quote.capacity.requests; ++i) {
+			for (uint32_t i : a.active_request_slots) {
 				const auto &q = a.requests[i];
 				if (!q.serial) {
 					continue;
@@ -1537,8 +1666,11 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	advance_free_cursor(a.frames, fc, uint32_t(request_quote.graph_frames), a.frames_free_cursor);
 	a.request_reserved_once = true;
 	production_serials.take(r->serial);
+	const uint32_t req_slot = uint32_t(r - a.requests);
+	a.track_active_request(req_slot);
+	a.next_request_slot_hint = (req_slot + 1u) < a.quote.capacity.requests ? (req_slot + 1u) : 0u;
 	if (a.registry_slot < RECORD_CAPACITY && a.requests) {
-		production_serial_index_for(*this).request_loc_by_serial[r->serial] = { a.registry_slot, uint32_t(r - a.requests) };
+		production_serial_index_for(*this).request_loc_by_serial[r->serial] = { a.registry_slot, req_slot };
 	}
 	r->attachment = &a;
 	r->operation = op;
@@ -1563,6 +1695,7 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	r->use_count = use_count;
 	r->uses_touched_hwm = use_count;
 	r->readback_count = readback_count;
+	r->creating_set_count = 0;
 	r->payload_offset = payload;
 	r->readback_offset = readback;
 	if (c.retained_payload_bytes) {
@@ -1608,11 +1741,17 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	claim(tc, c.return_cells);
 	claim(cc, r->command_count);
 	claim(fc, r->frame_count);
+	r->pending_graph_count = 0;
+	r->has_incoming_readbacks = false;
+	r->has_guarded_output_action = false;
+	r->material_qualification_action_count = 0;
+	r->material_qualification_constructed_count = 0;
 	for (uint32_t i = 0; i < action_count; ++i) {
 		ac[i].declaration = actions[i];
 		if (actions[i].action_kind == GDEXTENSION_PRODUCTION_MATERIAL_QUALIFICATION_V1) {
 			new (&r->material_qualifications[i]) MaterialQualificationState();
 			ac[i].material_qualification_constructed = true;
+			++r->material_qualification_constructed_count;
 			++a.material_qualifications_live;
 			++a.material_qualifications_constructed_total;
 			const uint32_t mq_end = uint32_t((ac - a.actions) + i + 1);
@@ -1630,6 +1769,9 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	uint64_t rb = readback;
 	for (uint32_t i = 0; i < readback_count; ++i) {
 		bc[i].declaration = readbacks[i];
+		if (bc[i].declaration.source_kind == GDEXTENSION_PRODUCTION_READBACK_RETAINED_INCOMING_V1) {
+			r->has_incoming_readbacks = true;
+		}
 		bc[i].bytes_offset = rb;
 		bc[i].capture.state = &bc[i].source;
 		bc[i].capture.registry = this;
@@ -1713,12 +1855,7 @@ bool Registry::production_use_matches_locked(const ProductionRequest &r, const P
 	return false;
 }
 bool Registry::production_has_incoming_readbacks_locked(const ProductionRequest &r) const {
-	for (uint32_t i = 0; i < r.readback_count; ++i) {
-		if (r.readbacks[i].declaration.source_kind == GDEXTENSION_PRODUCTION_READBACK_RETAINED_INCOMING_V1) {
-			return true;
-		}
-	}
-	return false;
+	return r.has_incoming_readbacks;
 }
 
 Error Registry::production_freeze_locked(ProductionRequest &r) {
@@ -1737,16 +1874,7 @@ Error Registry::production_freeze_locked(ProductionRequest &r) {
 
 // Strict graph suffix pricing is required only for the prepared guard path.
 bool ProductionRequest::guarded_schedule_required() const {
-	if (contract_version != 2 || !actions) {
-		return false;
-	}
-	for (uint32_t i = 0; i < action_count; ++i) {
-		const ProductionActionCell &action = actions[i];
-		if (action.output_plan_prepared || action.output_acquire_action_ordinal != UINT64_MAX) {
-			return true;
-		}
-	}
-	return false;
+	return contract_version == 2 && has_guarded_output_action;
 }
 
 // Registry is held; rd, when supplied, is already locked by the original
@@ -2515,8 +2643,10 @@ Error Registry::production_report_contents_locked(const ProductionRequest &r, GD
 			}
 		}
 	}
-	for (uint32_t i = 0; i < r.action_count; ++i) {
-		production_material_qualification_report_locked(r.actions[i], report, cause);
+	if (r.material_qualification_action_count > 0) {
+		for (uint32_t i = 0; i < r.action_count; ++i) {
+			production_material_qualification_report_locked(r.actions[i], report, cause);
+		}
 	}
 	if (cause == OK && r.source_device_lost) {
 		cause = ERR_UNAVAILABLE;
@@ -3032,7 +3162,24 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd) {
 	}
 	const auto origin = NativeSourceOrigin::production();
 	Lock lock(*this);
-	for (uint32_t a_idx = 0; a_idx < RECORD_CAPACITY; ++a_idx) {
+	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
+	if (!active_att) {
+		return;
+	}
+	uint32_t att_stack[16];
+	LocalVector<uint32_t> att_heap;
+	uint32_t *att_slots = att_stack;
+	const uint32_t att_count = active_att->size();
+	if (att_count > 16u) {
+		att_heap.resize(att_count);
+		att_slots = att_heap.ptr();
+	}
+	std::memcpy(att_slots, active_att->ptr(), sizeof(uint32_t) * att_count);
+
+	uint32_t req_stack[64];
+	LocalVector<uint32_t> req_heap;
+	for (uint32_t a_i = 0; a_i < att_count; ++a_i) {
+		const uint32_t a_idx = att_slots[a_i];
 		ProductionAttachment *attachment = production_attachments[a_idx];
 		if (!attachment || attachment->held_device != &p_rd || !device_records[attachment->device].live) {
 			continue;
@@ -3055,12 +3202,21 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd) {
 			attachment->reclaim_unused_tail_pod_pages();
 		}
 		const uint64_t attachment_serial = attachment->serial;
-		const uint32_t req_cap = attachment->quote.capacity.requests;
+		const uint32_t req_count = attachment->active_request_slots.size();
+		uint32_t *req_slots = req_stack;
+		if (req_count > 64u) {
+			req_heap.resize(req_count);
+			req_slots = req_heap.ptr();
+		}
+		if (req_count > 0) {
+			std::memcpy(req_slots, attachment->active_request_slots.ptr(), sizeof(uint32_t) * req_count);
+		}
 		bool device_lost = false;
-		for (uint32_t r_idx = 0; r_idx < req_cap && !device_lost; ++r_idx) {
+		for (uint32_t r_i = 0; r_i < req_count && !device_lost; ++r_i) {
 			if (production_attachments[a_idx] != attachment || attachment->serial != attachment_serial || attachment->closing) {
 				break;
 			}
+			const uint32_t r_idx = req_slots[r_i];
 			auto &r = attachment->requests[r_idx];
 			if (!r.serial || r.source_device_lost || r.capture_inflight || r.continuation_inflight ||
 					r.effects_pending ||
@@ -3260,29 +3416,37 @@ GDExtensionDeviceSessionResultV1 Registry::production_copy(GDExtensionProduction
 		return result(cell.source.error != OK ? cell.source.error : ERR_BUSY, 16);
 	}
 	bool covered = false;
-	for (uint32_t g = 0; g < request->graph_count; ++g) {
-		const auto &graph = request->graphs[g];
-		if (graph.fact.action_ordinal != declaration.copy_action_ordinal) {
-			continue;
-		}
-		if (graph.pending || graph.fact.issue_error != OK) {
-			return result(ERR_BUSY, 16);
-		}
-		bool issued = false;
-		for (uint32_t n = 0; n < request->native_count; ++n) {
-			if (request->natives[n].fact.membership_parent != g) {
-				continue;
-			}
-			const ProductionNativeCell *owner = nullptr;
-			if (production_native_owner_locked(*request, n, owner) != OK || owner->observation.state != NativeSourceObservation::State::Complete) {
+	if (declaration.copy_action_ordinal < request->action_count) {
+		for (uint32_t g = request->actions[declaration.copy_action_ordinal].first_graph; g != UINT32_MAX; g = request->graphs[g].action_next_graph) {
+			if (g >= request->graph_count) {
 				return result(ERR_BUSY, 16);
 			}
-			issued = true;
+			const auto &graph = request->graphs[g];
+			if (graph.fact.action_ordinal != declaration.copy_action_ordinal) {
+				continue;
+			}
+			if (graph.pending || graph.fact.issue_error != OK) {
+				return result(ERR_BUSY, 16);
+			}
+			bool issued = false;
+			for (uint32_t n = graph.first_native; n != UINT32_MAX; n = request->natives[n].graph_next_native) {
+				if (n >= request->native_count) {
+					return result(ERR_BUSY, 16);
+				}
+				if (request->natives[n].fact.membership_parent != g) {
+					continue;
+				}
+				const ProductionNativeCell *owner = nullptr;
+				if (production_native_owner_locked(*request, n, owner) != OK || owner->observation.state != NativeSourceObservation::State::Complete) {
+					return result(ERR_BUSY, 16);
+				}
+				issued = true;
+			}
+			if (!issued) {
+				return result(ERR_BUSY, 16);
+			}
+			covered = true;
 		}
-		if (!issued) {
-			return result(ERR_BUSY, 16);
-		}
-		covered = true;
 	}
 	if (!covered) {
 		return result(ERR_BUSY, 16);
@@ -4552,7 +4716,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 	// Its final buffer/source destruction belongs to the original RT service.
 	for (uint32_t i = 0; i < r->action_count; ++i) {
 		auto &action = r->actions[i];
-		if (action.material_qualification) {
+		if (r->material_qualification_action_count > 0 && action.material_qualification) {
 			if (reclaim) {
 				return result(ERR_BUSY, 16);
 			}
@@ -4563,6 +4727,8 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 				return result(ERR_BUSY, 16);
 			}
 			production_material_qualification_destroy_empty(action.material_qualification);
+			CRASH_COND(!r->material_qualification_action_count);
+			--r->material_qualification_action_count;
 		}
 		if (action.preinput_host_prepared && !action.preinput_host_returned && !reclaim && budget && usage && service_budget_active(*budget) && rd && rd->native_immutable_is_render_thread()) {
 			// Copied Host values have no external owner/destructor or extra return
@@ -4806,11 +4972,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 	}
 	static_assert(std::is_trivially_copyable_v<ProductionNativeCell>);
 	static_assert(std::is_trivially_destructible_v<ProductionNativeCell>);
-	if (r->material_qualifications) {
+	if (r->material_qualifications && r->material_qualification_constructed_count > 0) {
 		for (uint32_t i = 0; i < r->action_count; ++i) {
 			if (r->actions[i].material_qualification_constructed) {
 				r->material_qualifications[i].~MaterialQualificationState();
 				r->actions[i].material_qualification_constructed = false;
+				CRASH_COND(!r->material_qualification_constructed_count);
+				--r->material_qualification_constructed_count;
 				CRASH_COND(!r->attachment->material_qualifications_live);
 				--r->attachment->material_qualifications_live;
 			}
@@ -4865,11 +5033,16 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 	if (ProductionSerialIndex *idx = production_serial_index_find(*this)) {
 		idx->request_loc_by_serial.erase(r->serial);
 	}
+	if (attachment->requests) {
+		attachment->untrack_active_request(uint32_t(r - attachment->requests));
+	}
 	CRASH_COND(!attachment->children);
 	--attachment->children;
 	r->~ProductionRequest();
 	new (r) ProductionRequest();
 	if (attachment->children == 0) {
+		CRASH_COND(!attachment->active_request_slots.is_empty());
+		attachment->next_request_slot_hint = 0;
 		attachment->actions_free_cursor = 0;
 		attachment->resources_free_cursor = 0;
 		attachment->uses_free_cursor = 0;
@@ -4996,7 +5169,7 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 	uint64_t nat_high_used = tail_reclaim.natives_top_valley;
 
 	// Fold every currently live request's exact slice bounds so no live cell or byte can ever be touched.
-	for (uint32_t i = 0; i < quote.capacity.requests; ++i) {
+	for (uint32_t i : active_request_slots) {
 		const auto &q = requests[i];
 		if (!q.serial) {
 			continue;
@@ -5053,19 +5226,44 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 	}
 
 	uint64_t advised = 0;
-	auto reclaim_hwm_tail = [&advised](auto *cells, uint32_t &hwm, uint32_t &free_cursor, uint64_t cap, uint32_t keep_end) {
+	auto compute_tail_reclaim_target = [](uint64_t p_active_span, uint64_t p_hwm_span, size_t p_elem_size, uint64_t &r_keep_span, size_t &r_min_aligned_bytes) -> bool {
+		if (p_active_span >= p_hwm_span) {
+			return false;
+		}
+		// Classic 50% hysteresis: reclaim all the way down to active_span (any page-aligned tail).
+		if (p_active_span <= p_hwm_span / 2u) {
+			r_keep_span = p_active_span;
+			r_min_aligned_bytes = 1u;
+			return true;
+		}
+		// Relaxed large-tail reclaim: when active > 50% of HWM, preserve a bounded safety cushion
+		// above active_span and return unused pages once the remaining page-aligned tail is >= 1 MiB.
+		const uint64_t active_bytes = p_active_span <= UINT64_MAX / p_elem_size ? p_active_span * p_elem_size : UINT64_MAX;
+		const uint64_t cushion_bytes = MIN(uint64_t(ARENA_TAIL_RECLAIM_CUSHION_BYTES), active_bytes / 4u);
+		const uint64_t cushion_elems = (cushion_bytes + p_elem_size - 1u) / p_elem_size;
+		if (cushion_elems >= p_hwm_span - p_active_span) {
+			return false;
+		}
+		r_keep_span = p_active_span + cushion_elems;
+		r_min_aligned_bytes = ARENA_TAIL_LARGE_RECLAIM_MIN_BYTES;
+		return true;
+	};
+	auto reclaim_hwm_tail = [&advised, &compute_tail_reclaim_target](auto *cells, uint32_t &hwm, uint32_t &free_cursor, uint64_t cap, uint32_t keep_end) {
 		using T = std::remove_pointer_t<decltype(cells)>;
 		if (!cells || hwm == 0) {
 			return;
 		}
 		const uint32_t cur_end = uint32_t(MIN(uint64_t(hwm), cap));
-		const uint32_t new_end = MIN(keep_end, cur_end);
-		if (new_end >= cur_end || uint64_t(new_end) * 2u > uint64_t(cur_end)) {
+		const uint32_t active_end = MIN(keep_end, cur_end);
+		uint64_t target_keep = 0;
+		size_t min_aligned_bytes = 0;
+		if (!compute_tail_reclaim_target(active_end, cur_end, sizeof(T), target_keep, min_aligned_bytes)) {
 			return;
 		}
+		const uint32_t new_end = uint32_t(target_keep);
 		uintptr_t aligned_start = 0;
 		size_t aligned_len = 0;
-		if (!compute_aligned_pod_page_range(cells + new_end, size_t(cur_end - new_end) * sizeof(T), aligned_start, aligned_len)) {
+		if (!compute_aligned_pod_page_range(cells + new_end, size_t(cur_end - new_end) * sizeof(T), aligned_start, aligned_len) || aligned_len < min_aligned_bytes) {
 			return;
 		}
 		for (uint32_t i = new_end; i < cur_end; ++i) {
@@ -5089,13 +5287,16 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 
 	if (payload && payload_reclaim_hwm > scene_prefix_bytes) {
 		const uint64_t cur_end = MIN(payload_reclaim_hwm, quote.capacity.retained_payload_bytes);
-		const uint64_t keep_end = MAX(scene_prefix_bytes, MIN(payload_peak, cur_end));
-		const uint64_t active_span = keep_end - scene_prefix_bytes;
+		const uint64_t active_end = MAX(scene_prefix_bytes, MIN(payload_peak, cur_end));
+		const uint64_t active_span = active_end - scene_prefix_bytes;
 		const uint64_t hwm_span = cur_end > scene_prefix_bytes ? (cur_end - scene_prefix_bytes) : 0u;
-		if (keep_end < cur_end && active_span * 2u <= hwm_span) {
+		uint64_t target_span = 0;
+		size_t min_aligned_bytes = 0;
+		if (compute_tail_reclaim_target(active_span, hwm_span, 1u, target_span, min_aligned_bytes)) {
+			const uint64_t keep_end = scene_prefix_bytes + target_span;
 			uintptr_t aligned_start = 0;
 			size_t aligned_len = 0;
-			if (compute_aligned_pod_page_range(payload + keep_end, size_t(cur_end - keep_end), aligned_start, aligned_len)) {
+			if (compute_aligned_pod_page_range(payload + keep_end, size_t(cur_end - keep_end), aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
 				const size_t reclaimed = reclaim_arena_pod_pages(payload + keep_end, size_t(cur_end - keep_end));
 				if (reclaimed > 0) {
 					advised += reclaimed;
@@ -5107,26 +5308,33 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 	}
 
 	if (readback_bytes && rb_total > 0) {
-		if (rb_low_end > 0 && rb_low_used < rb_low_end && rb_low_used * 2u <= rb_low_end && tail_reclaim.readback_top_valley >= rb_low_end) {
-			uintptr_t aligned_start = 0;
-			size_t aligned_len = 0;
-			if (compute_aligned_pod_page_range(readback_bytes + rb_low_used, size_t(rb_low_end - rb_low_used), aligned_start, aligned_len)) {
-				const size_t reclaimed = reclaim_arena_pod_pages(readback_bytes + rb_low_used, size_t(rb_low_end - rb_low_used));
-				if (reclaimed > 0) {
-					advised += reclaimed;
-					const uint64_t new_hwm = uint64_t(aligned_start - reinterpret_cast<uintptr_t>(readback_bytes));
-					readback_reclaim_hwm = MIN(rb_low_end, new_hwm);
+		if (rb_low_end > 0 && tail_reclaim.readback_top_valley >= rb_low_end) {
+			uint64_t keep_end = 0;
+			size_t min_aligned_bytes = 0;
+			if (compute_tail_reclaim_target(rb_low_used, rb_low_end, 1u, keep_end, min_aligned_bytes)) {
+				uintptr_t aligned_start = 0;
+				size_t aligned_len = 0;
+				if (compute_aligned_pod_page_range(readback_bytes + keep_end, size_t(rb_low_end - keep_end), aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
+					const size_t reclaimed = reclaim_arena_pod_pages(readback_bytes + keep_end, size_t(rb_low_end - keep_end));
+					if (reclaimed > 0) {
+						advised += reclaimed;
+						const uint64_t new_hwm = uint64_t(aligned_start - reinterpret_cast<uintptr_t>(readback_bytes));
+						readback_reclaim_hwm = MIN(rb_low_end, new_hwm);
+					}
 				}
 			}
 		}
-		if (rb_high_begin < rb_total) {
-			const uint64_t keep_begin = MIN(rb_high_used, rb_total);
+		if (rb_high_begin < rb_total && tail_reclaim.readback_low_peak <= rb_high_begin) {
+			const uint64_t active_begin = MIN(rb_high_used, rb_total);
 			const uint64_t hwm_span = rb_total - rb_high_begin;
-			const uint64_t active_span = rb_total - keep_begin;
-			if (keep_begin > rb_high_begin && active_span * 2u <= hwm_span && tail_reclaim.readback_low_peak <= rb_high_begin) {
+			const uint64_t active_span = rb_total - active_begin;
+			uint64_t target_span = 0;
+			size_t min_aligned_bytes = 0;
+			if (compute_tail_reclaim_target(active_span, hwm_span, 1u, target_span, min_aligned_bytes)) {
+				const uint64_t keep_begin = rb_total - target_span;
 				uintptr_t aligned_start = 0;
 				size_t aligned_len = 0;
-				if (compute_aligned_pod_page_range(readback_bytes + rb_high_begin, size_t(keep_begin - rb_high_begin), aligned_start, aligned_len)) {
+				if (compute_aligned_pod_page_range(readback_bytes + rb_high_begin, size_t(keep_begin - rb_high_begin), aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
 					const size_t reclaimed = reclaim_arena_pod_pages(readback_bytes + rb_high_begin, size_t(keep_begin - rb_high_begin));
 					if (reclaimed > 0) {
 						advised += reclaimed;
@@ -5140,27 +5348,34 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 
 	if (natives && nat_total > 0) {
 		constexpr size_t elem_size = sizeof(ProductionNativeCell);
-		if (nat_low_end > 0 && nat_low_used < nat_low_end && nat_low_used * 2u <= nat_low_end && tail_reclaim.natives_top_valley >= nat_low_end) {
-			uintptr_t aligned_start = 0;
-			size_t aligned_len = 0;
-			if (compute_aligned_pod_page_range(natives + nat_low_used, size_t(nat_low_end - nat_low_used) * elem_size, aligned_start, aligned_len)) {
-				const size_t reclaimed = reclaim_arena_pod_pages(natives + nat_low_used, size_t(nat_low_end - nat_low_used) * elem_size);
-				if (reclaimed > 0) {
-					advised += reclaimed;
-					const uint64_t byte_off = uint64_t(aligned_start - reinterpret_cast<uintptr_t>(natives));
-					const uint64_t new_hwm = (byte_off + elem_size - 1u) / elem_size;
-					natives_reclaim_hwm = MIN(nat_low_end, new_hwm);
+		if (nat_low_end > 0 && tail_reclaim.natives_top_valley >= nat_low_end) {
+			uint64_t keep_end = 0;
+			size_t min_aligned_bytes = 0;
+			if (compute_tail_reclaim_target(nat_low_used, nat_low_end, elem_size, keep_end, min_aligned_bytes)) {
+				uintptr_t aligned_start = 0;
+				size_t aligned_len = 0;
+				if (compute_aligned_pod_page_range(natives + keep_end, size_t(nat_low_end - keep_end) * elem_size, aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
+					const size_t reclaimed = reclaim_arena_pod_pages(natives + keep_end, size_t(nat_low_end - keep_end) * elem_size);
+					if (reclaimed > 0) {
+						advised += reclaimed;
+						const uint64_t byte_off = uint64_t(aligned_start - reinterpret_cast<uintptr_t>(natives));
+						const uint64_t new_hwm = (byte_off + elem_size - 1u) / elem_size;
+						natives_reclaim_hwm = MIN(nat_low_end, new_hwm);
+					}
 				}
 			}
 		}
-		if (nat_high_begin < nat_total) {
-			const uint64_t keep_begin = MIN(nat_high_used, nat_total);
+		if (nat_high_begin < nat_total && tail_reclaim.natives_low_peak <= nat_high_begin) {
+			const uint64_t active_begin = MIN(nat_high_used, nat_total);
 			const uint64_t hwm_span = nat_total - nat_high_begin;
-			const uint64_t active_span = nat_total - keep_begin;
-			if (keep_begin > nat_high_begin && active_span * 2u <= hwm_span && tail_reclaim.natives_low_peak <= nat_high_begin) {
+			const uint64_t active_span = nat_total - active_begin;
+			uint64_t target_span = 0;
+			size_t min_aligned_bytes = 0;
+			if (compute_tail_reclaim_target(active_span, hwm_span, elem_size, target_span, min_aligned_bytes)) {
+				const uint64_t keep_begin = nat_total - target_span;
 				uintptr_t aligned_start = 0;
 				size_t aligned_len = 0;
-				if (compute_aligned_pod_page_range(natives + nat_high_begin, size_t(keep_begin - nat_high_begin) * elem_size, aligned_start, aligned_len)) {
+				if (compute_aligned_pod_page_range(natives + nat_high_begin, size_t(keep_begin - nat_high_begin) * elem_size, aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
 					const size_t reclaimed = reclaim_arena_pod_pages(natives + nat_high_begin, size_t(keep_begin - nat_high_begin) * elem_size);
 					if (reclaimed > 0) {
 						advised += reclaimed;
@@ -5176,12 +5391,15 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 	if (material_qualifications && mq_reclaim_hwm > 0) {
 		const uint32_t cur_end = MIN(mq_reclaim_hwm, quote.capacity.suboperations);
 		const uint32_t mq_keep = material_qualifications_live == 0 ? tail_reclaim.mq_peak : MAX(tail_reclaim.mq_peak, live_actions_end);
-		const uint32_t new_end = MIN(mq_keep, cur_end);
-		if (new_end < cur_end && uint64_t(new_end) * 2u <= uint64_t(cur_end)) {
-			constexpr size_t elem_size = sizeof(MaterialQualificationState);
+		const uint32_t active_end = MIN(mq_keep, cur_end);
+		constexpr size_t elem_size = sizeof(MaterialQualificationState);
+		uint64_t target_keep = 0;
+		size_t min_aligned_bytes = 0;
+		if (compute_tail_reclaim_target(active_end, cur_end, elem_size, target_keep, min_aligned_bytes)) {
+			const uint32_t new_end = uint32_t(target_keep);
 			uintptr_t aligned_start = 0;
 			size_t aligned_len = 0;
-			if (compute_aligned_pod_page_range(material_qualifications + new_end, size_t(cur_end - new_end) * elem_size, aligned_start, aligned_len)) {
+			if (compute_aligned_pod_page_range(material_qualifications + new_end, size_t(cur_end - new_end) * elem_size, aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
 				const size_t reclaimed = reclaim_arena_pod_pages(material_qualifications + new_end, size_t(cur_end - new_end) * elem_size);
 				if (reclaimed > 0) {
 					advised += reclaimed;
@@ -5258,12 +5476,12 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 		// Original forget is possible only after actual holder closure.
 		a->camera_ready_closed = a->camera_ready_relay_closed = true;
 	}
-	for (uint32_t i = 0; i < a->quote.capacity.requests; ++i) {
+	for (uint32_t i : a->active_request_slots) {
 		if (a->requests[i].control.state != ProductionControlState::OWNER_CONSUMED) {
 			return result(ERR_BUSY, 16);
 		}
 	}
-	for (uint32_t i = 0; i < a->quote.capacity.requests; ++i) {
+	for (uint32_t i : a->active_request_slots) {
 		const auto &request = a->requests[i];
 		if (request.serial && !request.cancelled && request.revision == UINT64_MAX) {
 			return result(ERR_PARAMETER_RANGE_ERROR, 19);
@@ -5271,7 +5489,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 	}
 	a->closing = true;
 	scene_owner_close_locked(*a); // Only an accepted close revokes Scene admission.
-	for (uint32_t i = 0; i < a->quote.capacity.requests; ++i) {
+	for (uint32_t i : a->active_request_slots) {
 		auto &request = a->requests[i];
 		if (request.serial) {
 			if (!request.cancelled) {
@@ -5283,7 +5501,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 	}
 	if (rd && rd->render_thread_id == Thread::get_caller_id() && rd->_thread_safe_.try_lock()) {
 		RdUnlock unlock{ rd->_thread_safe_ };
-		for (uint32_t i = 0; i < a->quote.capacity.requests; ++i) {
+		for (uint32_t i : a->active_request_slots) {
 			if (a->requests[i].serial && (a->requests[i].compute_list_open || a->requests[i].draw_list_open)) {
 				production_close_lists_locked(a->requests[i], *rd);
 			}
@@ -5361,6 +5579,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 	record.cleanup_by_phase[uint8_t(CleanupPhase::BINDING)] -= uint32_t(a->quote.cleanup_slots);
 	if (ProductionSerialIndex *idx = production_serial_index_find(*this)) {
 		idx->attachment_slot_by_serial.erase(a->serial);
+		idx->untrack_attachment_slot(a->registry_slot);
 		production_serial_index_prune_if_empty(*this);
 	}
 	for (auto *&entry : production_attachments) {
@@ -5372,6 +5591,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 	auto destroy = [](auto *cells, uint32_t count) { using T=std::remove_pointer_t<decltype(cells)>;for(uint32_t i=0;i<count;++i){cells[i].~T();
 } };
 	CRASH_COND(a->material_qualifications_live != 0);
+	CRASH_COND(!a->active_request_slots.is_empty());
 	CRASH_COND(!a->persistent_sets.is_empty());
 	CRASH_COND(!a->persistent_sets_pending_reap.is_empty());
 	CRASH_COND(a->persistent_set_lru_head != nullptr || a->persistent_set_lru_tail != nullptr);
@@ -5643,10 +5863,12 @@ void Registry::production_control_execute_locked(ProductionRequest &request, Ren
 				}
 				bool progress = request.maintenance_serial && rd->native_disposal_active && request.maintenance_serial == rd->native_disposal_continuation.serial;
 				progress |= production_material_qualification_needs_in_place_maintenance_locked(request);
-				for (uint32_t i = 0; i < request.resource_count; ++i) {
+				for (uint32_t i = 0; i < request.resource_count && !progress; ++i) {
 					const auto &slot = request.resources[i];
-					MutexLock physical(slot.owned_physical.mutex);
-					progress |= slot.retiring && slot.owned_physical.enqueued && !slot.owned_physical.free_event && !slot.returned;
+					if (slot.retiring && !slot.returned) {
+						MutexLock physical(slot.owned_physical.mutex);
+						progress |= slot.owned_physical.enqueued && !slot.owned_physical.free_event;
+					}
 				}
 				for (uint32_t i = 0; i < request.graph_count; ++i) {
 					progress |= request.graphs[i].pending;
@@ -5825,114 +6047,126 @@ void Registry::production_control_dispatch(uint64_t registry, uint64_t attachmen
 		drain_trace.result(ERR_INVALID_PARAMETER, "foreign_registry_or_zero_serial");
 		return;
 	}
-	for (auto *a : production_attachments) {
-		if (!a || a->serial != attachment) {
-			continue;
+	uint32_t att_slot = UINT32_MAX;
+	ProductionAttachment *a = nullptr;
+	if (production_serial_index_lookup_attachment_slot(*this, attachment, att_slot) && att_slot < RECORD_CAPACITY) {
+		ProductionAttachment *cand = production_attachments[att_slot];
+		if (cand && cand->serial == attachment) {
+			a = cand;
 		}
-		for (uint32_t i = 0; i < a->quote.capacity.requests; ++i) {
-			auto &r = a->requests[i];
-			auto &cell = r.control;
-			if (!request || r.serial != request || cell.serial != serial || cell.state != ProductionControlState::QUEUED) {
-				continue;
-			}
-			auto &owner = records[a->library];
-			auto &device = device_records[a->device];
-			// This validates the original enrolled object and retained queue admission.
-			// It does not create a qualification TLS permission or a numeric grant.
-			if (cell.input.release_owner_only || r.attachment != a || cell.input.request_serial != r.serial ||
-					cell.input.record_generation != r.operation.record_generation ||
-					!owner.occupied || owner.snapshot.library_generation != a->library_generation ||
-					owner.producer_registration_serial != a->producer_serial ||
-					!owner.producer_attachment_identity || !a->holder ||
-					a->holder->handle_serial != owner.producer_code_holder ||
-					a->holder->generation != a->library_generation ||
-					a->holder->terminal_action != a->terminal_action || !a->holder->production_children ||
-					device.epoch != a->epoch || device.execution_thread != Thread::get_caller_id() ||
-					!a->held_device || device.object != a->held_device ||
-					a->held_device->production_entity_registry.load(std::memory_order_acquire) != this) {
-				cell.output = {};
-				cell.output.request_serial = r.serial;
-				cell.output.control_serial = cell.serial;
-				if (cell.input.kind == ProductionControlKind::RASTER_CREATE) {
-					production_raster_prepare_finish_locked(r, ERR_INVALID_DATA);
-				} else if (cell.input.kind == ProductionControlKind::SET_CREATE || cell.input.kind == ProductionControlKind::STORAGE_CREATE) {
-					production_set_create_cancel_batched_locked(r, ERR_INVALID_DATA);
-				}
-				cell.output.result = result(ERR_INVALID_DATA, 16);
-				cell.state = ProductionControlState::RETURNED;
-				drain_trace.result(ERR_INVALID_DATA, "original_identity_rejected");
-				return;
-			}
-			// A loss/sealed preflight does not erase already accepted cleanup. Pending
-			// native effects are still checked by the real release helper and retained.
-			drain_trace.result(OK, "entered_execute");
-			if (r.native_prepared_executor && cell.input.kind == ProductionControlKind::RECORD && !cell.input.output_cancel) {
-				bool closed_anchor = false;
-				for (uint32_t j = 0; j < r.action_count; ++j) {
-					const auto &action = r.actions[j];
-					closed_anchor |= action.output_source_prepared && action.camera_ready_subscriber.is_closed();
-				}
-				if (a->closing || owner.natural_close_draining || a->camera_ready_closed || a->scene_closed || !device.live || r.cancelled || r.release_started || r.source_device_lost || closed_anchor) {
-					cell.scene_waiting = false;
-					production_control_execute_locked(r, nullptr); // Original CQMT admission rejection, no native frame/body.
-					return;
-				}
-				if (r.native_staged_anchor < r.action_count) {
-					auto &anchor = r.actions[r.native_staged_anchor];
-					auto *observer = &anchor.camera_ready_subscriber;
-					if (anchor.host_view_prepared && observer->registry == this && !observer->subscribed && !observer->closed && !observer->released) {
-						if (!RSG::viewport || r.capture_inflight || r.continuation_inflight) {
-							cell.scene_waiting = false;
-							production_control_execute_locked(r, nullptr);
-							return;
-						}
-						const RID viewport = anchor.camera_ready_viewport;
-						const RID camera = anchor.host_view_camera;
-						++r.capture_inflight;
-						unlock_mutex_for_call();
-						RendererViewport::Viewport::ViewPresentationKey native_key;
-						const Error received = RSG::viewport->viewport_receive_host_view(viewport, camera, native_key);
-						const bool subscribed = received == OK && RSG::viewport->viewport_subscribe_camera_source(viewport, observer);
-						relock_mutex_after_call();
-						CRASH_COND(r.serial != request || !r.capture_inflight || &anchor.camera_ready_subscriber != observer);
-						--r.capture_inflight;
-						if (subscribed) {
-							anchor.host_view_key = native_key;
-							anchor.host_view_received = true;
-							observer->subscribed = true;
-						}
-						if (cell.serial != serial || cell.state != ProductionControlState::QUEUED) {
-							return;
-						}
-						const auto &owner_after = records[a->library];
-						const auto &device_after = device_records[a->device];
-						if (!subscribed || a->closing || owner_after.natural_close_draining || a->camera_ready_closed || a->scene_closed || !device_after.live || r.cancelled || r.release_started || r.source_device_lost || observer->is_closed()) {
-							cell.scene_waiting = false;
-							production_control_execute_locked(r, nullptr);
-							return;
-						}
-					}
-				}
-				cell.scene_waiting = true;
-				return; // Genuine camera invocation owns native execution; never CQMT.
-			}
-			if (a->scene_registration && cell.input.kind == ProductionControlKind::RECORD && !cell.input.output_cancel && !a->scene_occurrence && !a->scene_closed) {
-				if (owner.natural_close_draining) {
+	}
+	if (!a) {
+		drain_trace.result(ERR_DOES_NOT_EXIST, "no_matching_attachment");
+		return;
+	}
+	uint32_t req_att_slot = UINT32_MAX;
+	uint32_t req_idx = UINT32_MAX;
+	ProductionRequest *matched_req = nullptr;
+	if (request && production_serial_index_lookup_request(*this, request, req_att_slot, req_idx) &&
+			req_att_slot == att_slot && a->requests && req_idx < a->quote.capacity.requests) {
+		ProductionRequest &cand_req = a->requests[req_idx];
+		if (cand_req.serial == request && cand_req.control.serial == serial && cand_req.control.state == ProductionControlState::QUEUED) {
+			matched_req = &cand_req;
+		}
+	}
+	if (!matched_req) {
+		drain_trace.result(ERR_DOES_NOT_EXIST, "no_matching_request");
+		return;
+	}
+	auto &r = *matched_req;
+	auto &cell = r.control;
+	auto &owner = records[a->library];
+	auto &device = device_records[a->device];
+	// This validates the original enrolled object and retained queue admission.
+	// It does not create a qualification TLS permission or a numeric grant.
+	if (cell.input.release_owner_only || r.attachment != a || cell.input.request_serial != r.serial ||
+			cell.input.record_generation != r.operation.record_generation ||
+			!owner.occupied || owner.snapshot.library_generation != a->library_generation ||
+			owner.producer_registration_serial != a->producer_serial ||
+			!owner.producer_attachment_identity || !a->holder ||
+			a->holder->handle_serial != owner.producer_code_holder ||
+			a->holder->generation != a->library_generation ||
+			a->holder->terminal_action != a->terminal_action || !a->holder->production_children ||
+			device.epoch != a->epoch || device.execution_thread != Thread::get_caller_id() ||
+			!a->held_device || device.object != a->held_device ||
+			a->held_device->production_entity_registry.load(std::memory_order_acquire) != this) {
+		cell.output = {};
+		cell.output.request_serial = r.serial;
+		cell.output.control_serial = cell.serial;
+		if (cell.input.kind == ProductionControlKind::RASTER_CREATE) {
+			production_raster_prepare_finish_locked(r, ERR_INVALID_DATA);
+		} else if (cell.input.kind == ProductionControlKind::SET_CREATE || cell.input.kind == ProductionControlKind::STORAGE_CREATE) {
+			production_set_create_cancel_batched_locked(r, ERR_INVALID_DATA);
+		}
+		cell.output.result = result(ERR_INVALID_DATA, 16);
+		cell.state = ProductionControlState::RETURNED;
+		drain_trace.result(ERR_INVALID_DATA, "original_identity_rejected");
+		return;
+	}
+	// A loss/sealed preflight does not erase already accepted cleanup. Pending
+	// native effects are still checked by the real release helper and retained.
+	drain_trace.result(OK, "entered_execute");
+	if (r.native_prepared_executor && cell.input.kind == ProductionControlKind::RECORD && !cell.input.output_cancel) {
+		bool closed_anchor = false;
+		for (uint32_t j = 0; j < r.action_count; ++j) {
+			const auto &action = r.actions[j];
+			closed_anchor |= action.output_source_prepared && action.camera_ready_subscriber.is_closed();
+		}
+		if (a->closing || owner.natural_close_draining || a->camera_ready_closed || a->scene_closed || !device.live || r.cancelled || r.release_started || r.source_device_lost || closed_anchor) {
+			cell.scene_waiting = false;
+			production_control_execute_locked(r, nullptr); // Original CQMT admission rejection, no native frame/body.
+			return;
+		}
+		if (r.native_staged_anchor < r.action_count) {
+			auto &anchor = r.actions[r.native_staged_anchor];
+			auto *observer = &anchor.camera_ready_subscriber;
+			if (anchor.host_view_prepared && observer->registry == this && !observer->subscribed && !observer->closed && !observer->released) {
+				if (!RSG::viewport || r.capture_inflight || r.continuation_inflight) {
 					cell.scene_waiting = false;
 					production_control_execute_locked(r, nullptr);
 					return;
 				}
-				cell.scene_waiting = true;
-				return; // Original queued mailbox waits for actual SceneBeforeParticles.
+				const RID viewport = anchor.camera_ready_viewport;
+				const RID camera = anchor.host_view_camera;
+				++r.capture_inflight;
+				unlock_mutex_for_call();
+				RendererViewport::Viewport::ViewPresentationKey native_key;
+				const Error received = RSG::viewport->viewport_receive_host_view(viewport, camera, native_key);
+				const bool subscribed = received == OK && RSG::viewport->viewport_subscribe_camera_source(viewport, observer);
+				relock_mutex_after_call();
+				CRASH_COND(r.serial != request || !r.capture_inflight || &anchor.camera_ready_subscriber != observer);
+				--r.capture_inflight;
+				if (subscribed) {
+					anchor.host_view_key = native_key;
+					anchor.host_view_received = true;
+					observer->subscribed = true;
+				}
+				if (cell.serial != serial || cell.state != ProductionControlState::QUEUED) {
+					return;
+				}
+				const auto &owner_after = records[a->library];
+				const auto &device_after = device_records[a->device];
+				if (!subscribed || a->closing || owner_after.natural_close_draining || a->camera_ready_closed || a->scene_closed || !device_after.live || r.cancelled || r.release_started || r.source_device_lost || observer->is_closed()) {
+					cell.scene_waiting = false;
+					production_control_execute_locked(r, nullptr);
+					return;
+				}
 			}
+		}
+		cell.scene_waiting = true;
+		return; // Genuine camera invocation owns native execution; never CQMT.
+	}
+	if (a->scene_registration && cell.input.kind == ProductionControlKind::RECORD && !cell.input.output_cancel && !a->scene_occurrence && !a->scene_closed) {
+		if (owner.natural_close_draining) {
 			cell.scene_waiting = false;
-			production_control_execute_locked(r, a->held_device);
+			production_control_execute_locked(r, nullptr);
 			return;
 		}
-		drain_trace.result(ERR_DOES_NOT_EXIST, "no_matching_request");
-		return;
+		cell.scene_waiting = true;
+		return; // Original queued mailbox waits for actual SceneBeforeParticles.
 	}
-	drain_trace.result(ERR_DOES_NOT_EXIST, "no_matching_attachment");
+	cell.scene_waiting = false;
+	production_control_execute_locked(r, a->held_device);
 }
 
 Error Registry::production_control_consume(GDExtensionProductionRequestRefV1 ref, uint64_t serial, ProductionControlOutput *out) {

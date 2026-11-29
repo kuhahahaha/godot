@@ -1423,3 +1423,274 @@ TEST_CASE("[StorageFinality] original duration observation preserves frontier an
 TEST_CASE("[Qualification][BUG-168A] QualificationBridge STORAGE_CHILD_CAPACITY supports 16384 concurrent slots with O(1) index lookup") {
 	TestQualificationSceneDepthAccess::bug168a_storage_child_capacity_16384();
 }
+
+TEST_CASE("[Qualification][V53-R13] QualificationChildHistory O(1) prepare/reuse and retired lifecycle") {
+	struct TestOrigin {
+		uint32_t slot = 0;
+		uint64_t generation = 0;
+	};
+	using SmallHistory = GDExtensionDeviceExit::QualificationChildHistory<TestOrigin, 8>;
+	SmallHistory history;
+
+	CHECK(history.used_count() == 0);
+	CHECK(history.retired_count() == 0);
+	CHECK(history.allocated_bytes() == 0);
+	CHECK(SmallHistory::allocation_payload_bytes() == 8u * sizeof(SmallHistory::Entry));
+	CHECK(history.find_retired([](const TestOrigin &) { return true; }) == nullptr);
+
+	// 1. prepare() without begin() is non-destructive and idempotent.
+	uint32_t idx0 = UINT32_MAX;
+	uint32_t idx0_repeat = UINT32_MAX;
+	REQUIRE(history.prepare(idx0) == OK);
+	CHECK(history.allocated_bytes() == SmallHistory::allocation_request_bytes());
+	CHECK(history.used_count() == 0);
+	REQUIRE(history.prepare(idx0_repeat) == OK);
+	CHECK(idx0_repeat == idx0);
+	CHECK(history.used_count() == 0);
+
+	history.begin(idx0, { 1, 10 }, 101);
+	CHECK(history.used_count() == 1);
+	CHECK(history.retired_count() == 0);
+
+	uint32_t idx1 = UINT32_MAX;
+	uint32_t idx1_repeat = UINT32_MAX;
+	REQUIRE(history.prepare(idx1) == OK);
+	REQUIRE(history.prepare(idx1_repeat) == OK);
+	CHECK(idx1 == idx1_repeat);
+	CHECK(idx1 != idx0);
+
+	// 2. begin / discard / release_collected recycle slots cleanly.
+	history.begin(idx1, { 2, 20 }, 102);
+	uint32_t idx2 = UINT32_MAX;
+	REQUIRE(history.prepare(idx2) == OK);
+	history.begin(idx2, { 3, 30 }, 103);
+	CHECK(history.used_count() == 3);
+
+	history.discard(idx1, 102);
+	CHECK(history.used_count() == 2);
+	uint32_t reused_discard = UINT32_MAX;
+	uint32_t reused_discard_repeat = UINT32_MAX;
+	REQUIRE(history.prepare(reused_discard) == OK);
+	REQUIRE(history.prepare(reused_discard_repeat) == OK);
+	CHECK(reused_discard == idx1);
+	CHECK(reused_discard_repeat == idx1);
+	history.begin(reused_discard, { 2, 21 }, 104);
+	CHECK(history.used_count() == 3);
+
+	history.release_collected(idx0, 101);
+	CHECK(history.used_count() == 2);
+	uint32_t reused_collected = UINT32_MAX;
+	REQUIRE(history.prepare(reused_collected) == OK);
+	CHECK(reused_collected == idx0);
+	history.begin(reused_collected, { 1, 11 }, 105);
+	CHECK(history.used_count() == 3);
+
+	history.discard(idx2, 103);
+	history.discard(reused_discard, 104);
+	history.release_collected(reused_collected, 105);
+	CHECK(history.used_count() == 0);
+	CHECK(history.retired_count() == 0);
+
+	// 3. archive_retired_origin + find_retired + reclaim_cold O(1) swap-remove lifecycle.
+	uint32_t slots[4] = {};
+	for (uint32_t i = 0; i < 4; ++i) {
+		REQUIRE(history.prepare(slots[i]) == OK);
+		history.begin(slots[i], { 10 + i, 100 + i }, 200 + i);
+	}
+	for (uint32_t i = 0; i < 3; ++i) {
+		history.archive_retired_origin(slots[i], 200 + i, 300 + i);
+	}
+	CHECK(history.used_count() == 4);
+	CHECK(history.retired_count() == 3);
+
+	for (uint32_t i = 0; i < 3; ++i) {
+		const auto *found = history.find_retired([i](const TestOrigin &o) { return o.slot == 10 + i; });
+		REQUIRE(found != nullptr);
+		CHECK(found->serial == 200 + i);
+		CHECK(found->retire_serial == 300 + i);
+		CHECK(found->origin.generation == 100 + i);
+	}
+	// Live entry 3 is not retired and must not be returned or reclaimed.
+	CHECK(history.find_retired([](const TestOrigin &o) { return o.slot == 13; }) == nullptr);
+	history.reclaim_cold(slots[3], [](const TestOrigin &) { return true; });
+	CHECK(history.used_count() == 4);
+	CHECK(history.retired_count() == 3);
+
+	// Non-matching predicate leaves retired entry untouched.
+	history.reclaim_cold(slots[1], [](const TestOrigin &) { return false; });
+	CHECK(history.used_count() == 4);
+	CHECK(history.retired_count() == 3);
+
+	// Reclaim first retired entry (triggers swap-remove with tail retired slot).
+	history.reclaim_cold(slots[0], [](const TestOrigin &o) { return o.slot == 10; });
+	CHECK(history.used_count() == 3);
+	CHECK(history.retired_count() == 2);
+	CHECK(history.find_retired([](const TestOrigin &o) { return o.slot == 10; }) == nullptr);
+	CHECK(history.find_retired([](const TestOrigin &o) { return o.slot == 11; }) != nullptr);
+	CHECK(history.find_retired([](const TestOrigin &o) { return o.slot == 12; }) != nullptr);
+
+	// Reclaim remaining retired entries.
+	history.reclaim_cold(slots[2], [](const TestOrigin &o) { return o.slot == 12; });
+	CHECK(history.used_count() == 2);
+	CHECK(history.retired_count() == 1);
+	CHECK(history.find_retired([](const TestOrigin &o) { return o.slot == 11; }) != nullptr);
+	history.reclaim_cold(slots[1], [](const TestOrigin &o) { return o.slot == 11; });
+	CHECK(history.used_count() == 1);
+	CHECK(history.retired_count() == 0);
+	CHECK(history.find_retired([](const TestOrigin &) { return true; }) == nullptr);
+
+	history.release_collected(slots[3], 203);
+	CHECK(history.used_count() == 0);
+
+	// 4. Full-capacity boundary, refusal, reclaim, and reuse.
+	uint32_t full_slots[8] = {};
+	for (uint32_t i = 0; i < 8; ++i) {
+		REQUIRE(history.prepare(full_slots[i]) == OK);
+		history.begin(full_slots[i], { 50 + i, 500 + i }, 600 + i);
+		if (i < 4) {
+			history.archive_retired_origin(full_slots[i], 600 + i, 700 + i);
+		}
+	}
+	CHECK(history.used_count() == 8);
+	CHECK(history.retired_count() == 4);
+
+	uint32_t overflow_idx = 0;
+	CHECK(history.prepare(overflow_idx) == ERR_PARAMETER_RANGE_ERROR);
+	CHECK(overflow_idx == UINT32_MAX);
+
+	history.reclaim_cold(full_slots[2], [](const TestOrigin &o) { return o.slot == 52; });
+	CHECK(history.used_count() == 7);
+	CHECK(history.retired_count() == 3);
+
+	uint32_t freed_idx = UINT32_MAX;
+	REQUIRE(history.prepare(freed_idx) == OK);
+	CHECK(freed_idx == full_slots[2]);
+	history.begin(freed_idx, { 99, 999 }, 800);
+	CHECK(history.used_count() == 8);
+	CHECK(history.prepare(overflow_idx) == ERR_PARAMETER_RANGE_ERROR);
+	CHECK(overflow_idx == UINT32_MAX);
+
+	// 5. Production-scale 65536 capacity O(1) empty find_retired & prepare/reclaim check.
+	GDExtensionDeviceExit::QualificationChildHistory<TestOrigin, 65536> large_history;
+	uint32_t large_idx = UINT32_MAX;
+	REQUIRE(large_history.prepare(large_idx) == OK);
+	large_history.begin(large_idx, { 7, 77 }, 901);
+	CHECK(large_history.find_retired([](const TestOrigin &) { return true; }) == nullptr);
+	large_history.archive_retired_origin(large_idx, 901, 902);
+	const auto *large_found = large_history.find_retired([](const TestOrigin &o) { return o.slot == 7 && o.generation == 77; });
+	REQUIRE(large_found != nullptr);
+	CHECK(large_found->serial == 901);
+	large_history.reclaim_cold(large_idx, [](const TestOrigin &o) { return o.slot == 7; });
+	CHECK(large_history.used_count() == 0);
+	CHECK(large_history.retired_count() == 0);
+	CHECK(large_history.find_retired([](const TestOrigin &) { return true; }) == nullptr);
+
+	// 6. V53-R14: O(1) find_retired_by_hash, collision disambiguation, and reclaim_cold bucket removal.
+	GDExtensionDeviceExit::QualificationChildHistory<TestOrigin, 256> hashed_history;
+	constexpr uint32_t HASHED_COUNT = 64;
+	uint32_t hashed_slots[HASHED_COUNT] = {};
+	for (uint32_t i = 0; i < HASHED_COUNT; ++i) {
+		REQUIRE(hashed_history.prepare(hashed_slots[i]) == OK);
+		const TestOrigin origin{ 1000 + i, 5000 + i };
+		hashed_history.begin(hashed_slots[i], origin, 2000 + i);
+		const uint64_t key_hash = GDExtensionDeviceExit::qualification_hash_nonzero(GDExtensionDeviceExit::qualification_hash_mix64(uint64_t(origin.slot) ^ (origin.generation << 16)));
+		hashed_history.archive_retired_origin(hashed_slots[i], 2000 + i, 3000 + i, key_hash);
+	}
+	CHECK(hashed_history.retired_count() == HASHED_COUNT);
+	CHECK(hashed_history.retired_hash_bucket_count() == HASHED_COUNT);
+
+	// O(1) hit visits only 1 predicate entry; miss on absent hash visits 0 entries.
+	uint32_t predicate_calls = 0;
+	const uint64_t target_hash = GDExtensionDeviceExit::qualification_hash_nonzero(GDExtensionDeviceExit::qualification_hash_mix64(uint64_t(1037) ^ (uint64_t(5037) << 16)));
+	const auto *hit = hashed_history.find_retired_by_hash(target_hash, [&](const TestOrigin &o) {
+		++predicate_calls;
+		return o.slot == 1037 && o.generation == 5037;
+	});
+	REQUIRE(hit != nullptr);
+	CHECK(hit->serial == 2037);
+	CHECK(hit->retire_serial == 3037);
+	CHECK(predicate_calls == 1u);
+
+	predicate_calls = 0;
+	const uint64_t missing_hash = GDExtensionDeviceExit::qualification_hash_nonzero(GDExtensionDeviceExit::qualification_hash_mix64(0xdeadbeefULL));
+	CHECK(hashed_history.find_retired_by_hash(missing_hash, [&](const TestOrigin &) {
+		++predicate_calls;
+		return true;
+	}) == nullptr);
+	CHECK(predicate_calls == 0u);
+
+	// Deliberate hash collision: two distinct origins share the same hash bucket.
+	constexpr uint64_t COLLISION_HASH = 0x123456789abcdef1ULL;
+	uint32_t col_a = UINT32_MAX, col_b = UINT32_MAX;
+	REQUIRE(hashed_history.prepare(col_a) == OK);
+	hashed_history.begin(col_a, { 9001, 11 }, 9101);
+	hashed_history.archive_retired_origin(col_a, 9101, 9201, COLLISION_HASH);
+	REQUIRE(hashed_history.prepare(col_b) == OK);
+	hashed_history.begin(col_b, { 9002, 22 }, 9102);
+	hashed_history.archive_retired_origin(col_b, 9102, 9202, COLLISION_HASH);
+	CHECK(hashed_history.retired_hash_bucket_count() == HASHED_COUNT + 1);
+
+	predicate_calls = 0;
+	const auto *found_a = hashed_history.find_retired_by_hash(COLLISION_HASH, [&](const TestOrigin &o) {
+		++predicate_calls;
+		return o.slot == 9001 && o.generation == 11;
+	});
+	REQUIRE(found_a != nullptr);
+	CHECK(found_a->serial == 9101);
+	CHECK(predicate_calls <= 2u);
+
+	predicate_calls = 0;
+	const auto *found_b = hashed_history.find_retired_by_hash(COLLISION_HASH, [&](const TestOrigin &o) {
+		++predicate_calls;
+		return o.slot == 9002 && o.generation == 22;
+	});
+	REQUIRE(found_b != nullptr);
+	CHECK(found_b->serial == 9102);
+	CHECK(predicate_calls <= 2u);
+
+	// Non-matching origin with colliding hash returns nullptr after checking only the 2 bucket entries.
+	predicate_calls = 0;
+	CHECK(hashed_history.find_retired_by_hash(COLLISION_HASH, [&](const TestOrigin &o) {
+		++predicate_calls;
+		return o.slot == 9999;
+	}) == nullptr);
+	CHECK(predicate_calls == 2u);
+
+	// Reclaim first colliding entry: bucket persists with second entry only.
+	hashed_history.reclaim_cold(col_a, [](const TestOrigin &o) { return o.slot == 9001; });
+	CHECK(hashed_history.retired_hash_bucket_count() == HASHED_COUNT + 1);
+	CHECK(hashed_history.find_retired_by_hash(COLLISION_HASH, [](const TestOrigin &o) { return o.slot == 9001; }) == nullptr);
+	const auto *still_b = hashed_history.find_retired_by_hash(COLLISION_HASH, [](const TestOrigin &o) { return o.slot == 9002; });
+	REQUIRE(still_b != nullptr);
+	CHECK(still_b->serial == 9102);
+
+	// Reclaim second colliding entry: empty bucket is completely erased (0 predicate calls on probe).
+	hashed_history.reclaim_cold(col_b, [](const TestOrigin &o) { return o.slot == 9002; });
+	CHECK(hashed_history.retired_hash_bucket_count() == HASHED_COUNT);
+	predicate_calls = 0;
+	CHECK(hashed_history.find_retired_by_hash(COLLISION_HASH, [&](const TestOrigin &) {
+		++predicate_calls;
+		return true;
+	}) == nullptr);
+	CHECK(predicate_calls == 0u);
+
+	// Reclaim all remaining hashed entries: retired_hash_bucket_count drops cleanly to 0.
+	for (uint32_t i = 0; i < HASHED_COUNT; ++i) {
+		hashed_history.reclaim_cold(hashed_slots[i], [](const TestOrigin &) { return true; });
+	}
+	CHECK(hashed_history.used_count() == 0);
+	CHECK(hashed_history.retired_count() == 0);
+	CHECK(hashed_history.retired_hash_bucket_count() == 0);
+
+	// p_key_hash == 0 safely falls back to find_retired.
+	uint32_t fallback_idx = UINT32_MAX;
+	REQUIRE(hashed_history.prepare(fallback_idx) == OK);
+	hashed_history.begin(fallback_idx, { 42, 84 }, 4201);
+	hashed_history.archive_retired_origin(fallback_idx, 4201, 4202);
+	CHECK(hashed_history.retired_hash_bucket_count() == 0);
+	const auto *fallback_found = hashed_history.find_retired_by_hash(0, [](const TestOrigin &o) { return o.slot == 42 && o.generation == 84; });
+	REQUIRE(fallback_found != nullptr);
+	CHECK(fallback_found->serial == 4201);
+	hashed_history.reclaim_cold(fallback_idx, [](const TestOrigin &) { return true; });
+	CHECK(hashed_history.retired_count() == 0);
+}

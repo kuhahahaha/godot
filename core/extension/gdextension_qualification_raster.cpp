@@ -108,28 +108,27 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_raster_unit_create(GDEx
 		}
 		const bool accepted = qualification_accepted_call_locked(bridge, 18);
 		bridge->collect_retired_children_locked();
-		for (auto *existing : bridge->units) {
-			if (existing && existing->origin.record_slot == request->record_slot && existing->origin.preparation_generation == request->preparation_generation && existing->origin.operation_serial == request->operation_serial && existing->origin.physical_unit == request->physical_unit) {
-				if (!existing->raster || memcmp(&existing->raster->origin, q, sizeof(*q))) {
-					return result(ERR_INVALID_DATA, 16);
-				}
-				if (existing->acknowledged) {
-					return result(ERR_DOES_NOT_EXIST, 17);
-				}
-				if (existing->creating) {
-					return result(ERR_BUSY, 16);
-				}
-				*out = existing->raster->backing;
-				return result(OK);
+		if (auto *existing = bridge->find_unit_by_origin_locked(*request)) {
+			if (!existing->raster || memcmp(&existing->raster->origin, q, sizeof(*q))) {
+				return result(ERR_INVALID_DATA, 16);
 			}
+			if (existing->acknowledged) {
+				return result(ERR_DOES_NOT_EXIST, 17);
+			}
+			if (existing->creating) {
+				return result(ERR_BUSY, 16);
+			}
+			*out = existing->raster->backing;
+			return result(OK);
 		}
 
-		if (const auto *old = bridge->raster_origins.find_retired([&](const auto &origin) {
+		const uint64_t unit_hash = qualification_raster_origin_hash(*q);
+		if (const auto *old = bridge->raster_origins.find_retired_by_hash(unit_hash, [&](const auto &origin) {
 				return origin.unit.record_slot == request->record_slot && origin.unit.preparation_generation == request->preparation_generation && origin.unit.operation_serial == request->operation_serial && origin.unit.physical_unit == request->physical_unit;
 			})) {
 			return memcmp(&old->origin, q, sizeof(*q)) ? result(ERR_INVALID_DATA, 16) : result(ERR_DOES_NOT_EXIST, 17);
 		}
-		if (bridge->unit_origins.find_retired([&](const auto &origin) { return origin.record_slot == request->record_slot && origin.preparation_generation == request->preparation_generation && origin.operation_serial == request->operation_serial && origin.physical_unit == request->physical_unit; })) {
+		if (bridge->unit_origins.find_retired_by_hash(unit_hash, [&](const auto &origin) { return origin.record_slot == request->record_slot && origin.preparation_generation == request->preparation_generation && origin.operation_serial == request->operation_serial && origin.physical_unit == request->physical_unit; })) {
 			return result(ERR_INVALID_DATA, 16);
 		}
 		error = qualification_resource_locked(bridge, q->target, 1, target);
@@ -146,8 +145,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_raster_unit_create(GDEx
 		if ((bridge->closing || records[bridge->library].quiescing || records[bridge->library].close_started) && !accepted) {
 			return result(ERR_BUSY, 16);
 		}
-		for (; slot < QualificationBridge::UNIT_CHILD_CAPACITY && bridge->units[slot]; ++slot) {
-		}
+		slot = bridge->allocate_unit_slot_locked();
 		const uint32_t refs_needed = bridge->cleanup_refs_reserved ? 1 : 3;
 		if (bridge->unit_origins.used_count() + bridge->raster_origins.used_count() >= QualificationBridge::UNIT_HISTORY_CAPACITY || slot == QualificationBridge::UNIT_CHILD_CAPACITY || private_limit < refs_needed || records[bridge->library].private_refs > private_limit - refs_needed || !qualification_serial_capacity(4) || !rd->_qualification_free_event_available(false) || !rd->next_qualification_object_serial || rd->next_qualification_object_serial > UINT64_MAX - 3) {
 			return result(ERR_PARAMETER_RANGE_ERROR, 19);
@@ -227,8 +225,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_raster_unit_create(GDEx
 			qualification_trim_cleanup_ref_credits_locked(bridge);
 			return result(ERR_CANT_CREATE, 19);
 		}
-		bridge->units[slot] = child;
-		bridge->track_unacknowledged_child_locked(child);
+		bridge->index_unit_slot_locked(slot, child);
 		++bridge->children;
 		++records[bridge->library].private_refs;
 		target->physical.dependent_children.fetch_add(1);
@@ -250,8 +247,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_raster_unit_create(GDEx
 		CRASH_COND(!child->cleanup_serial_reserved || !qualification_cleanup_serial_reservations);
 		--qualification_cleanup_serial_reservations;
 		bridge->raster_origins.discard(child->history_index, child->serial);
-		bridge->untrack_unacknowledged_child_locked(child);
-		bridge->units[slot] = nullptr;
+		bridge->unindex_unit_slot_locked(slot, child);
 		--bridge->children;
 		--records[bridge->library].private_refs;
 		memdelete(child->raster);
@@ -310,10 +306,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_raster_unit_create(GDEx
 }
 
 Error Registry::qualification_raster_begin_retire_locked(QualificationBridge *bridge, uint64_t serial, uint64_t operation) {
-	for (auto *child : bridge->units) {
-		if (!child || child->serial != serial || !child->raster || child->creating || child->acknowledged) {
-			continue;
-		}
+	if (auto *child = bridge->find_unit_by_serial_locked(serial); child && child->raster && !child->creating && !child->acknowledged) {
 		auto &raster = *child->raster;
 		if (child->retiring) {
 			return raster.retirement.retire_operation == operation ? OK : ERR_INVALID_DATA;
@@ -348,24 +341,19 @@ Error Registry::qualification_raster_begin_retire_locked(QualificationBridge *br
 void Registry::qualification_raster_retire_step(QualificationBridge *bridge, RenderingDevice *rd, uint64_t serial) {
 	// Called by the original retire dispatcher with its RD safe-window lock held.
 	QualificationBridge::NativeUnit *child = nullptr;
-	for (auto *entry : bridge->units) {
-		if (entry && entry->serial == serial && entry->raster && entry->retiring) {
-			child = entry;
-			break;
-		}
-	}
-	if (!child) {
-		return;
-	}
-	auto &raster = *child->raster;
-	bool failed;
+	bool failed = false;
 	{
 		Lock lock(*this);
-		if (raster.report.report_revision == UINT64_MAX) {
+		child = bridge->find_unit_by_serial_locked(serial);
+		if (!child || !child->raster || !child->retiring) {
+			return;
+		}
+		if (child->raster->report.report_revision == UINT64_MAX) {
 			return;
 		}
 		failed = child->maintenance_error != OK;
 	}
+	auto &raster = *child->raster;
 	auto enqueue = [&](QualificationPhysicalReturn &cell, uint32_t type) -> uint32_t {
 		if (!cell.rid || cell.enqueued) {
 			return 0;
@@ -507,12 +495,10 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_raster_unit_retire(GDEx
 	}
 	qualification_retire_step(bridge, rd, q->raster.handle_serial, 2);
 	Lock lock(*this);
-	for (auto *child : bridge->units) {
-		if (child && child->raster && child->serial == q->raster.handle_serial) {
-			*out = { instance, child->retire_serial };
-			*report = child->raster->report;
-			return result(OK);
-		}
+	if (auto *child = bridge->find_unit_by_serial_locked(q->raster.handle_serial); child && child->raster) {
+		*out = { instance, child->retire_serial };
+		*report = child->raster->report;
+		return result(OK);
 	}
 	return result(ERR_DOES_NOT_EXIST, 17);
 }
@@ -534,10 +520,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_raster_unit_retire_obse
 		if (error != OK) {
 			return result(error, 17);
 		}
-		for (auto *child : bridge->units) {
-			if (retire.registry_instance == instance && child && child->raster && child->retiring && !child->acknowledged && child->retire_serial == retire.handle_serial) {
+		if (retire.registry_instance == instance) {
+			if (auto *child = bridge->find_unit_by_retire_serial_locked(retire.handle_serial); child && child->raster && child->retiring && !child->acknowledged && child->retire_serial == retire.handle_serial) {
 				serial = child->serial;
-				break;
 			}
 		}
 	}
@@ -555,11 +540,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_raster_unit_retire_obse
 	if (error != OK) {
 		return result(error, 17);
 	}
-	for (auto *child : bridge->units) {
-		if (child && child->raster && child->serial == serial) {
-			*out = child->raster->report;
-			return result(OK);
-		}
+	if (auto *child = bridge->find_unit_by_serial_locked(serial); child && child->raster) {
+		*out = child->raster->report;
+		return result(OK);
 	}
 	return result(ERR_DOES_NOT_EXIST, 17);
 }
@@ -572,47 +555,46 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_raster_unit_retire_rele
 	if (error != OK) {
 		return result(error, 17);
 	}
-	for (auto *child : bridge->units) {
-		if (retire.registry_instance != instance || !child || !child->raster || !child->retiring || child->acknowledged || child->retire_serial != retire.handle_serial) {
-			continue;
-		}
-		auto &raster = *child->raster;
-		const auto &b = raster.backing;
-		const auto &r = raster.report;
-		const uint32_t known = b.known_mask;
-		if (child->creating || child->queued || child->accepted_rt_refs || child->maintenance_error != OK || !valid_abi(&b.abi) || !valid_abi(&r.abi) || b.raster.registry_instance != instance || b.raster.handle_serial != child->serial || r.raster.registry_instance != instance || r.raster.handle_serial != child->serial || !b.event_seq || !r.report_revision || !r.retire_operation || r.retire_operation != raster.retirement.retire_operation || !child->dependency_serial || r.dependency_set_serial != child->dependency_serial || !known || (known & ~7U) || b.possible_mask || r.state != 1 || r.return_status != 1 || r.reason || r.native_error || r.native_code || r.unresolved_mask || r.enqueued_mask != known || r.freed_mask != known || r.absent_mask) {
-			return result(ERR_BUSY, 16);
-		}
-		MutexLock shader_lock(child->shader.mutex);
-		MutexLock pipeline_lock(child->pipeline.mutex);
-		MutexLock framebuffer_lock(raster.framebuffer.mutex);
-		auto matches = [&](const QualificationPhysicalReturn &cell, uint32_t bit, uint64_t rid, uint64_t serial, uint64_t report_rid, uint64_t report_serial, uint32_t frame, uint64_t epoch, uint64_t event) {
-			if (cell.production_uses || cell.dependent_children.load()) {
-				return false;
+	if (retire.registry_instance == instance) {
+		if (auto *child = bridge->find_unit_by_retire_serial_locked(retire.handle_serial); child && child->raster && child->retiring && !child->acknowledged && child->retire_serial == retire.handle_serial) {
+			auto &raster = *child->raster;
+			const auto &b = raster.backing;
+			const auto &r = raster.report;
+			const uint32_t known = b.known_mask;
+			if (child->creating || child->queued || child->accepted_rt_refs || child->maintenance_error != OK || !valid_abi(&b.abi) || !valid_abi(&r.abi) || b.raster.registry_instance != instance || b.raster.handle_serial != child->serial || r.raster.registry_instance != instance || r.raster.handle_serial != child->serial || !b.event_seq || !r.report_revision || !r.retire_operation || r.retire_operation != raster.retirement.retire_operation || !child->dependency_serial || r.dependency_set_serial != child->dependency_serial || !known || (known & ~7U) || b.possible_mask || r.state != 1 || r.return_status != 1 || r.reason || r.native_error || r.native_code || r.unresolved_mask || r.enqueued_mask != known || r.freed_mask != known || r.absent_mask) {
+				return result(ERR_BUSY, 16);
 			}
-			if (!(known & bit)) {
-				return !rid && !serial && !report_rid && !report_serial && !frame && !epoch && !event && !cell.rid && !cell.serial && !cell.event_capacity_reserved && !cell.enqueued && !cell.reserved_event && !cell.free_event;
+			MutexLock shader_lock(child->shader.mutex);
+			MutexLock pipeline_lock(child->pipeline.mutex);
+			MutexLock framebuffer_lock(raster.framebuffer.mutex);
+			auto matches = [&](const QualificationPhysicalReturn &cell, uint32_t bit, uint64_t rid, uint64_t serial, uint64_t report_rid, uint64_t report_serial, uint32_t frame, uint64_t epoch, uint64_t event) {
+				if (cell.production_uses || cell.dependent_children.load()) {
+					return false;
+				}
+				if (!(known & bit)) {
+					return !rid && !serial && !report_rid && !report_serial && !frame && !epoch && !event && !cell.rid && !cell.serial && !cell.event_capacity_reserved && !cell.enqueued && !cell.reserved_event && !cell.free_event;
+				}
+				return rid && serial && cell.bridge == bridge->serial && cell.child == child->serial && cell.rid == rid && cell.serial == serial && cell.use_closed.load() && cell.enqueued && !cell.event_capacity_reserved && cell.frame_slot != UINT32_MAX && cell.frame_epoch && cell.free_event && cell.free_event == cell.reserved_event && cell.free_event > b.event_seq && report_rid == rid && report_serial == serial && frame == cell.frame_slot && epoch == cell.frame_epoch && event == cell.free_event;
+			};
+			if (!matches(child->shader, 1, b.shader_rid, b.shader_serial, r.shader_rid, r.shader_serial, r.shader_frame_slot, r.shader_frame_epoch, r.shader_free_event_seq) || !matches(child->pipeline, 2, b.pipeline_rid, b.pipeline_serial, r.pipeline_rid, r.pipeline_serial, r.pipeline_frame_slot, r.pipeline_frame_epoch, r.pipeline_free_event_seq) || !matches(raster.framebuffer, 4, b.framebuffer_rid, b.framebuffer_serial, r.framebuffer_rid, r.framebuffer_serial, r.framebuffer_frame_slot, r.framebuffer_frame_epoch, r.framebuffer_free_event_seq) || (r.shader_free_event_seq && (r.shader_free_event_seq == r.pipeline_free_event_seq || r.shader_free_event_seq == r.framebuffer_free_event_seq)) || (r.pipeline_free_event_seq && r.pipeline_free_event_seq == r.framebuffer_free_event_seq)) {
+				return result(ERR_BUSY, 16);
 			}
-			return rid && serial && cell.bridge == bridge->serial && cell.child == child->serial && cell.rid == rid && cell.serial == serial && cell.use_closed.load() && cell.enqueued && !cell.event_capacity_reserved && cell.frame_slot != UINT32_MAX && cell.frame_epoch && cell.free_event && cell.free_event == cell.reserved_event && cell.free_event > b.event_seq && report_rid == rid && report_serial == serial && frame == cell.frame_slot && epoch == cell.frame_epoch && event == cell.free_event;
-		};
-		if (!matches(child->shader, 1, b.shader_rid, b.shader_serial, r.shader_rid, r.shader_serial, r.shader_frame_slot, r.shader_frame_epoch, r.shader_free_event_seq) || !matches(child->pipeline, 2, b.pipeline_rid, b.pipeline_serial, r.pipeline_rid, r.pipeline_serial, r.pipeline_frame_slot, r.pipeline_frame_epoch, r.pipeline_free_event_seq) || !matches(raster.framebuffer, 4, b.framebuffer_rid, b.framebuffer_serial, r.framebuffer_rid, r.framebuffer_serial, r.framebuffer_frame_slot, r.framebuffer_frame_epoch, r.framebuffer_free_event_seq) || (r.shader_free_event_seq && (r.shader_free_event_seq == r.pipeline_free_event_seq || r.shader_free_event_seq == r.framebuffer_free_event_seq)) || (r.pipeline_free_event_seq && r.pipeline_free_event_seq == r.framebuffer_free_event_seq)) {
-			return result(ERR_BUSY, 16);
+			if (!raster.target || !raster.target_held || !raster.target->physical.dependent_children.load()) {
+				return result(ERR_BUSY, 16);
+			}
+			raster.target->physical.dependent_children.fetch_sub(1);
+			raster.target_held = false;
+			if (child->cleanup_serial_reserved) {
+				CRASH_COND(!qualification_cleanup_serial_reservations);
+				--qualification_cleanup_serial_reservations;
+				child->cleanup_serial_reserved = false;
+			}
+			bridge->acknowledge_unit_locked(child);
+			--bridge->children;
+			--records[bridge->library].private_refs;
+			qualification_trim_cleanup_ref_credits_locked(bridge);
+			return result(OK);
 		}
-		if (!raster.target || !raster.target_held || !raster.target->physical.dependent_children.load()) {
-			return result(ERR_BUSY, 16);
-		}
-		raster.target->physical.dependent_children.fetch_sub(1);
-		raster.target_held = false;
-		if (child->cleanup_serial_reserved) {
-			CRASH_COND(!qualification_cleanup_serial_reservations);
-			--qualification_cleanup_serial_reservations;
-			child->cleanup_serial_reserved = false;
-		}
-		bridge->acknowledge_child_locked(child);
-		--bridge->children;
-		--records[bridge->library].private_refs;
-		qualification_trim_cleanup_ref_credits_locked(bridge);
-		return result(OK);
 	}
 	return result(ERR_DOES_NOT_EXIST, 17);
 }

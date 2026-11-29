@@ -6317,14 +6317,22 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 		ERR_FAIL_COND_V(render_thread_id != Thread::get_caller_id() || p_linear_pool, RID());
 		ERR_FAIL_COND_V(!p_production && qualification_dependencies.size() > 128, RID());
 		const auto bridge = qualification_dependencies[0]->bridge;
+		const bool check_production = p_production && (p_production->capture_inflight || p_sources) && p_production->serial && p_production->resources && p_production->resource_count;
+		const uintptr_t res_begin = check_production ? uintptr_t(p_production->resources) : 0;
+		const uintptr_t res_end = check_production ? uintptr_t(p_production->resources + p_production->resource_count) : 0;
 		for (auto *cell : qualification_dependencies) {
 			bool owned = !p_production && cell->bridge == bridge;
-			if (p_production && (p_production->capture_inflight || p_sources) && p_production->serial) {
-				for (uint32_t r = 0; r < p_production->resource_count && !owned; ++r) {
-					const auto &resource = p_production->resources[r];
-					for (uint32_t u = 0; u < resource.use_count; ++u) {
-						const auto &use = resource.uses[u];
-						owned |= use.physical == cell && use.request == p_production && use.request_serial == p_production->serial && use.same_physical() && use.linked();
+			if (check_production) {
+				for (auto *use = cell->production_uses; use && !owned; use = use->next) {
+					const uintptr_t uaddr = uintptr_t(use);
+					if (uaddr >= res_begin && uaddr < res_end && use->physical == cell && use->request == p_production && use->request_serial == p_production->serial && use->same_physical() && use->linked()) {
+						const auto &resource = p_production->resources[(uaddr - res_begin) / sizeof(p_production->resources[0])];
+						const uint32_t use_cap = MIN(resource.use_count, uint32_t(2));
+						const uintptr_t uses_begin = uintptr_t(resource.uses);
+						const uintptr_t uses_end = uintptr_t(resource.uses + use_cap);
+						if (uaddr >= uses_begin && uaddr < uses_end && (uaddr - uses_begin) % sizeof(resource.uses[0]) == 0) {
+							owned = true;
+						}
 					}
 				}
 			}

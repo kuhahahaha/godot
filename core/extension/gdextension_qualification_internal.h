@@ -40,6 +40,48 @@
 #include "servers/rendering/renderer_rd/storage_rd/height_frame.h"
 
 namespace GDExtensionDeviceExit {
+// Deterministic non-zero 64-bit origin-key hashes for O(1) retired-history indexing.
+inline uint64_t qualification_hash_mix64(uint64_t p_x) {
+	p_x += 0x9e3779b97f4a7c15ULL;
+	p_x = (p_x ^ (p_x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	p_x = (p_x ^ (p_x >> 27)) * 0x94d049bb133111ebULL;
+	return p_x ^ (p_x >> 31);
+}
+inline uint64_t qualification_hash_nonzero(uint64_t p_h) {
+	return p_h ? p_h : 1ULL;
+}
+inline uint64_t qualification_storage_origin_hash(uint32_t p_allocation_slot, uint64_t p_allocation_generation, uint32_t p_part, uint64_t p_create_attempt) {
+	uint64_t h = 0xcbf29ce484222325ULL;
+	h = qualification_hash_mix64(h ^ (uint64_t(p_allocation_slot) | (uint64_t(p_part) << 32)));
+	h = qualification_hash_mix64(h ^ p_allocation_generation);
+	h = qualification_hash_mix64(h ^ p_create_attempt);
+	return qualification_hash_nonzero(h);
+}
+inline uint64_t qualification_storage_origin_hash(const GDExtensionStorageCreateRequestV1 &p_req) {
+	return qualification_storage_origin_hash(p_req.allocation_slot, p_req.allocation_generation, p_req.part, p_req.create_attempt);
+}
+inline uint64_t qualification_unit_origin_hash(uint32_t p_record_slot, uint64_t p_preparation_generation, uint64_t p_operation_serial, uint32_t p_physical_unit) {
+	uint64_t h = 0xcbf29ce484222325ULL;
+	h = qualification_hash_mix64(h ^ (uint64_t(p_record_slot) | (uint64_t(p_physical_unit) << 32)));
+	h = qualification_hash_mix64(h ^ p_preparation_generation);
+	h = qualification_hash_mix64(h ^ p_operation_serial);
+	return qualification_hash_nonzero(h);
+}
+inline uint64_t qualification_unit_origin_hash(const GDExtensionNativeUnitCreateRequestV1 &p_req) {
+	return qualification_unit_origin_hash(p_req.record_slot, p_req.preparation_generation, p_req.operation_serial, p_req.physical_unit);
+}
+inline uint64_t qualification_raster_origin_hash(const GDExtensionQualificationRasterCreateV1 &p_req) {
+	return qualification_unit_origin_hash(p_req.unit);
+}
+inline uint64_t qualification_scene_depth_origin_hash(uint32_t p_allocation_slot, uint32_t p_part, uint64_t p_allocation_generation) {
+	uint64_t h = 0xcbf29ce484222325ULL;
+	h = qualification_hash_mix64(h ^ (uint64_t(p_allocation_slot) | (uint64_t(p_part) << 32)));
+	h = qualification_hash_mix64(h ^ p_allocation_generation);
+	return qualification_hash_nonzero(h);
+}
+inline uint64_t qualification_scene_depth_origin_hash(const GDExtensionStorageSceneDepthQuoteRequestV1 &p_req) {
+	return qualification_scene_depth_origin_hash(p_req.allocation_slot, p_req.part, p_req.allocation_generation);
+}
 // Shared POD validation runs on the owner before admission and again on RT.
 inline Error validate_qualification_record_v2(const GDExtensionQualificationRecordV2 &q) {
 	if (q.abi.abi_version != 2 || q.abi.struct_size != sizeof(GDExtensionDeviceExitAbi) || q.abi.reserved || !q.record_generation || !q.request_nonce || !q.library_generation || !q.qualification_session_serial || !q.attempt || q.sample_count > 512 || q.range_end < q.range_begin || q.range_end - q.range_begin != q.sample_count || q.body_groups_x != MAX(1u, (q.sample_count + 63) / 64) || !q.readback_size || q.readback_size > 16384 || (q.readback_count != 1 && q.readback_count != 3)) {
@@ -325,6 +367,8 @@ struct QualificationTicket {
 struct QualificationResource {
 	uint64_t serial = 0, rid = 0, object_serial = 0, retire_serial = 0, dependency_serial = 0;
 	uint32_t kind = 0, accepted_rt_refs = 0;
+	uint32_t resource_slot = UINT32_MAX;
+	uint32_t live_resource_index = UINT32_MAX;
 	GDExtensionQualificationSourceV1 source = {};
 	GDExtensionQualificationResourceBackingV1 backing = {};
 	GDExtensionQualificationResourceRetireV1 retirement = {};
@@ -514,6 +558,8 @@ struct Registry::QualificationBridge {
 	struct Storage {
 		uint64_t serial = 0, retire_serial = 0, dependency_serial = 0;
 		uint32_t history_index = UINT32_MAX;
+		uint32_t storage_slot = UINT32_MAX;
+		uint32_t live_storage_index = UINT32_MAX;
 		GDExtensionStorageCreateRequestV1 origin = {};
 		GDExtensionStorageBackingV1 backing = {};
 		GDExtensionStorageRetireRequestV1 retirement = {};
@@ -553,6 +599,8 @@ struct Registry::QualificationBridge {
 		uint32_t accepted_rt_refs = 0;
 		uint64_t serial = 0, retire_serial = 0, dependency_serial = 0;
 		uint32_t history_index = UINT32_MAX;
+		uint32_t unit_slot = UINT32_MAX;
+		uint32_t live_unit_index = UINT32_MAX;
 		GDExtensionNativeUnitCreateRequestV1 origin = {};
 		GDExtensionNativeUnitBackingV1 backing = {};
 		GDExtensionNativeUnitRetireReportV1 report = {};
@@ -598,9 +646,20 @@ struct Registry::QualificationBridge {
 	HashMap<uint64_t, uint32_t> storage_by_serial;
 	HashMap<uint64_t, uint32_t> storage_by_retire_serial;
 	HashMap<StorageOriginKey, uint32_t, StorageOriginKeyHasher> storage_by_origin;
+	LocalVector<Storage *> live_storage;
 	LocalVector<uint32_t> storage_free_slots;
 	uint32_t storage_next_fresh_slot = 0;
 	uint32_t storage_acknowledged_count = 0;
+	HashMap<uint64_t, QualificationResource *> resources_by_serial;
+	LocalVector<Texture *> live_textures;
+	LocalVector<uint32_t> texture_free_slots;
+	uint32_t texture_next_fresh_slot = 0;
+	LocalVector<Sampler *> live_samplers;
+	LocalVector<uint32_t> sampler_free_slots;
+	uint32_t sampler_next_fresh_slot = 0;
+	LocalVector<UniformSet *> live_sets;
+	LocalVector<uint32_t> set_free_slots;
+	uint32_t set_next_fresh_slot = 0;
 	// O(1) unacknowledged child counter across all 7 bridge child arrays (BUG-149D).
 	// Always mutated under Registry::mutex. Eliminates 270,848-pointer sweep in
 	// qualification_trim_cleanup_ref_credits_locked.
@@ -608,6 +667,64 @@ struct Registry::QualificationBridge {
 	// Compact list of active (unacknowledged) tickets for O(live_tickets) scan
 	// inside collect_retired_children_locked instead of sweeping tickets[65536].
 	LocalVector<QualificationTicket *> live_tickets;
+	struct TicketOriginKey {
+		uint64_t record_generation = 0;
+		uint64_t request_nonce = 0;
+		bool system_scalar = false;
+		bool operator==(const TicketOriginKey &p_other) const {
+			return record_generation == p_other.record_generation &&
+					request_nonce == p_other.request_nonce &&
+					system_scalar == p_other.system_scalar;
+		}
+	};
+	struct TicketOriginKeyHasher {
+		static uint32_t hash(const TicketOriginKey &p_key) {
+			uint32_t h = hash_murmur3_one_64(p_key.record_generation);
+			h = hash_murmur3_one_64(p_key.request_nonce, h);
+			h = hash_murmur3_one_32(uint32_t(p_key.system_scalar), h);
+			return hash_fmix32(h);
+		}
+	};
+	HashMap<uint64_t, uint32_t> ticket_slot_by_serial;
+	HashMap<TicketOriginKey, uint32_t, TicketOriginKeyHasher> ticket_slot_by_origin;
+	LocalVector<uint32_t> ticket_free_slots;
+	uint32_t ticket_next_fresh_slot = 0;
+
+	struct UnitOriginKey {
+		uint32_t record_slot = 0;
+		uint32_t physical_unit = 0;
+		uint64_t preparation_generation = 0;
+		uint64_t operation_serial = 0;
+		bool operator==(const UnitOriginKey &p_other) const {
+			return record_slot == p_other.record_slot &&
+					physical_unit == p_other.physical_unit &&
+					preparation_generation == p_other.preparation_generation &&
+					operation_serial == p_other.operation_serial;
+		}
+	};
+	struct UnitOriginKeyHasher {
+		static uint32_t hash(const UnitOriginKey &p_key) {
+			uint32_t h = hash_murmur3_one_32(p_key.record_slot);
+			h = hash_murmur3_one_32(p_key.physical_unit, h);
+			h = hash_murmur3_one_64(p_key.preparation_generation, h);
+			h = hash_murmur3_one_64(p_key.operation_serial, h);
+			return hash_fmix32(h);
+		}
+	};
+	HashMap<uint64_t, uint32_t> unit_slot_by_serial;
+	HashMap<uint64_t, uint32_t> unit_slot_by_retire_serial;
+	HashMap<UnitOriginKey, uint32_t, UnitOriginKeyHasher> unit_slot_by_origin;
+	LocalVector<NativeUnit *> live_units;
+	LocalVector<uint32_t> unit_free_slots;
+	uint32_t unit_next_fresh_slot = 0;
+	uint32_t unit_acknowledged_count = 0;
+
+	static TicketOriginKey ticket_origin_key(const QualificationTicket *p_ticket) {
+		if (p_ticket->system_scalar) {
+			return { p_ticket->system_origin.record_generation, p_ticket->system_origin.request_nonce, true };
+		}
+		return { p_ticket->origin.record_generation, p_ticket->origin.request_nonce, false };
+	}
 
 	template <typename T>
 	void track_unacknowledged_child_locked(T *p_child) {
@@ -633,11 +750,45 @@ struct Registry::QualificationBridge {
 			p_child->unacknowledged_tracked = false;
 		}
 	}
+	uint32_t allocate_ticket_slot_locked() {
+		while (!ticket_free_slots.is_empty()) {
+			const uint32_t slot = ticket_free_slots[ticket_free_slots.size() - 1];
+			if (slot < TICKET_CAPACITY && tickets[slot] == nullptr) {
+				return slot;
+			}
+			ticket_free_slots.resize(ticket_free_slots.size() - 1);
+		}
+		while (ticket_next_fresh_slot < TICKET_CAPACITY && tickets[ticket_next_fresh_slot] != nullptr) {
+			++ticket_next_fresh_slot;
+		}
+		return ticket_next_fresh_slot;
+	}
 	void track_ticket_locked(uint32_t p_slot, QualificationTicket *p_ticket) {
 		CRASH_COND(p_slot >= TICKET_CAPACITY || !p_ticket || tickets[p_slot] != nullptr || p_ticket->live_ticket_index != UINT32_MAX);
+		if (!ticket_free_slots.is_empty() && ticket_free_slots[ticket_free_slots.size() - 1] == p_slot) {
+			ticket_free_slots.resize(ticket_free_slots.size() - 1);
+		} else if (p_slot == ticket_next_fresh_slot) {
+			++ticket_next_fresh_slot;
+		} else if (p_slot < ticket_next_fresh_slot) {
+			ticket_free_slots.erase_unordered(p_slot);
+		} else {
+			for (uint32_t i = ticket_next_fresh_slot; i < p_slot; ++i) {
+				if (tickets[i] == nullptr) {
+					ticket_free_slots.push_back(i);
+				}
+			}
+			ticket_next_fresh_slot = p_slot + 1;
+		}
 		tickets[p_slot] = p_ticket;
 		p_ticket->live_ticket_index = live_tickets.size();
 		live_tickets.push_back(p_ticket);
+		if (p_ticket->serial) {
+			ticket_slot_by_serial.insert(p_ticket->serial, p_slot);
+		}
+		const TicketOriginKey key = ticket_origin_key(p_ticket);
+		if (key.record_generation || key.request_nonce) {
+			ticket_slot_by_origin.insert(key, p_slot);
+		}
 		track_unacknowledged_child_locked(p_ticket);
 	}
 	void remove_live_ticket_locked(QualificationTicket *p_ticket) {
@@ -659,13 +810,244 @@ struct Registry::QualificationBridge {
 		CRASH_COND(p_slot >= TICKET_CAPACITY || !p_ticket);
 		remove_live_ticket_locked(p_ticket);
 		untrack_unacknowledged_child_locked(p_ticket);
+		if (p_ticket->serial) {
+			const uint32_t *found = ticket_slot_by_serial.getptr(p_ticket->serial);
+			if (found && *found == p_slot) {
+				ticket_slot_by_serial.erase(p_ticket->serial);
+			}
+		}
+		const TicketOriginKey key = ticket_origin_key(p_ticket);
+		if (key.record_generation || key.request_nonce) {
+			const uint32_t *found = ticket_slot_by_origin.getptr(key);
+			if (found && *found == p_slot) {
+				ticket_slot_by_origin.erase(key);
+			}
+		}
 		if (tickets[p_slot] == p_ticket) {
 			tickets[p_slot] = nullptr;
+			if (p_slot + 1 == ticket_next_fresh_slot) {
+				--ticket_next_fresh_slot;
+			} else if (p_slot < ticket_next_fresh_slot) {
+				ticket_free_slots.push_back(p_slot);
+			}
 		}
 	}
 	void acknowledge_ticket_locked(QualificationTicket *p_ticket) {
 		acknowledge_child_locked(p_ticket);
 		remove_live_ticket_locked(p_ticket);
+	}
+	QualificationTicket *find_ticket_by_serial_locked(uint64_t p_serial) const {
+		if (!p_serial) {
+			return nullptr;
+		}
+		if (const uint32_t *slot = ticket_slot_by_serial.getptr(p_serial)) {
+			if (*slot < TICKET_CAPACITY) {
+				QualificationTicket *ticket = tickets[*slot];
+				if (ticket && ticket->serial == p_serial) {
+					return ticket;
+				}
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			QualificationTicket *ticket = tickets[i];
+			if (ticket && ticket->serial == p_serial) {
+				return ticket;
+			}
+		}
+#endif
+		return nullptr;
+	}
+	QualificationTicket *find_ticket_by_origin_locked(bool p_system_scalar, uint64_t p_record_generation, uint64_t p_request_nonce) const {
+		const TicketOriginKey key{ p_record_generation, p_request_nonce, p_system_scalar };
+		if (const uint32_t *slot = ticket_slot_by_origin.getptr(key)) {
+			if (*slot < TICKET_CAPACITY) {
+				QualificationTicket *ticket = tickets[*slot];
+				if (ticket && ticket->system_scalar == p_system_scalar) {
+					const uint64_t gen = p_system_scalar ? ticket->system_origin.record_generation : ticket->origin.record_generation;
+					const uint64_t nonce = p_system_scalar ? ticket->system_origin.request_nonce : ticket->origin.request_nonce;
+					if (gen == p_record_generation && nonce == p_request_nonce) {
+						return ticket;
+					}
+				}
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			QualificationTicket *ticket = tickets[i];
+			if (ticket && ticket->system_scalar == p_system_scalar) {
+				const uint64_t gen = p_system_scalar ? ticket->system_origin.record_generation : ticket->origin.record_generation;
+				const uint64_t nonce = p_system_scalar ? ticket->system_origin.request_nonce : ticket->origin.request_nonce;
+				if (gen == p_record_generation && nonce == p_request_nonce) {
+					return ticket;
+				}
+			}
+		}
+#endif
+		return nullptr;
+	}
+
+	uint32_t allocate_unit_slot_locked() {
+		while (!unit_free_slots.is_empty()) {
+			const uint32_t slot = unit_free_slots[unit_free_slots.size() - 1];
+			if (slot < UNIT_CHILD_CAPACITY && units[slot] == nullptr) {
+				return slot;
+			}
+			unit_free_slots.resize(unit_free_slots.size() - 1);
+		}
+		while (unit_next_fresh_slot < UNIT_CHILD_CAPACITY && units[unit_next_fresh_slot] != nullptr) {
+			++unit_next_fresh_slot;
+		}
+		return unit_next_fresh_slot;
+	}
+	void index_unit_slot_locked(uint32_t p_slot, NativeUnit *p_child) {
+		CRASH_COND(p_slot >= UNIT_CHILD_CAPACITY || !p_child || units[p_slot] != nullptr || p_child->live_unit_index != UINT32_MAX);
+		if (!unit_free_slots.is_empty() && unit_free_slots[unit_free_slots.size() - 1] == p_slot) {
+			unit_free_slots.resize(unit_free_slots.size() - 1);
+		} else if (p_slot == unit_next_fresh_slot) {
+			++unit_next_fresh_slot;
+		} else if (p_slot < unit_next_fresh_slot) {
+			unit_free_slots.erase_unordered(p_slot);
+		} else {
+			for (uint32_t i = unit_next_fresh_slot; i < p_slot; ++i) {
+				if (units[i] == nullptr) {
+					unit_free_slots.push_back(i);
+				}
+			}
+			unit_next_fresh_slot = p_slot + 1;
+		}
+		units[p_slot] = p_child;
+		p_child->unit_slot = p_slot;
+		p_child->live_unit_index = live_units.size();
+		live_units.push_back(p_child);
+		track_unacknowledged_child_locked(p_child);
+		if (p_child->serial) {
+			unit_slot_by_serial.insert(p_child->serial, p_slot);
+		}
+		if (p_child->retire_serial) {
+			unit_slot_by_retire_serial.insert(p_child->retire_serial, p_slot);
+		}
+		const UnitOriginKey key{ p_child->origin.record_slot, p_child->origin.physical_unit, p_child->origin.preparation_generation, p_child->origin.operation_serial };
+		unit_slot_by_origin.insert(key, p_slot);
+	}
+	void unindex_unit_slot_locked(uint32_t p_slot, NativeUnit *p_child) {
+		CRASH_COND(p_slot >= UNIT_CHILD_CAPACITY || !p_child);
+		untrack_unacknowledged_child_locked(p_child);
+		if (p_child->live_unit_index != UINT32_MAX) {
+			const uint32_t idx = p_child->live_unit_index;
+			CRASH_COND(idx >= live_units.size() || live_units[idx] != p_child);
+			const uint32_t last = live_units.size() - 1;
+			if (idx != last) {
+				NativeUnit *moved = live_units[last];
+				live_units[idx] = moved;
+				moved->live_unit_index = idx;
+			}
+			live_units.resize(last);
+			p_child->live_unit_index = UINT32_MAX;
+		}
+		if (p_child->serial) {
+			const uint32_t *found = unit_slot_by_serial.getptr(p_child->serial);
+			if (found && *found == p_slot) {
+				unit_slot_by_serial.erase(p_child->serial);
+			}
+		}
+		if (p_child->retire_serial) {
+			const uint32_t *found = unit_slot_by_retire_serial.getptr(p_child->retire_serial);
+			if (found && *found == p_slot) {
+				unit_slot_by_retire_serial.erase(p_child->retire_serial);
+			}
+		}
+		const UnitOriginKey key{ p_child->origin.record_slot, p_child->origin.physical_unit, p_child->origin.preparation_generation, p_child->origin.operation_serial };
+		const uint32_t *found_origin = unit_slot_by_origin.getptr(key);
+		if (found_origin && *found_origin == p_slot) {
+			unit_slot_by_origin.erase(key);
+		}
+		if (p_child->acknowledged && unit_acknowledged_count) {
+			--unit_acknowledged_count;
+		}
+		if (units[p_slot] == p_child) {
+			units[p_slot] = nullptr;
+			if (p_slot + 1 == unit_next_fresh_slot) {
+				--unit_next_fresh_slot;
+			} else if (p_slot < unit_next_fresh_slot) {
+				unit_free_slots.push_back(p_slot);
+			}
+		}
+		p_child->unit_slot = UINT32_MAX;
+	}
+	void acknowledge_unit_locked(NativeUnit *p_child) {
+		acknowledge_child_locked(p_child);
+		++unit_acknowledged_count;
+	}
+	NativeUnit *find_unit_by_serial_locked(uint64_t p_serial) const {
+		if (!p_serial) {
+			return nullptr;
+		}
+		if (const uint32_t *slot = unit_slot_by_serial.getptr(p_serial)) {
+			if (*slot < UNIT_CHILD_CAPACITY) {
+				NativeUnit *child = units[*slot];
+				if (child && child->serial == p_serial) {
+					return child;
+				}
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			NativeUnit *child = units[i];
+			if (child && child->serial == p_serial) {
+				return child;
+			}
+		}
+#endif
+		return nullptr;
+	}
+	NativeUnit *find_unit_by_retire_serial_locked(uint64_t p_retire_serial) const {
+		if (!p_retire_serial) {
+			return nullptr;
+		}
+		if (const uint32_t *slot = unit_slot_by_retire_serial.getptr(p_retire_serial)) {
+			if (*slot < UNIT_CHILD_CAPACITY) {
+				NativeUnit *child = units[*slot];
+				if (child && child->retire_serial == p_retire_serial) {
+					return child;
+				}
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			NativeUnit *child = units[i];
+			if (child && child->retire_serial == p_retire_serial) {
+				return child;
+			}
+		}
+#endif
+		return nullptr;
+	}
+	NativeUnit *find_unit_by_origin_locked(const GDExtensionNativeUnitCreateRequestV1 &p_req) const {
+		const UnitOriginKey key{ p_req.record_slot, p_req.physical_unit, p_req.preparation_generation, p_req.operation_serial };
+		if (const uint32_t *slot = unit_slot_by_origin.getptr(key)) {
+			if (*slot < UNIT_CHILD_CAPACITY) {
+				NativeUnit *child = units[*slot];
+				if (child && child->origin.record_slot == p_req.record_slot &&
+						child->origin.preparation_generation == p_req.preparation_generation &&
+						child->origin.operation_serial == p_req.operation_serial &&
+						child->origin.physical_unit == p_req.physical_unit) {
+					return child;
+				}
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			NativeUnit *child = units[i];
+			if (child && child->origin.record_slot == p_req.record_slot &&
+					child->origin.preparation_generation == p_req.preparation_generation &&
+					child->origin.operation_serial == p_req.operation_serial &&
+					child->origin.physical_unit == p_req.physical_unit) {
+				return child;
+			}
+		}
+#endif
+		return nullptr;
 	}
 
 	uint32_t alloc_storage_slot_locked() {
@@ -690,8 +1072,11 @@ struct Registry::QualificationBridge {
 		return STORAGE_CHILD_CAPACITY;
 	}
 	void index_storage_slot_locked(uint32_t p_slot, Storage *p_child) {
-		CRASH_COND(p_slot >= STORAGE_CHILD_CAPACITY || !p_child || storage[p_slot] != nullptr);
+		CRASH_COND(p_slot >= STORAGE_CHILD_CAPACITY || !p_child || storage[p_slot] != nullptr || p_child->live_storage_index != UINT32_MAX);
 		storage[p_slot] = p_child;
+		p_child->storage_slot = p_slot;
+		p_child->live_storage_index = live_storage.size();
+		live_storage.push_back(p_child);
 		track_unacknowledged_child_locked(p_child);
 		if (p_child->serial) {
 			storage_by_serial.insert(p_child->serial, p_slot);
@@ -705,6 +1090,18 @@ struct Registry::QualificationBridge {
 	void unindex_storage_slot_locked(uint32_t p_slot, Storage *p_child) {
 		CRASH_COND(p_slot >= STORAGE_CHILD_CAPACITY || !p_child);
 		untrack_unacknowledged_child_locked(p_child);
+		if (p_child->live_storage_index != UINT32_MAX) {
+			const uint32_t idx = p_child->live_storage_index;
+			CRASH_COND(idx >= live_storage.size() || live_storage[idx] != p_child);
+			const uint32_t last = live_storage.size() - 1;
+			if (idx != last) {
+				Storage *moved = live_storage[last];
+				live_storage[idx] = moved;
+				moved->live_storage_index = idx;
+			}
+			live_storage.resize(last);
+			p_child->live_storage_index = UINT32_MAX;
+		}
 		if (p_child->serial) {
 			const uint32_t *found = storage_by_serial.getptr(p_child->serial);
 			if (found && *found == p_slot) {
@@ -727,6 +1124,7 @@ struct Registry::QualificationBridge {
 		}
 		storage[p_slot] = nullptr;
 		storage_free_slots.push_back(p_slot);
+		p_child->storage_slot = UINT32_MAX;
 	}
 	Storage *find_storage_by_serial_locked(uint64_t p_serial) const {
 		if (!p_serial) {
@@ -741,7 +1139,7 @@ struct Registry::QualificationBridge {
 			}
 		}
 #ifdef TESTS_ENABLED
-		for (uint32_t i = 0; i < STORAGE_CHILD_CAPACITY; ++i) {
+		for (uint32_t i = 0; i < 2; ++i) {
 			Storage *child = storage[i];
 			if (child && child->serial == p_serial) {
 				return child;
@@ -763,7 +1161,7 @@ struct Registry::QualificationBridge {
 			}
 		}
 #ifdef TESTS_ENABLED
-		for (uint32_t i = 0; i < STORAGE_CHILD_CAPACITY; ++i) {
+		for (uint32_t i = 0; i < 2; ++i) {
 			Storage *child = storage[i];
 			if (child && child->retire_serial == p_retire_serial) {
 				return child;
@@ -786,7 +1184,7 @@ struct Registry::QualificationBridge {
 			}
 		}
 #ifdef TESTS_ENABLED
-		for (uint32_t i = 0; i < STORAGE_CHILD_CAPACITY; ++i) {
+		for (uint32_t i = 0; i < 2; ++i) {
 			Storage *child = storage[i];
 			if (child && child->origin.allocation_slot == p_req.allocation_slot &&
 					child->origin.allocation_generation == p_req.allocation_generation &&
@@ -797,6 +1195,219 @@ struct Registry::QualificationBridge {
 		}
 #endif
 		return nullptr;
+	}
+	template <typename T>
+	static uint32_t allocate_resource_slot_impl(T *(&p_array)[RESOURCE_CAPACITY], LocalVector<uint32_t> &r_free_slots, uint32_t &r_next_fresh_slot) {
+		while (!r_free_slots.is_empty()) {
+			const uint32_t slot = r_free_slots[r_free_slots.size() - 1];
+			if (slot < RESOURCE_CAPACITY && p_array[slot] == nullptr) {
+				return slot;
+			}
+			r_free_slots.resize(r_free_slots.size() - 1);
+		}
+		while (r_next_fresh_slot < RESOURCE_CAPACITY && p_array[r_next_fresh_slot] != nullptr) {
+			++r_next_fresh_slot;
+		}
+		return r_next_fresh_slot;
+	}
+	template <typename T>
+	void index_resource_slot_impl(T *(&p_array)[RESOURCE_CAPACITY], LocalVector<T *> &r_live, LocalVector<uint32_t> &r_free_slots, uint32_t &r_next_fresh_slot, uint32_t p_slot, T *p_child) {
+		CRASH_COND(p_slot >= RESOURCE_CAPACITY || !p_child || p_array[p_slot] != nullptr || p_child->live_resource_index != UINT32_MAX);
+		if (!r_free_slots.is_empty() && r_free_slots[r_free_slots.size() - 1] == p_slot) {
+			r_free_slots.resize(r_free_slots.size() - 1);
+		} else if (p_slot == r_next_fresh_slot) {
+			++r_next_fresh_slot;
+		} else if (p_slot < r_next_fresh_slot) {
+			r_free_slots.erase_unordered(p_slot);
+		} else {
+			for (uint32_t i = r_next_fresh_slot; i < p_slot; ++i) {
+				if (p_array[i] == nullptr) {
+					r_free_slots.push_back(i);
+				}
+			}
+			r_next_fresh_slot = p_slot + 1;
+		}
+		p_array[p_slot] = p_child;
+		p_child->resource_slot = p_slot;
+		p_child->live_resource_index = r_live.size();
+		r_live.push_back(p_child);
+		track_unacknowledged_child_locked(p_child);
+		if (p_child->serial) {
+			resources_by_serial.insert(p_child->serial, p_child);
+		}
+	}
+	template <typename T>
+	void unindex_resource_slot_impl(T *(&p_array)[RESOURCE_CAPACITY], LocalVector<T *> &r_live, LocalVector<uint32_t> &r_free_slots, uint32_t &r_next_fresh_slot, uint32_t p_slot, T *p_child) {
+		CRASH_COND(p_slot >= RESOURCE_CAPACITY || !p_child);
+		untrack_unacknowledged_child_locked(p_child);
+		if (p_child->live_resource_index != UINT32_MAX) {
+			const uint32_t idx = p_child->live_resource_index;
+			CRASH_COND(idx >= r_live.size() || r_live[idx] != p_child);
+			const uint32_t last = r_live.size() - 1;
+			if (idx != last) {
+				T *moved = r_live[last];
+				r_live[idx] = moved;
+				moved->live_resource_index = idx;
+			}
+			r_live.resize(last);
+			p_child->live_resource_index = UINT32_MAX;
+		}
+		if (p_child->serial) {
+			QualificationResource *const *found = resources_by_serial.getptr(p_child->serial);
+			if (found && *found == p_child) {
+				resources_by_serial.erase(p_child->serial);
+			}
+		}
+		if (p_array[p_slot] == p_child) {
+			p_array[p_slot] = nullptr;
+			if (p_slot + 1 == r_next_fresh_slot) {
+				--r_next_fresh_slot;
+			} else if (p_slot < r_next_fresh_slot) {
+				r_free_slots.push_back(p_slot);
+			}
+		}
+		p_child->resource_slot = UINT32_MAX;
+	}
+	uint32_t allocate_texture_slot_locked() {
+		return allocate_resource_slot_impl(textures, texture_free_slots, texture_next_fresh_slot);
+	}
+	void index_texture_slot_locked(uint32_t p_slot, Texture *p_child) {
+		index_resource_slot_impl(textures, live_textures, texture_free_slots, texture_next_fresh_slot, p_slot, p_child);
+	}
+	void unindex_texture_slot_locked(uint32_t p_slot, Texture *p_child) {
+		unindex_resource_slot_impl(textures, live_textures, texture_free_slots, texture_next_fresh_slot, p_slot, p_child);
+	}
+	uint32_t allocate_sampler_slot_locked() {
+		return allocate_resource_slot_impl(samplers, sampler_free_slots, sampler_next_fresh_slot);
+	}
+	void index_sampler_slot_locked(uint32_t p_slot, Sampler *p_child) {
+		index_resource_slot_impl(samplers, live_samplers, sampler_free_slots, sampler_next_fresh_slot, p_slot, p_child);
+	}
+	void unindex_sampler_slot_locked(uint32_t p_slot, Sampler *p_child) {
+		unindex_resource_slot_impl(samplers, live_samplers, sampler_free_slots, sampler_next_fresh_slot, p_slot, p_child);
+	}
+	uint32_t allocate_set_slot_locked() {
+		return allocate_resource_slot_impl(sets, set_free_slots, set_next_fresh_slot);
+	}
+	void index_set_slot_locked(uint32_t p_slot, UniformSet *p_child) {
+		index_resource_slot_impl(sets, live_sets, set_free_slots, set_next_fresh_slot, p_slot, p_child);
+	}
+	void unindex_set_slot_locked(uint32_t p_slot, UniformSet *p_child) {
+		unindex_resource_slot_impl(sets, live_sets, set_free_slots, set_next_fresh_slot, p_slot, p_child);
+	}
+	QualificationResource *find_resource_by_serial_locked(uint64_t p_serial, uint32_t p_kind = 0) const {
+		if (!p_serial) {
+			return nullptr;
+		}
+		if (QualificationResource *const *found = resources_by_serial.getptr(p_serial)) {
+			QualificationResource *child = *found;
+			if (child && child->serial == p_serial && (!p_kind || child->kind == p_kind)) {
+				return child;
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			if (textures[i] && textures[i]->serial == p_serial && (!p_kind || textures[i]->kind == p_kind)) {
+				return textures[i];
+			}
+		}
+		for (uint32_t i = 0; i < 2; ++i) {
+			if (samplers[i] && samplers[i]->serial == p_serial && (!p_kind || samplers[i]->kind == p_kind)) {
+				return samplers[i];
+			}
+		}
+		for (uint32_t i = 0; i < 2; ++i) {
+			if (sets[i] && sets[i]->serial == p_serial && (!p_kind || sets[i]->kind == p_kind)) {
+				return sets[i];
+			}
+		}
+#endif
+		return nullptr;
+	}
+	template <typename Fn>
+	bool any_storage_locked(Fn &&p_fn) const {
+		for (Storage *child : live_storage) {
+			if (child && p_fn(child)) {
+				return true;
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			Storage *child = storage[i];
+			if (child && child->live_storage_index == UINT32_MAX && p_fn(child)) {
+				return true;
+			}
+		}
+#endif
+		return false;
+	}
+	template <typename Fn>
+	bool any_texture_locked(Fn &&p_fn) const {
+		for (Texture *child : live_textures) {
+			if (child && p_fn(child)) {
+				return true;
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			Texture *child = textures[i];
+			if (child && child->live_resource_index == UINT32_MAX && p_fn(child)) {
+				return true;
+			}
+		}
+#endif
+		return false;
+	}
+	template <typename Fn>
+	bool any_sampler_locked(Fn &&p_fn) const {
+		for (Sampler *child : live_samplers) {
+			if (child && p_fn(child)) {
+				return true;
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			Sampler *child = samplers[i];
+			if (child && child->live_resource_index == UINT32_MAX && p_fn(child)) {
+				return true;
+			}
+		}
+#endif
+		return false;
+	}
+	template <typename Fn>
+	bool any_set_locked(Fn &&p_fn) const {
+		for (UniformSet *child : live_sets) {
+			if (child && p_fn(child)) {
+				return true;
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			UniformSet *child = sets[i];
+			if (child && child->live_resource_index == UINT32_MAX && p_fn(child)) {
+				return true;
+			}
+		}
+#endif
+		return false;
+	}
+	template <typename Fn>
+	bool any_unit_locked(Fn &&p_fn) const {
+		for (NativeUnit *child : live_units) {
+			if (child && p_fn(child)) {
+				return true;
+			}
+		}
+#ifdef TESTS_ENABLED
+		for (uint32_t i = 0; i < 2; ++i) {
+			NativeUnit *child = units[i];
+			if (child && child->live_unit_index == UINT32_MAX && p_fn(child)) {
+				return true;
+			}
+		}
+#endif
+		return false;
 	}
 	QualificationTicket *tickets[TICKET_CAPACITY] = {};
 	Storage *storage[STORAGE_CHILD_CAPACITY] = {};
@@ -847,59 +1458,94 @@ inline void Registry::QualificationBridge::collect_retired_children_locked() {
 				bridge->any_rt_occupied_matching([&](const QualificationRtCell &p_cell) { return p_cell.scene_depth_serial == child->serial; })) {
 			continue;
 		}
-		bridge->scene_depth_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial);
+		bridge->scene_depth_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial, qualification_scene_depth_origin_hash(child->origin));
 		memdelete(child);
 		child = nullptr;
 	}
-	for (uint32_t s = 0; s < QualificationBridge::STORAGE_CHILD_CAPACITY; ++s) {
-		auto *child = bridge->storage[s];
+	auto try_collect_storage = [&](Storage *child) -> bool {
 		if (child && child->acknowledged) {
 			trace_storage_child(*child, "collect_candidate");
 		}
 		if (!child || !child->acknowledged || child->history_index == UINT32_MAX || bridge->any_rt_occupied_matching([&](const QualificationRtCell &p_cell) { return p_cell.cleanup_child_serial == child->serial; }) || child->creating || child->queued || child->queue_ref_credit || child->cleanup_serial_reserved || child->maintenance_error != OK || referenced(child->physical)) {
-			continue;
+			return false;
 		}
 		{
 			MutexLock lock(child->physical.mutex);
 			if (!returned(child->physical)) {
-				continue;
+				return false;
 			}
 		}
 		trace_storage_child(*child, "collect");
 		if (bridge->storage_generation_closed(child->origin)) {
 			bridge->storage_origins.release_collected(child->history_index, child->serial);
 		} else {
-			bridge->storage_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial);
+			bridge->storage_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial, qualification_storage_origin_hash(child->origin));
 		}
-		bridge->unindex_storage_slot_locked(s, child);
-		memdelete(child);
+		return true;
+	};
+	if (bridge->storage_acknowledged_count > 0) {
+		for (uint32_t i = bridge->live_storage.size(); i-- > 0;) {
+			auto *child = bridge->live_storage[i];
+			if (try_collect_storage(child)) {
+				const uint32_t s = child->storage_slot;
+				bridge->unindex_storage_slot_locked(s, child);
+				memdelete(child);
+			}
+		}
 	}
-	for (auto *&child : bridge->units) {
+#ifdef TESTS_ENABLED
+	for (uint32_t s = 0; s < 2; ++s) {
+		auto *&child = bridge->storage[s];
+		if (child && child->live_storage_index == UINT32_MAX && try_collect_storage(child)) {
+			memdelete(child);
+			child = nullptr;
+		}
+	}
+#endif
+	auto try_collect_unit = [&](NativeUnit *child) -> bool {
 		if (!child || !child->acknowledged || child->history_index == UINT32_MAX || bridge->any_rt_occupied_matching([&](const QualificationRtCell &p_cell) { return p_cell.cleanup_child_serial == child->serial; }) || child->creating || child->queued || child->queue_ref_credit || child->cleanup_serial_reserved || child->maintenance_error != OK || child->accepted_rt_refs || referenced(child->shader) || referenced(child->pipeline) || (child->raster && referenced(child->raster->framebuffer))) {
-			continue;
+			return false;
 		}
 		{
 			MutexLock shader_lock(child->shader.mutex);
 			MutexLock pipeline_lock(child->pipeline.mutex);
 			if (!returned(child->shader) || !returned(child->pipeline)) {
-				continue;
+				return false;
 			}
 		}
 		if (child->raster) {
 			{
 				MutexLock framebuffer_lock(child->raster->framebuffer.mutex);
 				if (!returned(child->raster->framebuffer) || child->raster->target_held) {
-					continue;
+					return false;
 				}
 			}
-			bridge->raster_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial);
+			bridge->raster_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial, qualification_raster_origin_hash(child->raster->origin));
 			memdelete(child->raster);
 		} else {
-			bridge->unit_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial);
+			bridge->unit_origins.archive_retired_origin(child->history_index, child->serial, child->retire_serial, qualification_unit_origin_hash(child->origin));
 		}
-		memdelete(child);
-		child = nullptr;
+		return true;
+	};
+	if (bridge->unit_acknowledged_count > 0) {
+		for (uint32_t i = bridge->live_units.size(); i-- > 0;) {
+			auto *child = bridge->live_units[i];
+			if (try_collect_unit(child)) {
+				const uint32_t slot = child->unit_slot;
+				bridge->unindex_unit_slot_locked(slot, child);
+				memdelete(child);
+			}
+		}
 	}
+#ifdef TESTS_ENABLED
+	for (uint32_t i = 0; i < 2; ++i) {
+		auto *&child = bridge->units[i];
+		if (child && child->live_unit_index == UINT32_MAX && try_collect_unit(child)) {
+			memdelete(child);
+			child = nullptr;
+		}
+	}
+#endif
 }
 
 inline Registry::QualificationBridge::ChildMetadataStats Registry::QualificationBridge::child_metadata_stats() const {

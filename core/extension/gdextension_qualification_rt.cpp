@@ -457,12 +457,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_rt_reserve(GDExtensionQ
 		}
 	} else if (header.kind == 5) {
 		const auto q = pod<GDExtensionNativeUnitRetireRequestV1>(cell->request.ptr());
-		for (auto *child : bridge->units) {
-			if (child && child->serial == q.unit.handle_serial) {
-				cleanup_reserved = &child->cleanup_serial_reserved;
-				cleanup_child_serial = child->serial;
-				break;
-			}
+		if (auto *child = bridge->find_unit_by_serial_locked(q.unit.handle_serial)) {
+			cleanup_reserved = &child->cleanup_serial_reserved;
+			cleanup_child_serial = child->serial;
 		}
 	}
 	if (header.kind == 16) {
@@ -477,12 +474,11 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_rt_reserve(GDExtensionQ
 	QualificationBridge::NativeUnit *raster = nullptr;
 	if (header.kind == GDEXTENSION_QUALIFICATION_RT_RASTER_RETIRE_V1) {
 		const auto q = pod<GDExtensionQualificationRasterRetireRequestV1>(cell->request.ptr());
-		for (auto *child : bridge->units) {
-			if (q.raster.registry_instance == instance && child && child->raster && child->serial == q.raster.handle_serial && !child->creating && !child->acknowledged) {
+		if (q.raster.registry_instance == instance) {
+			if (auto *child = bridge->find_unit_by_serial_locked(q.raster.handle_serial); child && child->raster && !child->creating && !child->acknowledged) {
 				raster = child;
 				cleanup_reserved = &child->cleanup_serial_reserved;
 				cleanup_child_serial = child->serial;
-				break;
 			}
 		}
 		if (!raster) {
@@ -552,10 +548,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_rt_reserve(GDExtensionQ
 			return result(error, 2);
 		}
 		const auto q = pod<GDExtensionQualificationRecordV4>(cell->request.ptr());
-		for (auto *child : bridge->units) {
-			if (child && child->raster && q.depth.raster.registry_instance == instance && child->serial == q.depth.raster.handle_serial && !child->creating && !child->retiring && !child->acknowledged) {
+		if (q.depth.raster.registry_instance == instance) {
+			if (auto *child = bridge->find_unit_by_serial_locked(q.depth.raster.handle_serial); child && child->raster && !child->creating && !child->retiring && !child->acknowledged) {
 				raster = child;
-				break;
 			}
 		}
 		if (!raster || raster->accepted_rt_refs == UINT32_MAX) {
@@ -772,25 +767,19 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_rt_activate(GDExtension
 				}
 			}
 			if (cell->header.kind == 5) {
-				for (auto *child : bridge->units) {
-					if (child && child->serial == cell->cleanup_child_serial) {
-						MutexLock shader_lock(child->shader.mutex);
-						MutexLock pipeline_lock(child->pipeline.mutex);
-						no_effect = !child->creating && !child->retiring && !child->acknowledged && !child->shader.use_closed.load() && !child->pipeline.use_closed.load() && !child->shader.enqueued && !child->pipeline.enqueued && !child->shader.free_event && !child->pipeline.free_event;
-						break;
-					}
+				if (auto *child = bridge->find_unit_by_serial_locked(cell->cleanup_child_serial)) {
+					MutexLock shader_lock(child->shader.mutex);
+					MutexLock pipeline_lock(child->pipeline.mutex);
+					no_effect = !child->creating && !child->retiring && !child->acknowledged && !child->shader.use_closed.load() && !child->pipeline.use_closed.load() && !child->shader.enqueued && !child->pipeline.enqueued && !child->shader.free_event && !child->pipeline.free_event;
 				}
 			}
 			if (cell->header.kind == GDEXTENSION_QUALIFICATION_RT_RASTER_RETIRE_V1) {
-				for (auto *child : bridge->units) {
-					if (child && child->raster && child->serial == cell->cleanup_child_serial && child->serial == cell->raster_serial) {
-						MutexLock shader_lock(child->shader.mutex);
-						MutexLock pipeline_lock(child->pipeline.mutex);
-						MutexLock framebuffer_lock(child->raster->framebuffer.mutex);
-						const auto &framebuffer = child->raster->framebuffer;
-						no_effect = child->accepted_rt_refs && !child->creating && !child->retiring && !child->acknowledged && !child->shader.use_closed.load() && !child->pipeline.use_closed.load() && !framebuffer.use_closed.load() && !child->shader.enqueued && !child->pipeline.enqueued && !framebuffer.enqueued && !child->shader.reserved_event && !child->pipeline.reserved_event && !framebuffer.reserved_event && !child->shader.free_event && !child->pipeline.free_event && !framebuffer.free_event;
-						break;
-					}
+				if (auto *child = bridge->find_unit_by_serial_locked(cell->cleanup_child_serial); child && child->raster && child->serial == cell->raster_serial) {
+					MutexLock shader_lock(child->shader.mutex);
+					MutexLock pipeline_lock(child->pipeline.mutex);
+					MutexLock framebuffer_lock(child->raster->framebuffer.mutex);
+					const auto &framebuffer = child->raster->framebuffer;
+					no_effect = child->accepted_rt_refs && !child->creating && !child->retiring && !child->acknowledged && !child->shader.use_closed.load() && !child->pipeline.use_closed.load() && !framebuffer.use_closed.load() && !child->shader.enqueued && !child->pipeline.enqueued && !framebuffer.enqueued && !child->shader.reserved_event && !child->pipeline.reserved_event && !framebuffer.reserved_event && !child->shader.free_event && !child->pipeline.free_event && !framebuffer.free_event;
 				}
 			}
 			if (cell->header.kind == 16) {
@@ -913,21 +902,15 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_rt_release(GDExtensionQ
 			}
 		}
 		if (cell->header.kind == 5) {
-			for (auto *child : bridge->units) {
-				if (child && child->serial == cell->cleanup_child_serial) {
-					reserved = &child->cleanup_serial_reserved;
-					acknowledged = child->acknowledged;
-					break;
-				}
+			if (auto *child = bridge->find_unit_by_serial_locked(cell->cleanup_child_serial)) {
+				reserved = &child->cleanup_serial_reserved;
+				acknowledged = child->acknowledged;
 			}
 		}
 		if (cell->header.kind == GDEXTENSION_QUALIFICATION_RT_RASTER_RETIRE_V1) {
-			for (auto *child : bridge->units) {
-				if (child && child->raster && child->serial == cell->cleanup_child_serial && child->serial == cell->raster_serial) {
-					reserved = &child->cleanup_serial_reserved;
-					acknowledged = child->acknowledged;
-					break;
-				}
+			if (auto *child = bridge->find_unit_by_serial_locked(cell->cleanup_child_serial); child && child->raster && child->serial == cell->raster_serial) {
+				reserved = &child->cleanup_serial_reserved;
+				acknowledged = child->acknowledged;
 			}
 		}
 		if (cell->header.kind == 16) {
@@ -967,12 +950,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_rt_release(GDExtensionQ
 		cell->scene_depth_serial = 0;
 	}
 	if (cell->raster_serial) {
-		QualificationBridge::NativeUnit *raster = nullptr;
-		for (auto *child : bridge->units) {
-			if (child && child->raster && child->serial == cell->raster_serial) {
-				raster = child;
-				break;
-			}
+		QualificationBridge::NativeUnit *raster = bridge->find_unit_by_serial_locked(cell->raster_serial);
+		if (raster && !raster->raster) {
+			raster = nullptr;
 		}
 		CRASH_COND(!raster || !raster->accepted_rt_refs);
 		--raster->accepted_rt_refs;
@@ -1040,14 +1020,8 @@ void Registry::qualification_rt_dispatch(uint64_t bridge_serial, uint64_t serial
 		cell->executing = true;
 		admission = qualification_bridge_locked({ instance, bridge_serial }, true, false, bridge, rd);
 		if (cell->raster_serial) {
-			bool retained = false;
-			for (auto *child : bridge->units) {
-				if (child && child->raster && child->serial == cell->raster_serial && child->accepted_rt_refs && !child->acknowledged) {
-					retained = true;
-					break;
-				}
-			}
-			if (!retained) {
+			auto *child = bridge->find_unit_by_serial_locked(cell->raster_serial);
+			if (!child || !child->raster || !child->accepted_rt_refs || child->acknowledged) {
 				admission = ERR_DOES_NOT_EXIST;
 			}
 		}

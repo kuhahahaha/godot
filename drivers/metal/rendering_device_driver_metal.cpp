@@ -2182,6 +2182,7 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 }
 
 void RenderingDeviceDriverMetal::uniform_set_free(UniformSetID p_uniform_set) {
+	NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	MDUniformSet *obj = (MDUniformSet *)p_uniform_set.id;
 	allocator->free_buffer(obj->arg_buffer);
 	memdelete(obj);
@@ -2311,22 +2312,30 @@ struct MetalArchiveReleaseJob {
 };
 
 #ifdef __APPLE__
-// BUG-230: Declared before a pipeline-creation function's NS::AutoreleasePool so
-// Metal compiler temporaries drain first, then macOS libmalloc magazines are
-// periodically relieved during bulk cold PSO compilation (0 overhead on hits).
+// V53-R21: Keep Metal compiler temporaries draining through the local
+// NS::AutoreleasePool without firing mid-startup malloc_zone_pressure_relief
+// (which creates a -590 MB MADV_FREE_REUSABLE sawtooth across post_startup).
 struct AppleColdPsoReliefGuard {
 	bool compiled_cold = false;
 	~AppleColdPsoReliefGuard() {
-		if (!compiled_cold) {
-			return;
-		}
-		static std::atomic<uint32_t> cold_pso_count{ 0 };
-		if (((cold_pso_count.fetch_add(1u, std::memory_order_relaxed) + 1u) & 7u) == 0u) {
-			::malloc_zone_pressure_relief(nullptr, 0);
-		}
+		(void)compiled_cold;
 	}
 };
 #endif
+
+namespace {
+
+struct LocalDriverRegistry {
+	Mutex mutex;
+	LocalVector<RenderingDeviceDriverMetal *> drivers;
+};
+
+LocalDriverRegistry &get_local_driver_registry() {
+	static LocalDriverRegistry registry;
+	return registry;
+}
+
+} // namespace
 
 NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_acquire_pipeline_archive() {
 	if (!archive_active.load(std::memory_order_acquire)) {
@@ -2388,9 +2397,6 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 			print_verbose(String("Metal binary archive serialize skipped: ") + error->localizedDescription()->utf8String());
 		}
 	}
-#if defined(MACOS_ENABLED)
-	::malloc_zone_pressure_relief(nullptr, 0);
-#endif
 }
 
 void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path) {
@@ -2413,9 +2419,6 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 			print_verbose(String("Metal compute binary archive serialize skipped: ") + error->localizedDescription()->utf8String());
 		}
 	}
-#if defined(MACOS_ENABLED)
-	::malloc_zone_pressure_relief(nullptr, 0);
-#endif
 }
 
 void RenderingDeviceDriverMetal::_flush_compute_archive_task_func(void *p_userdata) {
@@ -2430,9 +2433,6 @@ void RenderingDeviceDriverMetal::_flush_compute_archive_task_func(void *p_userda
 			job->archive.reset();
 		}
 	}
-#if defined(MACOS_ENABLED)
-	::malloc_zone_pressure_relief(nullptr, 0);
-#endif
 	memdelete(job);
 }
 
@@ -2475,9 +2475,6 @@ void RenderingDeviceDriverMetal::_dispatch_compute_archive_release(NS::SharedPtr
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		p_archive.reset();
 	}
-#if defined(MACOS_ENABLED)
-	::malloc_zone_pressure_relief(nullptr, 0);
-#endif
 }
 
 void RenderingDeviceDriverMetal::_release_compute_archive_if_capped() {
@@ -2705,9 +2702,6 @@ void RenderingDeviceDriverMetal::_release_archive_task_func(void *p_userdata) {
 			job->archive.reset();
 		}
 	}
-#if defined(MACOS_ENABLED)
-	::malloc_zone_pressure_relief(nullptr, 0);
-#endif
 	memdelete(job);
 }
 
@@ -2750,9 +2744,6 @@ void RenderingDeviceDriverMetal::_dispatch_pipeline_archive_release(NS::SharedPt
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		p_archive.reset();
 	}
-#if defined(MACOS_ENABLED)
-	::malloc_zone_pressure_relief(nullptr, 0);
-#endif
 }
 
 void RenderingDeviceDriverMetal::_release_pipeline_archive_if_capped() {
@@ -3274,6 +3265,167 @@ std::atomic<uint64_t> RenderingDeviceDriverMetal::total_render_libraries_release
 std::atomic<uint64_t> RenderingDeviceDriverMetal::total_lazy_libraries_unloaded{ 0 };
 std::atomic<uint64_t> RenderingDeviceDriverMetal::total_compute_archive_hits{ 0 };
 std::atomic<uint64_t> RenderingDeviceDriverMetal::total_compute_archive_additions{ 0 };
+
+void RenderingDeviceDriverMetal::_track_warm_lazy_library(const std::shared_ptr<MDLibrary> &p_lib, bool p_is_render) {
+	if (!p_lib || !p_lib->is_lazy_library() || !p_lib->is_library_loaded()) {
+		return;
+	}
+	const uint32_t current_frame = last_segment_frame.load(std::memory_order_relaxed);
+	p_lib->mark_used_frame(current_frame);
+
+	LocalVector<std::shared_ptr<MDLibrary>> temp_refs;
+	LocalVector<WarmLazyLibraryEvict> to_evict;
+	{
+		MutexLock lock(warm_lazy_libraries_mutex);
+		LocalVector<WarmLazyLibraryEntry> &queue = p_is_render ? warm_render_lazy_libraries : warm_lazy_libraries;
+		const uint32_t max_warm = p_is_render ? MAX_WARM_RENDER_LAZY_LIBRARIES : MAX_WARM_LAZY_LIBRARIES;
+		temp_refs.reserve(queue.size());
+		uint32_t write_idx = 0;
+		for (uint32_t i = 0; i < queue.size(); ++i) {
+			std::shared_ptr<MDLibrary> locked = queue[i].library.lock();
+			if (!locked) {
+				continue;
+			}
+			if (locked.get() == p_lib.get()) {
+				temp_refs.push_back(std::move(locked));
+				continue;
+			}
+			temp_refs.push_back(std::move(locked));
+			if (write_idx != i) {
+				queue[write_idx] = std::move(queue[i]);
+			}
+			++write_idx;
+		}
+		queue.resize(write_idx);
+		queue.push_back({ p_lib });
+
+		if (queue.size() > max_warm) {
+			const uint32_t excess = queue.size() - max_warm;
+			to_evict.reserve(excess);
+			for (uint32_t i = 0; i < excess; ++i) {
+				if (std::shared_ptr<MDLibrary> locked = queue[i].library.lock()) {
+					to_evict.push_back({ std::move(locked), p_is_render });
+				}
+			}
+			const uint32_t remaining = queue.size() - excess;
+			for (uint32_t i = 0; i < remaining; ++i) {
+				queue[i] = std::move(queue[i + excess]);
+			}
+			queue.resize(remaining);
+		}
+	}
+
+	if (!to_evict.is_empty() || !temp_refs.is_empty()) {
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		for (const WarmLazyLibraryEvict &evict : to_evict) {
+			if (evict.library && evict.library->release_loaded_library()) {
+				if (evict.is_render) {
+					total_render_libraries_released.fetch_add(1, std::memory_order_relaxed);
+				}
+				total_lazy_libraries_unloaded.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		to_evict.clear();
+		temp_refs.clear();
+	}
+}
+
+bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_drawn, bool p_force_all) {
+	LocalVector<std::shared_ptr<MDLibrary>> temp_refs;
+	LocalVector<WarmLazyLibraryEvict> to_evict;
+	{
+		MutexLock lock(warm_lazy_libraries_mutex);
+		if (warm_lazy_libraries.is_empty() && warm_render_lazy_libraries.is_empty()) {
+			return false;
+		}
+		temp_refs.reserve(warm_lazy_libraries.size() + warm_render_lazy_libraries.size());
+		auto sweep_queue = [&](LocalVector<WarmLazyLibraryEntry> &r_queue, uint32_t p_idle_frames, bool p_is_render) {
+			uint32_t write_idx = 0;
+			for (uint32_t i = 0; i < r_queue.size(); ++i) {
+				std::shared_ptr<MDLibrary> locked = r_queue[i].library.lock();
+				if (!locked) {
+					continue;
+				}
+				const uint32_t used_frame = locked->get_last_used_frame();
+				const bool idle_expired = p_force_all ||
+						(p_frames_drawn >= used_frame && (p_frames_drawn - used_frame) >= p_idle_frames);
+				if (idle_expired) {
+					to_evict.push_back({ std::move(locked), p_is_render });
+					continue;
+				}
+				temp_refs.push_back(std::move(locked));
+				if (write_idx != i) {
+					r_queue[write_idx] = std::move(r_queue[i]);
+				}
+				++write_idx;
+			}
+			r_queue.resize(write_idx);
+		};
+		sweep_queue(warm_lazy_libraries, LAZY_LIB_IDLE_FRAMES, false);
+		sweep_queue(warm_render_lazy_libraries, RENDER_LAZY_LIB_IDLE_FRAMES, true);
+	}
+
+	uint32_t released_count = 0;
+	if (!to_evict.is_empty() || !temp_refs.is_empty()) {
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		for (const WarmLazyLibraryEvict &evict : to_evict) {
+			if (!evict.library) {
+				continue;
+			}
+			if (!p_force_all) {
+				const uint32_t idle_frames = evict.is_render ? RENDER_LAZY_LIB_IDLE_FRAMES : LAZY_LIB_IDLE_FRAMES;
+				const uint32_t used_frame = evict.library->get_last_used_frame();
+				if (p_frames_drawn < used_frame || (p_frames_drawn - used_frame) < idle_frames) {
+					continue;
+				}
+			}
+			if (evict.library->release_loaded_library()) {
+				++released_count;
+				if (evict.is_render) {
+					total_render_libraries_released.fetch_add(1, std::memory_order_relaxed);
+				}
+				total_lazy_libraries_unloaded.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		to_evict.clear();
+		temp_refs.clear();
+	}
+	return released_count > 0;
+}
+
+void RenderingDeviceDriverMetal::_register_local_driver() {
+	LocalDriverRegistry &reg = get_local_driver_registry();
+	MutexLock lock(reg.mutex);
+	if (!local_driver_registered) {
+		reg.drivers.push_back(this);
+		local_driver_registered = true;
+	}
+}
+
+void RenderingDeviceDriverMetal::_unregister_local_driver() {
+	LocalDriverRegistry &reg = get_local_driver_registry();
+	MutexLock lock(reg.mutex);
+	if (local_driver_registered) {
+		const int64_t idx = reg.drivers.find(this);
+		if (idx >= 0) {
+			reg.drivers.remove_at_unordered(idx);
+		}
+		local_driver_registered = false;
+	}
+}
+
+void RenderingDeviceDriverMetal::_tick_local_idle_maintenance() {
+	if (archive_tearing_down.load(std::memory_order_acquire)) {
+		return;
+	}
+	const uint32_t tick_frame = last_segment_frame.fetch_add(1u, std::memory_order_relaxed) + 1u;
+	_maybe_release_pipeline_archive(tick_frame);
+	_maybe_flush_compute_archive();
+	(void)_sweep_warm_lazy_libraries(tick_frame, false);
+	if (allocator != nullptr) {
+		allocator->trim_idle();
+	}
+}
 
 static _FORCE_INLINE_ uint32_t _metal_float_bits(float p_val) {
 	uint32_t bits = 0;
@@ -3913,17 +4065,16 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		render_pso_cache.insert(std::move(cache_key), std::move(entry));
 	}
 
-	// Release MTL::Function refs on descriptor, then unload MTL::Library LLVM AIR
-	// bitcode while preserving compact zstd MSL for transparent re-hydration (BUG-188B).
+	// Release MTL::Function refs on descriptor, then keep MDLazyLibrary warm
+	// briefly for same-frame / adjacent-frame PSO variants (Depth/Shadow/View0/View1)
+	// before deferred idle eviction reclaims LLVM AIR bitcode (BUG-188B / BUG-248).
 	desc.reset();
 	local_archive.reset();
-	if (local_vert && local_vert->release_loaded_library()) {
-		total_render_libraries_released.fetch_add(1, std::memory_order_relaxed);
-		total_lazy_libraries_unloaded.fetch_add(1, std::memory_order_relaxed);
+	if (local_vert) {
+		_track_warm_lazy_library(local_vert, true);
 	}
-	if (local_frag && local_frag->release_loaded_library()) {
-		total_render_libraries_released.fetch_add(1, std::memory_order_relaxed);
-		total_lazy_libraries_unloaded.fetch_add(1, std::memory_order_relaxed);
+	if (local_frag) {
+		_track_warm_lazy_library(local_frag, true);
 	}
 	if (render_archive_reached_cap) {
 		_release_pipeline_archive_if_capped();
@@ -4245,8 +4396,14 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 	if (dropped_kernel) {
 		dropped_kernel.reset();
 		total_compute_libraries_released.fetch_add(1, std::memory_order_relaxed);
-	} else if (local_kernel && local_kernel->release_loaded_library()) {
-		total_lazy_libraries_unloaded.fetch_add(1, std::memory_order_relaxed);
+	} else if (local_kernel) {
+		if (is_local_rendering_device() && last_segment_frame.load(std::memory_order_relaxed) == 0u && _frames_drawn == 0u) {
+			if (local_kernel->release_loaded_library()) {
+				total_lazy_libraries_unloaded.fetch_add(1, std::memory_order_relaxed);
+			}
+		} else {
+			_track_warm_lazy_library(local_kernel, false);
+		}
 	}
 	local_kernel.reset();
 	if (compute_archive_reached_cap) {
@@ -4380,8 +4537,29 @@ void RenderingDeviceDriverMetal::command_insert_breadcrumb(CommandBufferID p_cmd
 void RenderingDeviceDriverMetal::begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) {
 	_frame_index = p_frame_index;
 	_frames_drawn = p_frames_drawn;
-	_maybe_release_pipeline_archive(p_frames_drawn);
+	const uint32_t prev_segment_frame = last_segment_frame.load(std::memory_order_relaxed);
+	uint32_t effective_frame = p_frames_drawn;
+	if (is_local_rendering_device()) {
+		if (effective_frame <= prev_segment_frame && p_frames_drawn > 0u) {
+			effective_frame = prev_segment_frame + 1u;
+		}
+	}
+	last_segment_frame.store(effective_frame, std::memory_order_relaxed);
+	_maybe_release_pipeline_archive(effective_frame);
 	_maybe_flush_compute_archive();
+	(void)_sweep_warm_lazy_libraries(effective_frame, false);
+	if (allocator != nullptr && (is_local_rendering_device() || effective_frame != prev_segment_frame || effective_frame == 0u)) {
+		allocator->trim_idle();
+	}
+	if (!is_local_rendering_device()) {
+		LocalDriverRegistry &reg = get_local_driver_registry();
+		MutexLock lock(reg.mutex);
+		for (RenderingDeviceDriverMetal *local_drv : reg.drivers) {
+			if (local_drv != nullptr && local_drv != this) {
+				local_drv->_tick_local_idle_maintenance();
+			}
+		}
+	}
 }
 
 void RenderingDeviceDriverMetal::end_segment() {
@@ -4390,8 +4568,15 @@ void RenderingDeviceDriverMetal::end_segment() {
 }
 
 Error RenderingDeviceDriverMetal::end_segment_checked(bool p_nonblocking) {
-	MutexLock lock(copy_queue_mutex);
-	return _copy_queue_flush(p_nonblocking);
+	Error err = OK;
+	{
+		MutexLock lock(copy_queue_mutex);
+		err = _copy_queue_flush(p_nonblocking);
+	}
+	if (err == OK && is_local_rendering_device() && allocator != nullptr) {
+		allocator->trim_idle();
+	}
+	return err;
 }
 
 #pragma mark - Misc
@@ -4929,6 +5114,8 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 }
 
 RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
+	_unregister_local_driver();
+	archive_tearing_down.store(true, std::memory_order_release);
 	auto relief = []() {
 #ifdef __APPLE__
 		::malloc_zone_pressure_relief(nullptr, 0);
@@ -4973,6 +5160,7 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 		compute_pso_keys_by_library.clear();
 		compute_shader_owners_by_library.clear();
 	}
+	_sweep_warm_lazy_libraries(0, true);
 	{
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		pipeline_cache_free();
@@ -5184,6 +5372,10 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t 
 #endif
 
 		return ERR_CANT_CREATE;
+	}
+
+	if (is_local_rendering_device()) {
+		_register_local_driver();
 	}
 
 	return OK;

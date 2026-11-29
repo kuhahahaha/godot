@@ -80,12 +80,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_import_set(GDExtensionProd
 			continue;
 		}
 		QualificationBridge::UniformSet *child = nullptr;
-		for (auto *candidate : bridge->sets) {
-			if (candidate && candidate->serial == p_backing->resource.handle_serial) {
+		bridge->any_set_locked([&](QualificationBridge::UniformSet *candidate) {
+			if (candidate->serial == p_backing->resource.handle_serial) {
 				child = candidate;
-				break;
+				return true;
 			}
-		}
+			return false;
+		});
 		if (!child) {
 			continue;
 		}
@@ -102,10 +103,10 @@ GDExtensionDeviceSessionResultV1 Registry::production_import_set(GDExtensionProd
 			}
 		}
 		QualificationBridge::NativeUnit *unit = nullptr;
-		for (auto *candidate : bridge->units) {
-			if (candidate && origin.unit.registry_instance == instance && candidate->serial == origin.unit.handle_serial && &candidate->shader == unit_slot->uses[0].physical && &candidate->pipeline == unit_slot->uses[1].physical) {
+		if (origin.unit.registry_instance == instance) {
+			QualificationBridge::NativeUnit *candidate = bridge->find_unit_by_serial_locked(origin.unit.handle_serial);
+			if (candidate && &candidate->shader == unit_slot->uses[0].physical && &candidate->pipeline == unit_slot->uses[1].physical) {
 				unit = candidate;
-				break;
 			}
 		}
 		auto *shader = rd->shader_owner.get_or_null(unit_slot->secondary);

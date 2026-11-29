@@ -1079,13 +1079,13 @@ void main() { v[0] += K; }
 	rd.shader_destroy_modules(sh_spec);
 	CHECK(RenderingDeviceDriverMetal::get_total_compute_libraries_released() == released_before + 2u);
 
-	// MetalHeapAllocator non-local preferred block sizing: SMALL (<=64 KiB)=2 MiB, REGULAR (>64 KiB): POOL_PRIVATE=8 MiB, POOL_SHARED=8 MiB.
+	// MetalHeapAllocator non-local preferred block sizing: SMALL (<=128 KiB)=2 MiB, REGULAR (>128 KiB): POOL_PRIVATE=8 MiB, POOL_SHARED=8 MiB.
 	{
 		MetalHeapAllocator heap_alloc(mtl_device);
-		MetalBuffer priv_small = heap_alloc.new_buffer(4096u, MTL::ResourceStorageModePrivate);
-		MetalBuffer shared_small = heap_alloc.new_buffer(4096u, MTL::ResourceStorageModeShared);
-		MetalBuffer priv_reg = heap_alloc.new_buffer(128u * 1024u, MTL::ResourceStorageModePrivate);
-		MetalBuffer shared_reg = heap_alloc.new_buffer(128u * 1024u, MTL::ResourceStorageModeShared);
+		MetalBuffer priv_small = heap_alloc.new_buffer(128u * 1024u, MTL::ResourceStorageModePrivate);
+		MetalBuffer shared_small = heap_alloc.new_buffer(128u * 1024u, MTL::ResourceStorageModeShared);
+		MetalBuffer priv_reg = heap_alloc.new_buffer(256u * 1024u, MTL::ResourceStorageModePrivate);
+		MetalBuffer shared_reg = heap_alloc.new_buffer(256u * 1024u, MTL::ResourceStorageModeShared);
 		REQUIRE(priv_small.buffer.get() != nullptr);
 		REQUIRE(shared_small.buffer.get() != nullptr);
 		REQUIRE(priv_reg.buffer.get() != nullptr);
@@ -1180,8 +1180,13 @@ TEST_CASE("[ExternalOutput][Metal][BUG-188B] MDLazyLibrary retains zstd-compress
 		CHECK_FALSE(lazy->is_library_loaded());
 	}
 
-	// Part B: End-to-end MDRenderShader pipeline creation releases both vert & frag MTL::Library
-	// objects immediately, serves repeat PSOs from cache, and transparently re-hydrates for new variants.
+	// Part B: End-to-end MDRenderShader pipeline creation keeps vert & frag MTL::Library
+	// objects warm across same-frame variants (BUG-248), serves repeat PSOs from cache,
+	// evicts both after LAZY_LIB_IDLE_FRAMES idle frames via begin_segment (BUG-188B),
+	// and transparently re-hydrates for post-eviction variants.
+	auto *metal_driver = static_cast<RenderingDeviceDriverMetal *>(rd.get_device_driver());
+	REQUIRE(metal_driver != nullptr);
+
 	static constexpr const char *kVertGlsl =
 			"#version 450\n"
 			"void main() {\n"
@@ -1231,29 +1236,432 @@ TEST_CASE("[ExternalOutput][Metal][BUG-188B] MDLazyLibrary retains zstd-compress
 	const RD::PipelineColorBlendState blend = RD::PipelineColorBlendState::create_disabled(1);
 
 	const uint64_t render_rel_before = RenderingDeviceDriverMetal::get_total_render_libraries_released();
+	const uint64_t unloaded_before = RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded();
+	const uint64_t loads_before = MDLibrary::get_total_lazy_libraries_loaded();
 	const uint64_t hits_before = RenderingDeviceDriverMetal::get_total_render_pso_cache_hits();
+	const uint32_t frame_idx = metal_driver->frame_index();
+	uint32_t frame_num = metal_driver->frames_drawn();
 
-	// 1. First pipeline compiles vert + frag and immediately releases BOTH MTL::Library objects.
+	// 1. First pipeline compiles vert + frag once and keeps BOTH warm for same-frame variants.
 	const RID p1 = rd.render_pipeline_create(render_shader, fb_fmt, RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster, msaa, ds, blend);
 	REQUIRE(p1.is_valid());
-	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before + 2u);
+	CHECK(MDLibrary::get_total_lazy_libraries_loaded() == loads_before + 2u);
+	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
+	CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before);
+	CHECK(metal_driver->test_get_warm_lazy_library_count() == 2u);
 
 	// 2. Identical pipeline hits render_pso_cache with zero re-hydration.
 	const RID p2 = rd.render_pipeline_create(render_shader, fb_fmt, RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster, msaa, ds, blend);
 	REQUIRE(p2.is_valid());
 	CHECK(RenderingDeviceDriverMetal::get_total_render_pso_cache_hits() == hits_before + 1u);
-	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before + 2u);
+	CHECK(MDLibrary::get_total_lazy_libraries_loaded() == loads_before + 2u);
+	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
 
-	// 3. New pipeline state variant transparently re-hydrates vert + frag and releases both again!
+	// 3. Same-frame variant reuses warm vert + frag with ZERO redundant reloads!
 	raster.cull_mode = RD::POLYGON_CULL_BACK;
 	const RID p3 = rd.render_pipeline_create(render_shader, fb_fmt, RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster, msaa, ds, blend);
 	REQUIRE(p3.is_valid());
+	CHECK(MDLibrary::get_total_lazy_libraries_loaded() == loads_before + 2u);
+	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
+	CHECK(metal_driver->test_get_warm_lazy_library_count() == 2u);
+
+	// 4. Advancing up to RENDER_LAZY_LIB_IDLE_FRAMES - 1 keeps render libraries warm; advancing
+	// RENDER_LAZY_LIB_IDLE_FRAMES (8) idle frames via begin_segment unloads both libraries.
+	metal_driver->begin_segment(frame_idx, frame_num + RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES - 1u);
+	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
+	CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before);
+	CHECK(metal_driver->test_get_warm_lazy_library_count() == 2u);
+	frame_num += RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES;
+	metal_driver->begin_segment(frame_idx, frame_num);
+	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before + 2u);
+	CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + 2u);
+	CHECK(metal_driver->test_get_warm_lazy_library_count() == 0u);
+
+	// 5. Post-eviction variant transparently re-hydrates vert + frag from zstd and evicts after RENDER_LAZY_LIB_IDLE_FRAMES idle frames.
+	raster.cull_mode = RD::POLYGON_CULL_FRONT;
+	const RID p4 = rd.render_pipeline_create(render_shader, fb_fmt, RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster, msaa, ds, blend);
+	REQUIRE(p4.is_valid());
+	CHECK(MDLibrary::get_total_lazy_libraries_loaded() == loads_before + 4u);
+	CHECK(metal_driver->test_get_warm_lazy_library_count() == 2u);
+
+	frame_num += RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES;
+	metal_driver->begin_segment(frame_idx, frame_num);
 	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before + 4u);
+	CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + 4u);
+	CHECK(metal_driver->test_get_warm_lazy_library_count() == 0u);
 
 	rd.shader_destroy_modules(render_shader);
+	rd.free_rid(p4);
 	rd.free_rid(p3);
 	rd.free_rid(p2);
 	rd.free_rid(p1);
+	rd.free_rid(render_shader);
+	rd.submit();
+	rd.sync();
+}
+
+TEST_CASE("[ExternalOutput][Metal][BUG-248] MDLazyLibrary deferred idle eviction avoids redundant same-frame/adjacent-frame reloads and enforces bounded warm cap") {
+	RenderingContextDriverMetal context;
+	REQUIRE(context.initialize() == OK);
+	RenderingDevice rd;
+	REQUIRE(rd.initialize(&context) == OK);
+	struct FinalizeGuard {
+		RenderingDevice &rd;
+		~FinalizeGuard() { rd.finalize(); }
+	} guard{ rd };
+
+	auto *metal_driver = static_cast<RenderingDeviceDriverMetal *>(rd.get_device_driver());
+	REQUIRE(metal_driver != nullptr);
+	const uint32_t frame_idx = metal_driver->frame_index();
+	uint32_t frame_num = metal_driver->frames_drawn();
+
+	CHECK(RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES == 4u);
+	CHECK(RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES == 16u);
+	CHECK(RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES == 8u);
+	CHECK(RenderingDeviceDriverMetal::MAX_WARM_RENDER_LAZY_LIBRARIES == 16u);
+
+	// Part A: Same-frame and adjacent-frame render PSO variants reuse warm MTL::Library with 0 reloads,
+	// refreshing last-used frame on reuse and evicting exactly after RENDER_LAZY_LIB_IDLE_FRAMES (8) idle frames.
+	{
+		static constexpr const char *kVertGlsl =
+				"#version 450\n"
+				"void main() {\n"
+				"    vec2 p = vec2(gl_VertexIndex == 1 ? 3.0 : -1.0, gl_VertexIndex == 2 ? 3.0 : -1.0);\n"
+				"    gl_Position = vec4(p, 0.248, 1.0);\n"
+				"}\n";
+		static constexpr const char *kFragGlsl =
+				"#version 450\n"
+				"layout(location = 0) out vec4 out_color;\n"
+				"void main() {\n"
+				"    out_color = vec4(0.248, 0.4, 0.6, 1.0);\n"
+				"}\n";
+
+		String err;
+		RD::ShaderStageSPIRVData vs;
+		vs.shader_stage = RD::SHADER_STAGE_VERTEX;
+		vs.spirv = rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_VERTEX, String::utf8(kVertGlsl), RD::SHADER_LANGUAGE_GLSL, &err, false);
+		REQUIRE(err.is_empty());
+		RD::ShaderStageSPIRVData fs;
+		fs.shader_stage = RD::SHADER_STAGE_FRAGMENT;
+		fs.spirv = rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_FRAGMENT, String::utf8(kFragGlsl), RD::SHADER_LANGUAGE_GLSL, &err, false);
+		REQUIRE(err.is_empty());
+
+		Vector<RD::ShaderStageSPIRVData> stages;
+		stages.push_back(vs);
+		stages.push_back(fs);
+		const Vector<uint8_t> bc = rd.shader_compile_binary_from_spirv(stages, "bug248_render_multipass");
+		REQUIRE(!bc.is_empty());
+		const RID shader = rd.shader_create_from_bytecode(bc);
+		REQUIRE(shader.is_valid());
+
+		Vector<RD::AttachmentFormat> attachments;
+		RD::AttachmentFormat color_att;
+		color_att.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+		color_att.samples = RD::TEXTURE_SAMPLES_1;
+		color_att.usage_flags = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+		attachments.push_back(color_att);
+		const RD::FramebufferFormatID fb_fmt = rd.framebuffer_format_create(attachments);
+		REQUIRE(fb_fmt != RD::INVALID_FORMAT_ID);
+
+		const uint64_t loads_before = MDLibrary::get_total_lazy_libraries_loaded();
+		const uint64_t render_rel_before = RenderingDeviceDriverMetal::get_total_render_libraries_released();
+		const uint64_t unloaded_before = RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded();
+
+		RD::PipelineRasterizationState raster;
+		const RD::PipelineMultisampleState msaa;
+		const RD::PipelineDepthStencilState ds;
+		const RD::PipelineColorBlendState blend = RD::PipelineColorBlendState::create_disabled(1);
+
+		// Pass 1 (Depth/main) & Pass 2 (Shadow/cull back) in the same frame: only 2 loads total (vert + frag).
+		const RID p_pass1 = rd.render_pipeline_create(shader, fb_fmt, RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster, msaa, ds, blend);
+		REQUIRE(p_pass1.is_valid());
+		raster.cull_mode = RD::POLYGON_CULL_BACK;
+		const RID p_pass2 = rd.render_pipeline_create(shader, fb_fmt, RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster, msaa, ds, blend);
+		REQUIRE(p_pass2.is_valid());
+		CHECK(MDLibrary::get_total_lazy_libraries_loaded() == loads_before + 2u);
+		CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before);
+
+		// Advance 1 frame (< LAZY_LIB_IDLE_FRAMES) and compile Pass 3 (SubViewport/cull front):
+		// still 0 redundant reloads AND refreshes last-used frame to frame_num + 1.
+		frame_num += 1u;
+		metal_driver->begin_segment(frame_idx, frame_num);
+		CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before);
+		raster.cull_mode = RD::POLYGON_CULL_FRONT;
+		const RID p_pass3 = rd.render_pipeline_create(shader, fb_fmt, RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster, msaa, ds, blend);
+		REQUIRE(p_pass3.is_valid());
+		CHECK(MDLibrary::get_total_lazy_libraries_loaded() == loads_before + 2u);
+		CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
+
+		// Render libraries stay warm up to RENDER_LAZY_LIB_IDLE_FRAMES - 1, then evict at RENDER_LAZY_LIB_IDLE_FRAMES (8).
+		metal_driver->begin_segment(frame_idx, frame_num + RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES - 1u);
+		CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before);
+		frame_num += RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES;
+		metal_driver->begin_segment(frame_idx, frame_num);
+		CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before + 2u);
+		CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + 2u);
+		CHECK(metal_driver->test_get_warm_lazy_library_count() == 0u);
+
+		rd.free_rid(p_pass3);
+		rd.free_rid(p_pass2);
+		rd.free_rid(p_pass1);
+		rd.free_rid(shader);
+	}
+
+	// Part B: Specialized compute shader reuses warm MTL::Library across specialization variants
+	// and evicts after LAZY_LIB_IDLE_FRAMES idle frames without incrementing render release count.
+	{
+		static constexpr const char *kSpecComputeGlsl =
+				"#version 450\n"
+				"layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n"
+				"layout(constant_id = 0) const uint kAdd = 1u;\n"
+				"layout(set = 0, binding = 0, std430) buffer OutBuf { uint x[]; };\n"
+				"void main() { x[0] += kAdd; }\n";
+
+		String err;
+		RD::ShaderStageSPIRVData cs;
+		cs.shader_stage = RD::SHADER_STAGE_COMPUTE;
+		cs.spirv = rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, String::utf8(kSpecComputeGlsl), RD::SHADER_LANGUAGE_GLSL, &err, false);
+		REQUIRE(err.is_empty());
+		Vector<RD::ShaderStageSPIRVData> stages;
+		stages.push_back(cs);
+		const Vector<uint8_t> bc = rd.shader_compile_binary_from_spirv(stages, "bug248_spec_compute");
+		REQUIRE(!bc.is_empty());
+		const RID shader = rd.shader_create_from_bytecode(bc);
+		REQUIRE(shader.is_valid());
+
+		const uint64_t loads_before = MDLibrary::get_total_lazy_libraries_loaded();
+		const uint64_t render_rel_before = RenderingDeviceDriverMetal::get_total_render_libraries_released();
+		const uint64_t unloaded_before = RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded();
+
+		Vector<RD::PipelineSpecializationConstant> spec_a;
+		RD::PipelineSpecializationConstant sc_a;
+		sc_a.constant_id = 0;
+		sc_a.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+		sc_a.int_value = 10u;
+		spec_a.push_back(sc_a);
+
+		Vector<RD::PipelineSpecializationConstant> spec_b;
+		RD::PipelineSpecializationConstant sc_b;
+		sc_b.constant_id = 0;
+		sc_b.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+		sc_b.int_value = 20u;
+		spec_b.push_back(sc_b);
+
+		const RID p_a = rd.compute_pipeline_create(shader, spec_a);
+		REQUIRE(p_a.is_valid());
+		const RID p_b = rd.compute_pipeline_create(shader, spec_b);
+		REQUIRE(p_b.is_valid());
+		CHECK(MDLibrary::get_total_lazy_libraries_loaded() == loads_before + 1u);
+		CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before);
+		CHECK(metal_driver->test_get_warm_lazy_library_count() == 1u);
+
+		frame_num += RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES;
+		metal_driver->begin_segment(frame_idx, frame_num);
+		CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + 1u);
+		CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
+		CHECK(metal_driver->test_get_warm_lazy_library_count() == 0u);
+
+		rd.free_rid(p_b);
+		rd.free_rid(p_a);
+		rd.free_rid(shader);
+	}
+
+	// Part C: Exceeding MAX_WARM_LAZY_LIBRARIES (6) immediately evicts oldest entries outside lock.
+	{
+		const uint32_t total_shaders = RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES + 2u;
+		Vector<RID> shaders;
+		Vector<RID> pipes;
+		shaders.reserve(total_shaders);
+		pipes.reserve(total_shaders);
+
+		const uint64_t unloaded_before = RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded();
+		for (uint32_t i = 0; i < total_shaders; ++i) {
+			const String src = vformat(
+					"#version 450\n"
+					"layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n"
+					"layout(constant_id = 0) const uint kTag = %du;\n"
+					"layout(set = 0, binding = 0, std430) buffer OutBuf { uint x[]; };\n"
+					"void main() { x[0] += kTag + %du; }\n",
+					int(i + 1u), int(i + 100u));
+			String err;
+			RD::ShaderStageSPIRVData cs;
+			cs.shader_stage = RD::SHADER_STAGE_COMPUTE;
+			cs.spirv = rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, src, RD::SHADER_LANGUAGE_GLSL, &err, false);
+			REQUIRE(err.is_empty());
+			Vector<RD::ShaderStageSPIRVData> stages;
+			stages.push_back(cs);
+			const Vector<uint8_t> bc = rd.shader_compile_binary_from_spirv(stages, vformat("bug248_cap_%d", int(i)));
+			REQUIRE(!bc.is_empty());
+			const RID sh = rd.shader_create_from_bytecode(bc);
+			REQUIRE(sh.is_valid());
+			const RID pipe = rd.compute_pipeline_create(sh);
+			REQUIRE(pipe.is_valid());
+			shaders.push_back(sh);
+			pipes.push_back(pipe);
+			CHECK(metal_driver->test_get_warm_lazy_library_count() <= RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES);
+		}
+		CHECK(metal_driver->test_get_warm_lazy_library_count() == RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES);
+		CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + 2u);
+
+		frame_num += RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES;
+		metal_driver->begin_segment(frame_idx, frame_num);
+		CHECK(metal_driver->test_get_warm_lazy_library_count() == 0u);
+		CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + total_shaders);
+
+		for (int i = pipes.size() - 1; i >= 0; --i) {
+			rd.free_rid(pipes[i]);
+			rd.free_rid(shaders[i]);
+		}
+	}
+
+	rd.submit();
+	rd.sync();
+}
+
+TEST_CASE("[ExternalOutput][Metal][R15] Render MDLazyLibrary queue is isolated from compute FIFO eviction and short idle sweep") {
+	CHECK(RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES == 4u);
+	CHECK(RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES == 16u);
+	CHECK(RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES == 8u);
+	CHECK(RenderingDeviceDriverMetal::MAX_WARM_RENDER_LAZY_LIBRARIES == 16u);
+
+	RenderingContextDriverMetal context;
+	REQUIRE(context.initialize() == OK);
+	RenderingDevice rd;
+	REQUIRE(rd.initialize(&context) == OK);
+	struct FinalizeGuard {
+		RenderingDevice &rd;
+		~FinalizeGuard() { rd.finalize(); }
+	} guard{ rd };
+
+	auto *metal_driver = static_cast<RenderingDeviceDriverMetal *>(rd.get_device_driver());
+	REQUIRE(metal_driver != nullptr);
+	const uint32_t frame_idx = metal_driver->frame_index();
+	uint32_t frame_num = metal_driver->frames_drawn();
+
+	static constexpr const char *kVertGlsl =
+			"#version 450\n"
+			"void main() {\n"
+			"    vec2 p = vec2(gl_VertexIndex == 1 ? 3.0 : -1.0, gl_VertexIndex == 2 ? 3.0 : -1.0);\n"
+			"    gl_Position = vec4(p, 0.15, 1.0);\n"
+			"}\n";
+	static constexpr const char *kFragGlsl =
+			"#version 450\n"
+			"layout(location = 0) out vec4 out_color;\n"
+			"void main() {\n"
+			"    out_color = vec4(0.15, 0.3, 0.6, 1.0);\n"
+			"}\n";
+
+	String err;
+	RD::ShaderStageSPIRVData vs;
+	vs.shader_stage = RD::SHADER_STAGE_VERTEX;
+	vs.spirv = rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_VERTEX, String::utf8(kVertGlsl), RD::SHADER_LANGUAGE_GLSL, &err, false);
+	REQUIRE(err.is_empty());
+	RD::ShaderStageSPIRVData fs;
+	fs.shader_stage = RD::SHADER_STAGE_FRAGMENT;
+	fs.spirv = rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_FRAGMENT, String::utf8(kFragGlsl), RD::SHADER_LANGUAGE_GLSL, &err, false);
+	REQUIRE(err.is_empty());
+	Vector<RD::ShaderStageSPIRVData> render_stages;
+	render_stages.push_back(vs);
+	render_stages.push_back(fs);
+	const Vector<uint8_t> render_bc = rd.shader_compile_binary_from_spirv(render_stages, "r15_render_isolation");
+	REQUIRE(!render_bc.is_empty());
+	const RID render_shader = rd.shader_create_from_bytecode(render_bc);
+	REQUIRE(render_shader.is_valid());
+
+	Vector<RD::AttachmentFormat> attachments;
+	RD::AttachmentFormat color_att;
+	color_att.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+	color_att.samples = RD::TEXTURE_SAMPLES_1;
+	color_att.usage_flags = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	attachments.push_back(color_att);
+	const RD::FramebufferFormatID fb_fmt = rd.framebuffer_format_create(attachments);
+	REQUIRE(fb_fmt != RD::INVALID_FORMAT_ID);
+
+	RD::PipelineRasterizationState raster;
+	const RD::PipelineMultisampleState msaa;
+	const RD::PipelineDepthStencilState ds;
+	const RD::PipelineColorBlendState blend = RD::PipelineColorBlendState::create_disabled(1);
+
+	const uint64_t render_rel_before = RenderingDeviceDriverMetal::get_total_render_libraries_released();
+	const RID r_pipe1 = rd.render_pipeline_create(render_shader, fb_fmt, RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster, msaa, ds, blend);
+	REQUIRE(r_pipe1.is_valid());
+	CHECK(metal_driver->test_get_warm_render_lazy_library_count() == 2u);
+	CHECK(metal_driver->test_get_warm_compute_lazy_library_count() == 0u);
+
+	// Churn past MAX_WARM_LAZY_LIBRARIES with specialized compute shaders:
+	// compute FIFO eviction MUST NOT evict the warm render libraries.
+	const uint32_t compute_count = RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES + 2u;
+	Vector<RID> comp_shaders;
+	Vector<RID> comp_pipes;
+	comp_shaders.reserve(compute_count);
+	comp_pipes.reserve(compute_count);
+	const uint64_t unloaded_before = RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded();
+	for (uint32_t i = 0; i < compute_count; ++i) {
+		const String src = vformat(
+				"#version 450\n"
+				"layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n"
+				"layout(constant_id = 0) const uint kTag = %du;\n"
+				"layout(set = 0, binding = 0, std430) buffer OutBuf { uint x[]; };\n"
+				"void main() { x[0] += kTag + %du; }\n",
+				int(i + 1u), int(i + 500u));
+		RD::ShaderStageSPIRVData cs;
+		cs.shader_stage = RD::SHADER_STAGE_COMPUTE;
+		cs.spirv = rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, src, RD::SHADER_LANGUAGE_GLSL, &err, false);
+		REQUIRE(err.is_empty());
+		Vector<RD::ShaderStageSPIRVData> cstages;
+		cstages.push_back(cs);
+		const Vector<uint8_t> cbc = rd.shader_compile_binary_from_spirv(cstages, vformat("r15_iso_comp_%d", int(i)));
+		REQUIRE(!cbc.is_empty());
+		const RID csh = rd.shader_create_from_bytecode(cbc);
+		REQUIRE(csh.is_valid());
+		const RID cpipe = rd.compute_pipeline_create(csh);
+		REQUIRE(cpipe.is_valid());
+		comp_shaders.push_back(csh);
+		comp_pipes.push_back(cpipe);
+	}
+	CHECK(metal_driver->test_get_warm_compute_lazy_library_count() == RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES);
+	CHECK(metal_driver->test_get_warm_render_lazy_library_count() == 2u);
+	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
+	CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + 2u);
+
+	// Advance 1 frame and create a new render PSO variant: reuses warm render libraries with ZERO
+	// MDLazyLibrary reloads and refreshes their last-used frame independently of compute libraries.
+	frame_num += 1u;
+	metal_driver->begin_segment(frame_idx, frame_num);
+	const uint64_t loads_before_variant = MDLibrary::get_total_lazy_libraries_loaded();
+	raster.cull_mode = RD::POLYGON_CULL_BACK;
+	const RID r_pipe2 = rd.render_pipeline_create(render_shader, fb_fmt, RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster, msaa, ds, blend);
+	REQUIRE(r_pipe2.is_valid());
+	CHECK(MDLibrary::get_total_lazy_libraries_loaded() == loads_before_variant);
+	CHECK(metal_driver->test_get_warm_render_lazy_library_count() == 2u);
+
+	// After LAZY_LIB_IDLE_FRAMES (4) since compute creation (3 < RENDER_LAZY_LIB_IDLE_FRAMES since r_pipe2),
+	// compute libraries evict cleanly while render libraries remain warm.
+	frame_num += RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES - 1u;
+	metal_driver->begin_segment(frame_idx, frame_num);
+	CHECK(metal_driver->test_get_warm_compute_lazy_library_count() == 0u);
+	CHECK(metal_driver->test_get_warm_render_lazy_library_count() == 2u);
+	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
+	CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + compute_count);
+
+	// After RENDER_LAZY_LIB_IDLE_FRAMES - 1 (7) since r_pipe2, render libraries stay warm;
+	// after RENDER_LAZY_LIB_IDLE_FRAMES (8) since r_pipe2, render libraries cleanly unload.
+	frame_num += RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES - RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES;
+	metal_driver->begin_segment(frame_idx, frame_num);
+	CHECK(metal_driver->test_get_warm_render_lazy_library_count() == 2u);
+	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before);
+	frame_num += 1u;
+	metal_driver->begin_segment(frame_idx, frame_num);
+	CHECK(metal_driver->test_get_warm_render_lazy_library_count() == 0u);
+	CHECK(RenderingDeviceDriverMetal::get_total_render_libraries_released() == render_rel_before + 2u);
+	CHECK(RenderingDeviceDriverMetal::get_total_lazy_libraries_unloaded() == unloaded_before + compute_count + 2u);
+
+	for (int i = comp_pipes.size() - 1; i >= 0; --i) {
+		rd.free_rid(comp_pipes[i]);
+		rd.free_rid(comp_shaders[i]);
+	}
+	rd.free_rid(r_pipe2);
+	rd.free_rid(r_pipe1);
 	rd.free_rid(render_shader);
 	rd.submit();
 	rd.sync();
@@ -2041,8 +2449,9 @@ TEST_CASE("[ExternalOutput][BUG-215] device_session_qualification_compile_comput
 }
 
 TEST_CASE("[ExternalOutput][Metal][BUG-234][BUG-241A][BUG-243A] MetalHeapAllocator and MDRingBuffer trim_idle thresholds reclaim stale buffers, empty heaps, and excess ring segments") {
-	CHECK(MetalHeapAllocator::EMPTY_BLOCK_IDLE_EPOCHS == 10u);
-	CHECK(MetalHeapAllocator::RECYCLE_IDLE_EPOCHS == 8u);
+	CHECK(MetalHeapAllocator::SMALL_ALLOC_THRESHOLD == 128ull * 1024u);
+	CHECK(MetalHeapAllocator::EMPTY_BLOCK_IDLE_EPOCHS == 4u);
+	CHECK(MetalHeapAllocator::RECYCLE_IDLE_EPOCHS == 3u);
 	CHECK(MDRingBuffer::IDLE_RESET_SHRINK_THRESHOLD == 4u);
 
 	RenderingContextDriverMetal context;
@@ -2056,9 +2465,18 @@ TEST_CASE("[ExternalOutput][Metal][BUG-234][BUG-241A][BUG-243A] MetalHeapAllocat
 		MetalHeapAllocator heap_alloc(metal_driver->get_device());
 		const MTL::ResourceOptions shared_opts = MTL::ResourceStorageModeShared;
 
-		MetalBuffer buf = heap_alloc.new_buffer(128u * 1024u, shared_opts);
+		// 128 KiB routes into the 2 MiB small-object sub-pool (<= SMALL_ALLOC_THRESHOLD).
+		MetalBuffer small_buf = heap_alloc.new_buffer(128u * 1024u, shared_opts);
+		REQUIRE(small_buf.buffer.get() != nullptr);
+		CHECK(small_buf.allocation.kind == MetalAllocation::Kind::POOL);
+		CHECK(small_buf.allocation.pool == MetalHeapAllocator::POOL_SHARED_SMALL);
+		heap_alloc.free_buffer(small_buf);
+
+		// 256 KiB routes into regular 8 MiB POOL_SHARED (> SMALL_ALLOC_THRESHOLD).
+		MetalBuffer buf = heap_alloc.new_buffer(256u * 1024u, shared_opts);
 		REQUIRE(buf.buffer.get() != nullptr);
 		CHECK(buf.allocation.kind == MetalAllocation::Kind::POOL);
+		CHECK(buf.allocation.pool == MetalHeapAllocator::POOL_SHARED);
 
 		MetalAllocatorStats stats = {};
 		heap_alloc.get_stats(stats);
@@ -2072,11 +2490,16 @@ TEST_CASE("[ExternalOutput][Metal][BUG-234][BUG-241A][BUG-243A] MetalHeapAllocat
 			heap_alloc.get_stats(stats);
 			CHECK(stats.pools[MetalHeapAllocator::POOL_SHARED].allocation_count == 1u);
 			CHECK(stats.pools[MetalHeapAllocator::POOL_SHARED].block_count == 1u);
+			CHECK_FALSE(heap_alloc.test_is_sole_block_purgeable_empty(MetalHeapAllocator::POOL_SHARED));
 		}
 		heap_alloc.trim_idle();
 		heap_alloc.get_stats(stats);
 		CHECK(stats.pools[MetalHeapAllocator::POOL_SHARED].allocation_count == 0u);
 		CHECK(stats.pools[MetalHeapAllocator::POOL_SHARED].block_count == 1u);
+		// When stale eviction empties the sole block at RECYCLE_IDLE_EPOCHS,
+		// mark its backing heap PurgeableStateEmpty immediately so physical pages
+		// are reclaimed right away rather than waiting EMPTY_BLOCK_IDLE_EPOCHS.
+		CHECK(heap_alloc.test_is_sole_block_purgeable_empty(MetalHeapAllocator::POOL_SHARED));
 
 		for (uint64_t i = 1; i < MetalHeapAllocator::EMPTY_BLOCK_IDLE_EPOCHS; ++i) {
 			heap_alloc.trim_idle();
@@ -2137,6 +2560,93 @@ TEST_CASE("[ExternalOutput][Metal][BUG-241C] macOS Metal UMA defaults frame_queu
 	CHECK(p2 == p0);
 	metal_driver->buffer_free(dyn_buf);
 	context.driver_free(driver_base);
+}
+
+TEST_CASE("[ExternalOutput][Metal][R17] Main-device begin_segment sweeps idle local-device compute libraries, compute_archive, and allocator pools") {
+	REQUIRE(RenderingDevice::get_singleton() == nullptr);
+	RenderingContextDriverMetal context;
+	REQUIRE(context.initialize() == OK);
+
+	// Non-local (main) driver drives per-frame begin_segment() ticks.
+	RenderingDeviceDriver *main_driver_base = context.driver_create();
+	REQUIRE(main_driver_base != nullptr);
+	auto *main_driver = static_cast<RenderingDeviceDriverMetal *>(main_driver_base);
+	REQUIRE(main_driver->initialize(0, 2) == OK);
+
+	// Local RenderingDevice (like particle_local_device) compiles a specialized compute shader
+	// and never calls begin_segment() again after startup.
+	{
+		RenderingDevice local_rd;
+		REQUIRE(local_rd.initialize(&context) == OK);
+		struct LocalFinalizeGuard {
+			RenderingDevice &rd;
+			~LocalFinalizeGuard() { rd.finalize(); }
+		} local_guard{ local_rd };
+
+		auto *local_driver = static_cast<RenderingDeviceDriverMetal *>(local_rd.get_device_driver());
+		REQUIRE(local_driver != nullptr);
+
+		static constexpr const char *kLocalSpecComp =
+				"#version 450\n"
+				"layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n"
+				"layout(constant_id = 0) const uint kVal = 1u;\n"
+				"layout(set = 0, binding = 0, std430) buffer OutBuf { uint x[]; };\n"
+				"void main() { x[0] += kVal; }\n";
+
+		String err;
+		RD::ShaderStageSPIRVData cs;
+		cs.shader_stage = RD::SHADER_STAGE_COMPUTE;
+		cs.spirv = local_rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, String::utf8(kLocalSpecComp), RD::SHADER_LANGUAGE_GLSL, &err, false);
+		REQUIRE(err.is_empty());
+		Vector<RD::ShaderStageSPIRVData> stages;
+		stages.push_back(cs);
+		const Vector<uint8_t> bc = local_rd.shader_compile_binary_from_spirv(stages, "r17_local_idle_comp");
+		REQUIRE(!bc.is_empty());
+		const RID sh = local_rd.shader_create_from_bytecode(bc);
+		REQUIRE(sh.is_valid());
+		const RID pipe = local_rd.compute_pipeline_create(sh);
+		REQUIRE(pipe.is_valid());
+
+		CHECK(local_driver->test_get_warm_compute_lazy_library_count() == 1u);
+		CHECK(local_driver->is_compute_archive_active());
+
+		// Allocate and free a 256 KiB private buffer directly on the local allocator.
+		MetalAllocator *local_alloc = local_driver->get_allocator();
+		REQUIRE(local_alloc != nullptr);
+		MetalBuffer scratch = local_alloc->new_buffer(256u * 1024u, MTL::ResourceStorageModePrivate);
+		REQUIRE(scratch.buffer.get() != nullptr);
+		local_alloc->free_buffer(scratch);
+
+		// Drive main-device frames WITHOUT calling local_driver->begin_segment()
+		// or local_rd.submit()/sync(). Frames 1..3 release compute_archive.
+		for (uint32_t f = 1u; f <= 3u; ++f) {
+			main_driver->begin_segment(f & 1u, f);
+		}
+		CHECK_FALSE(local_driver->is_compute_archive_active());
+
+		// Frame 4 reaches LAZY_LIB_IDLE_FRAMES (4) and evicts warm local compute MDLazyLibrary.
+		main_driver->begin_segment(0u, 4u);
+		CHECK(local_driver->test_get_warm_compute_lazy_library_count() == 0u);
+
+		// Frames 5..7 cover RECYCLE_IDLE_EPOCHS (3) + EMPTY_BLOCK_IDLE_EPOCHS (4)
+		// and release the idle empty regular block on local_alloc.
+		for (uint32_t f = 5u; f <= 7u; ++f) {
+			main_driver->begin_segment(f & 1u, f);
+		}
+#ifdef DEBUG_ENABLED
+		MetalAllocatorStats stats = {};
+		local_alloc->get_stats(stats);
+		CHECK(stats.pools[MetalHeapAllocator::POOL_PRIVATE].allocation_count == 0u);
+		CHECK(stats.pools[MetalHeapAllocator::POOL_PRIVATE].block_count == 0u);
+#endif
+
+		local_rd.free_rid(pipe);
+		local_rd.free_rid(sh);
+		local_rd.submit();
+		local_rd.sync();
+	}
+
+	context.driver_free(main_driver_base);
 }
 #endif
 

@@ -144,30 +144,28 @@ uint64_t MetalHeapAllocator::_max_recycled_bytes(uint32_t p_pool) const {
 	if (local_device) {
 		switch (p_pool) {
 			case POOL_PRIVATE:
-				return 8ull * 1024 * 1024;
 			case POOL_SHARED:
 			case POOL_SHARED_WC:
-				return 4ull * 1024 * 1024;
+				return 2ull * 1024 * 1024;
 			case POOL_PRIVATE_SMALL:
 			case POOL_SHARED_SMALL:
 			case POOL_SHARED_WC_SMALL:
 				return 1ull * 1024 * 1024;
 			default:
-				return 4ull * 1024 * 1024;
+				return 2ull * 1024 * 1024;
 		}
 	}
 	switch (p_pool) {
 		case POOL_PRIVATE:
-			return 8ull * 1024 * 1024;
 		case POOL_SHARED:
 		case POOL_SHARED_WC:
-			return 8ull * 1024 * 1024;
+			return 4ull * 1024 * 1024;
 		case POOL_PRIVATE_SMALL:
 		case POOL_SHARED_SMALL:
 		case POOL_SHARED_WC_SMALL:
 			return 2ull * 1024 * 1024;
 		default:
-			return 8ull * 1024 * 1024;
+			return 4ull * 1024 * 1024;
 	}
 }
 
@@ -442,6 +440,12 @@ void MetalHeapAllocator::_free_allocation(MetalAllocation &p_allocation) {
 	}
 	p_allocation.invalidate();
 
+	if (old_heap.get() != nullptr) {
+		old_heap->setPurgeableState(MTL::PurgeableStateEmpty);
+		NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		old_heap.reset();
+	}
+
 	for (MetalBuffer &old : evicted_block_buffers) {
 		old.buffer.reset();
 		_free_allocation(old.allocation);
@@ -450,7 +454,7 @@ void MetalHeapAllocator::_free_allocation(MetalAllocation &p_allocation) {
 
 MetalBuffer MetalHeapAllocator::new_buffer(NS::UInteger p_length, MTL::ResourceOptions p_options) {
 	// On local devices the regular shared/private pools are already compact
-	// (4-8 MiB) and pre-warmed by RD init; avoid splitting <= 64 KiB scratch
+	// (4-8 MiB) and pre-warmed by RD init; avoid splitting <= 128 KiB scratch
 	// buffers into extra 1 MiB sub-pool heaps.
 	uint32_t pool_index = local_device ? _pool_for_options(p_options) : select_pool(p_options, p_length);
 	// Placement-heap resources inherit the heap's hazard tracking; strip
@@ -672,6 +676,10 @@ void MetalHeapAllocator::trim_idle() {
 	const uint64_t epoch = idle_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
 	LocalVector<MetalBuffer> evicted_buffers;
 	LocalVector<NS::SharedPtr<MTL::Heap>> evicted_heaps;
+	uint32_t sole_recycled_block[POOL_COUNT];
+	for (uint32_t p = 0; p < POOL_COUNT; p++) {
+		sole_recycled_block[p] = UINT32_MAX;
+	}
 
 	for (uint32_t p = 0; p < POOL_COUNT; p++) {
 		Pool &pool = pools[p];
@@ -681,6 +689,20 @@ void MetalHeapAllocator::trim_idle() {
 		}
 
 		if (!pool.recycled_buffers.is_empty()) {
+			uint32_t live_blocks = 0;
+			uint32_t sole_idx = UINT32_MAX;
+			for (uint32_t bi = 0; bi < pool.blocks.size(); bi++) {
+				if (pool.blocks[bi].heap.get() != nullptr) {
+					live_blocks++;
+					sole_idx = bi;
+				}
+			}
+			if (live_blocks == 1 && sole_idx != UINT32_MAX &&
+					pool.blocks[sole_idx].live > 0 &&
+					pool.blocks[sole_idx].live == pool.blocks[sole_idx].recycled_count) {
+				sole_recycled_block[p] = sole_idx;
+			}
+
 			uint32_t write_idx = 0;
 			for (uint32_t i = 0; i < pool.recycled_buffers.size(); i++) {
 				RecycledBuffer &entry = pool.recycled_buffers[i];
@@ -733,10 +755,36 @@ void MetalHeapAllocator::trim_idle() {
 	const bool released_resources = !evicted_heaps.is_empty() || !evicted_buffers.is_empty();
 	if (released_resources) {
 		NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		for (NS::SharedPtr<MTL::Heap> &old_heap : evicted_heaps) {
+			if (old_heap.get() != nullptr) {
+				old_heap->setPurgeableState(MTL::PurgeableStateEmpty);
+			}
+		}
 		evicted_heaps.clear();
 		for (MetalBuffer &old : evicted_buffers) {
 			old.buffer.reset();
 			_free_allocation(old.allocation);
+		}
+	}
+
+	// When a sole block held only recycled allocations and stale eviction just
+	// emptied it at RECYCLE_IDLE_EPOCHS, mark its backing heap PurgeableStateEmpty
+	// immediately instead of waiting an additional EMPTY_BLOCK_IDLE_EPOCHS.
+	if (!evicted_buffers.is_empty()) {
+		for (uint32_t p = 0; p < POOL_COUNT; p++) {
+			const uint32_t bi = sole_recycled_block[p];
+			if (bi == UINT32_MAX) {
+				continue;
+			}
+			Pool &pool = pools[p];
+			SpinLockGuard lock(pool.mutex);
+			if (bi < pool.blocks.size()) {
+				Block &block = pool.blocks[bi];
+				if (block.heap.get() != nullptr && block.live == 0 && !block.purgeable_empty) {
+					block.heap->setPurgeableState(MTL::PurgeableStateEmpty);
+					block.purgeable_empty = true;
+				}
+			}
 		}
 	}
 }
@@ -747,6 +795,25 @@ void MetalHeapAllocator::get_stats(MetalAllocatorStats &r_stats) {
 		SpinLockGuard lock(pools[p].mutex);
 		r_stats.pools[p] = pools[p].stats;
 	}
+}
+#endif
+
+#ifdef TESTS_ENABLED
+bool MetalHeapAllocator::test_is_sole_block_purgeable_empty(uint32_t p_pool) {
+	if (p_pool >= POOL_COUNT) {
+		return false;
+	}
+	Pool &pool = pools[p_pool];
+	SpinLockGuard lock(pool.mutex);
+	uint32_t live_blocks = 0;
+	bool purgeable = false;
+	for (const Block &block : pool.blocks) {
+		if (block.heap.get() != nullptr) {
+			live_blocks++;
+			purgeable = block.purgeable_empty;
+		}
+	}
+	return live_blocks == 1 && purgeable;
 }
 #endif
 

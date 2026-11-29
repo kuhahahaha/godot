@@ -137,6 +137,22 @@ private:
 	GDExtensionOutputStatusV1 _external_seal_body(RID, const uint8_t *, const GDExtensionOutputCommonInputV1 &, const uint8_t *);
 	Error _external_cancel_body(RID, const uint8_t *);
 	Error _external_withdraw_body(RID, uint64_t);
+	struct FastRefreshViewFilter {
+		uint32_t mode = GDEXTENSION_FAST_REFRESH_VIEW_SELECT_LEGACY_ANY;
+		uint32_t view_index = 0;
+		uint64_t view_id = 0;
+		uint64_t viewport_rid = 0;
+	};
+	static uint32_t particles_external_select_fast_refresh_slot(const ExternalOutputOwner &p_owner, const FastRefreshViewFilter &p_filter);
+	Error _particles_external_prepare_fast_refresh_slot(
+			RenderingDevice *p_rd,
+			uint64_t p_particles_rid,
+			const FastRefreshViewFilter &p_filter,
+			bool p_has_host_affine,
+			const float p_current_host_affine[12],
+			const float p_previous_host_affine[12],
+			bool p_batch_mode,
+			GDExtensionFastRefreshTargetsV1 &r_out_targets);
 	static ParticlesStorage *singleton;
 
 	/* EFFECTS */
@@ -675,10 +691,44 @@ public:
 		return (!p_skip_validate || p_multi_mesh_count != 0u) && p_capacity > 0u;
 	}
 	int32_t particles_external_begin_fast_refresh_v1(const GDExtensionFastRefreshBeginInputV1 *p_input, GDExtensionFastRefreshTargetsV1 *p_out_targets);
+	int32_t particles_external_begin_fast_refresh_v2(const GDExtensionFastRefreshBeginInputV2 *p_input, GDExtensionFastRefreshTargetsV1 *p_out_targets);
 	int32_t particles_external_end_fast_refresh_v1(const GDExtensionFastRefreshEndInputV1 *p_input);
 	int32_t particles_external_release_fast_refresh_v1(uint64_t p_particles_rid, uint32_t p_slot_index);
 	int32_t particles_external_begin_fast_refresh_batch_v1(uint32_t p_count, const GDExtensionFastRefreshBeginInputV1 *p_inputs, GDExtensionFastRefreshTargetsV1 *p_out_targets);
+	int32_t particles_external_begin_fast_refresh_batch_v2(uint32_t p_count, const GDExtensionFastRefreshBeginInputV2 *p_inputs, GDExtensionFastRefreshTargetsV1 *p_out_targets);
 	int32_t particles_external_end_fast_refresh_batch_v1(uint32_t p_count, const GDExtensionFastRefreshEndInputV1 *p_inputs, uint32_t p_flags, int32_t *p_out_errors);
+#ifdef TESTS_ENABLED
+	struct Gap30MultiViewTestFixture {
+		struct SlotSpec {
+			uint32_t view_index = 0;
+			uint32_t inflight_index = 0;
+			uint64_t view_id = 0;
+			uint64_t viewport_rid = 0;
+			uint64_t present_seq = 1;
+			uint64_t lease_serial = 1;
+			bool adopted = true;
+			uint64_t current_records_rid = 0;
+			uint64_t output_meta_rid = 0;
+			uint64_t guard_status_rid = 0;
+			uint64_t protected_commands_rid = 0;
+		};
+		ParticlesStorage *storage = nullptr;
+		ExternalOutputOwner *owner = nullptr;
+		RenderingDevice *rd = nullptr;
+		RID particles_rid;
+		LocalVector<ExternalOutputStorage *> slot_storages;
+		LocalVector<uint32_t> installed_slots;
+		GDExtensionDeviceExit::ProductionOutputPin *caller_pins = nullptr;
+		Gap30MultiViewTestFixture() = default;
+		Gap30MultiViewTestFixture(const Gap30MultiViewTestFixture &) = delete;
+		Gap30MultiViewTestFixture &operator=(const Gap30MultiViewTestFixture &) = delete;
+		Error create(RenderingDevice &p_rd, uint32_t p_max_views, uint32_t p_max_inflight, const SlotSpec *p_slots, uint32_t p_slot_count, GDExtensionDeviceExit::ProductionOutputPin *p_pins);
+		void set_view_closed(uint32_t p_view_index, bool p_closed);
+		void set_view_occupied(uint32_t p_view_index, bool p_occupied);
+		void destroy();
+		~Gap30MultiViewTestFixture();
+	};
+#endif
 
 	virtual void particles_free(RID p_rid) override;
 

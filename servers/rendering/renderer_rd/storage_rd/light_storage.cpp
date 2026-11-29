@@ -48,6 +48,13 @@ LightStorage *LightStorage::get_singleton() {
 	return singleton;
 }
 
+#ifdef TESTS_ENABLED
+LightStorage::LightStorage(NativeHoldTestTag) {
+	singleton = this;
+	native_hold_test_minimal = true;
+}
+#endif
+
 LightStorage::LightStorage() {
 	singleton = this;
 
@@ -81,6 +88,14 @@ LightStorage::LightStorage() {
 }
 
 LightStorage::~LightStorage() {
+#ifdef TESTS_ENABLED
+	if (native_hold_test_minimal) {
+		if (singleton == this) {
+			singleton = nullptr;
+		}
+		return;
+	}
+#endif
 	free_reflection_data();
 	free_light_data();
 

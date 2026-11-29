@@ -42,9 +42,21 @@
 
 class RenderDataRD;
 
+#ifdef TESTS_ENABLED
+namespace RendererSceneRenderImplementation {
+class TestMobileNativePassSelection;
+} // namespace RendererSceneRenderImplementation
+#endif
+
 namespace RendererRD {
 
 class LightStorage : public RendererLightStorage {
+#ifdef TESTS_ENABLED
+	friend class ::RendererSceneRenderImplementation::TestMobileNativePassSelection;
+	struct NativeHoldTestTag {};
+	explicit LightStorage(NativeHoldTestTag);
+	bool native_hold_test_minimal = false;
+#endif
 public:
 	enum ShadowAtlastQuadrant : uint32_t {
 		QUADRANT_SHIFT = 27,

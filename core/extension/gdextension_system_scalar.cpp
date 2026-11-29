@@ -69,7 +69,7 @@ GDExtensionDeviceSessionResultV1 Registry::system_scalar_record(GDExtensionQuali
 		Error error = qualification_bridge_locked(ref, true, true, bridge, rd);
 		if (error != OK) return scalar_result(error, error == ERR_UNAUTHORIZED ? 15 : 16);
 		if (q->library_generation != records[bridge->library].snapshot.library_generation) return scalar_result(ERR_INVALID_DATA, 16);
-		for (auto *old : bridge->tickets) if (old && old->system_scalar && old->system_origin.record_generation == q->record_generation && old->system_origin.request_nonce == q->request_nonce) {
+		if (auto *old = bridge->find_ticket_by_origin_locked(true, q->record_generation, q->request_nonce)) {
 			if (old->acknowledged) return scalar_result(ERR_DOES_NOT_EXIST, 17);
 			if (memcmp(&old->system_origin, q, sizeof(*q))) return scalar_result(ERR_INVALID_DATA, 16);
 			*out_ticket = { instance, old->serial };
@@ -77,9 +77,17 @@ GDExtensionDeviceSessionResultV1 Registry::system_scalar_record(GDExtensionQuali
 			return scalar_result(OK);
 		}
 		QualificationBridge::NativeUnit *unit = nullptr;
-		for (auto *candidate : bridge->units) if (candidate && !candidate->creating && !candidate->retiring && !candidate->acknowledged && candidate->backing.unit.registry_instance == instance && candidate->backing.unit.handle_serial == q->unit.unit.handle_serial && !memcmp(&candidate->backing, &q->unit, sizeof(q->unit)) && candidate->backing.state == 1 && candidate->backing.known_mask == 3 && !candidate->backing.possible_mask) { unit = candidate; break; }
+		if (q->unit.unit.registry_instance == instance) {
+			if (auto *candidate = bridge->find_unit_by_serial_locked(q->unit.unit.handle_serial); candidate && !candidate->creating && !candidate->retiring && !candidate->acknowledged && candidate->backing.unit.registry_instance == instance && candidate->backing.unit.handle_serial == q->unit.unit.handle_serial && !memcmp(&candidate->backing, &q->unit, sizeof(q->unit)) && candidate->backing.state == 1 && candidate->backing.known_mask == 3 && !candidate->backing.possible_mask) {
+				unit = candidate;
+			}
+		}
 		QualificationBridge::Storage *output = nullptr;
-		for (auto *candidate : bridge->storage) if (candidate && !candidate->creating && !candidate->retiring && !candidate->acknowledged && candidate->origin.allocation_generation == q->output_allocation_generation && candidate->backing.backing.registry_instance == instance && candidate->backing.backing.handle_serial == q->output.backing.handle_serial && !memcmp(&candidate->backing, &q->output, sizeof(q->output))) { output = candidate; break; }
+		if (q->output.backing.registry_instance == instance) {
+			if (auto *candidate = bridge->find_storage_by_serial_locked(q->output.backing.handle_serial); candidate && !candidate->creating && !candidate->retiring && !candidate->acknowledged && candidate->origin.allocation_generation == q->output_allocation_generation && candidate->backing.backing.registry_instance == instance && candidate->backing.backing.handle_serial == q->output.backing.handle_serial && !memcmp(&candidate->backing, &q->output, sizeof(q->output))) {
+				output = candidate;
+			}
+		}
 		if (!unit || !output || unit->shader.use_closed.load() || unit->pipeline.use_closed.load() || output->physical.use_closed.load()) return scalar_result(ERR_UNAUTHORIZED, 16);
 		if (!rd->driver->native_call_observation_supported()) return scalar_result(ERR_UNAVAILABLE, 18);
 		if (!rd->_thread_safe_.try_lock()) return scalar_result(ERR_BUSY, 19);
@@ -88,8 +96,7 @@ GDExtensionDeviceSessionResultV1 Registry::system_scalar_record(GDExtensionQuali
 		auto *pipeline = rd->compute_pipeline_owner.get_or_null(RID::from_uint64(q->unit.pipeline_rid));
 		auto *buffer = rd->storage_buffer_owner.get_or_null(RID::from_uint64(q->output.rid));
 		if (!shader || !pipeline || !buffer || shader->qualification_return != &unit->shader || pipeline->qualification_return != &unit->pipeline || buffer->qualification_return != &output->physical || pipeline->shader.get_id() != q->unit.shader_rid || buffer->backing_serial != q->output.backing_serial || pipeline->push_constant_size || pipeline->set_formats.size() != 1 || shader->uniform_sets.size() != 1 || shader->uniform_sets[0].size() != 1 || shader->uniform_sets[0][0].binding != 0 || shader->uniform_sets[0][0].type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER || !shader->uniform_sets[0][0].writable || pipeline->local_group_size[0] != 1 || pipeline->local_group_size[1] != 1 || pipeline->local_group_size[2] != 1 || rd->_recording_error() != OK || rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active || rd->draw_graph.has_driver_callbacks()) return scalar_result(ERR_INVALID_DATA, 16);
-		uint32_t slot = 0;
-		for (; slot < QualificationBridge::TICKET_CAPACITY && bridge->tickets[slot]; ++slot) {}
+		const uint32_t slot = bridge->allocate_ticket_slot_locked();
 		const uint32_t refs_needed = bridge->cleanup_refs_reserved ? 1 : 3;
 		if (slot == QualificationBridge::TICKET_CAPACITY || private_limit < refs_needed || records[bridge->library].private_refs > private_limit - refs_needed || !qualification_serial_capacity(2) || !rd->next_qualification_object_serial || rd->next_qualification_object_serial == UINT64_MAX) return scalar_result(ERR_PARAMETER_RANGE_ERROR, 19);
 		error = system_scalar_native_capacity(*rd->driver, rd->draw_graph.qualification_command_count(), rd->transfer_worker_pool_max_size, uint32_t(bytes), rd->download_staging_buffers.block_size);
@@ -226,16 +233,12 @@ GDExtensionDeviceSessionResultV1 Registry::system_scalar_observe(GDExtensionQual
 		Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
 		if (error != OK) return scalar_result(error, 17);
 		if (ticket_ref.registry_instance != instance || !ticket_ref.handle_serial) return scalar_result(ERR_INVALID_DATA, 17);
-		bool found = false;
-		for (auto *ticket : bridge->tickets) if (ticket && ticket->system_scalar && !ticket->acknowledged && ticket->serial == ticket_ref.handle_serial) {
-			if (ticket->system_set_return_error != OK) {
-				scalar_report(ticket, out);
-				return scalar_result(ticket->system_set_return_error, 16);
-			}
-			found = true;
-			break;
+		QualificationTicket *ticket = bridge->find_ticket_by_serial_locked(ticket_ref.handle_serial);
+		if (!ticket || !ticket->system_scalar || ticket->acknowledged) return scalar_result(ERR_DOES_NOT_EXIST, 17);
+		if (ticket->system_set_return_error != OK) {
+			scalar_report(ticket, out);
+			return scalar_result(ticket->system_set_return_error, 16);
 		}
-		if (!found) return scalar_result(ERR_DOES_NOT_EXIST, 17);
 	}
 	Error error = qualification_schedule(ref, ticket_ref.handle_serial, 3, *budget);
 	if (error != OK) return scalar_result(error, 17);
@@ -243,7 +246,7 @@ GDExtensionDeviceSessionResultV1 Registry::system_scalar_observe(GDExtensionQual
 	QualificationBridge *bridge = nullptr; RenderingDevice *rd = nullptr;
 	error = qualification_bridge_locked(ref, false, false, bridge, rd);
 	if (error != OK) return scalar_result(error, 17);
-	for (auto *ticket : bridge->tickets) if (ticket && ticket->system_scalar && !ticket->acknowledged && ticket->serial == ticket_ref.handle_serial) {
+	if (auto *ticket = bridge->find_ticket_by_serial_locked(ticket_ref.handle_serial); ticket && ticket->system_scalar && !ticket->acknowledged) {
 		scalar_report(ticket, out);
 		return scalar_result(ticket->system_set_return_error, ticket->system_set_return_error == OK ? 0 : 16);
 	}
@@ -258,7 +261,7 @@ GDExtensionDeviceSessionResultV1 Registry::system_scalar_facts(GDExtensionQualif
 	Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
 	if (error != OK) return scalar_result(error, 17);
 	if (ticket_ref.registry_instance != instance || !ticket_ref.handle_serial) return scalar_result(ERR_INVALID_DATA, 17);
-	for (auto *ticket : bridge->tickets) if (ticket && ticket->system_scalar && !ticket->acknowledged && ticket->serial == ticket_ref.handle_serial) {
+	if (auto *ticket = bridge->find_ticket_by_serial_locked(ticket_ref.handle_serial); ticket && ticket->system_scalar && !ticket->acknowledged) {
 		if (!revision || revision != ticket->system_report.revision || first > ticket->facts.size()) return scalar_result(ERR_INVALID_DATA, 17);
 		const uint32_t count = MIN(capacity, ticket->facts.size() - first);
 		for (uint32_t i = 0; i < count; ++i) facts[i] = ticket->facts[first + i];
@@ -276,7 +279,7 @@ GDExtensionDeviceSessionResultV1 Registry::system_scalar_copy(GDExtensionQualifi
 	Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
 	if (error != OK) return scalar_result(error, 17);
 	if (ticket_ref.registry_instance != instance || !ticket_ref.handle_serial) return scalar_result(ERR_INVALID_DATA, 17);
-	for (auto *ticket : bridge->tickets) if (ticket && ticket->system_scalar && !ticket->acknowledged && ticket->serial == ticket_ref.handle_serial) {
+	if (auto *ticket = bridge->find_ticket_by_serial_locked(ticket_ref.handle_serial); ticket && ticket->system_scalar && !ticket->acknowledged) {
 		if (!revision || revision != ticket->system_report.revision || ticket->system_report.state != 8 || !ticket->physically_retired.load() || ticket->result.is_null() || !ticket->readback_complete(0) || capacity != ticket->system_report.owned_size || capacity != ticket->result->bytes.size()) return scalar_result(ERR_BUSY, 16);
 		memcpy(bytes, ticket->result->bytes.ptr(), capacity);
 		*written = capacity;
@@ -292,9 +295,8 @@ GDExtensionDeviceSessionResultV1 Registry::system_scalar_cancel(GDExtensionQuali
 		Error error = qualification_bridge_locked(ref, false, false, bridge, rd);
 		if (error != OK) return scalar_result(error, 17);
 		if (ticket_ref.registry_instance != instance || !ticket_ref.handle_serial) return scalar_result(ERR_INVALID_DATA, 17);
-		QualificationTicket *ticket = nullptr;
-		for (auto *candidate : bridge->tickets) if (candidate && candidate->system_scalar && !candidate->acknowledged && candidate->serial == ticket_ref.handle_serial) { ticket = candidate; break; }
-		if (!ticket) return scalar_result(ERR_DOES_NOT_EXIST, 17);
+		QualificationTicket *ticket = bridge->find_ticket_by_serial_locked(ticket_ref.handle_serial);
+		if (!ticket || !ticket->system_scalar || ticket->acknowledged) return scalar_result(ERR_DOES_NOT_EXIST, 17);
 		if (ticket->stop_requested) return scalar_result(OK);
 		if (ticket->report.state == 8 || (ticket->admission_closed && ticket->physically_retired.load())) return scalar_result(ERR_BUSY, 16);
 		ticket->stop_requested = true;

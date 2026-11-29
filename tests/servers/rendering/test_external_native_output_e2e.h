@@ -6585,3 +6585,496 @@ void main() {
 		return out;
 	}
 };
+
+struct Gap30TestHarness {
+	using SlotSpec = RendererRD::ParticlesStorage::Gap30MultiViewTestFixture::SlotSpec;
+	using BeginV1Fn = int32_t (*)(const GDExtensionFastRefreshBeginInputV1 *, GDExtensionFastRefreshTargetsV1 *);
+	using BeginV2Fn = int32_t (*)(const GDExtensionFastRefreshBeginInputV2 *, GDExtensionFastRefreshTargetsV1 *);
+	using BeginBatchV1Fn = int32_t (*)(uint32_t, const GDExtensionFastRefreshBeginInputV1 *, GDExtensionFastRefreshTargetsV1 *);
+	using BeginBatchV2Fn = int32_t (*)(uint32_t, const GDExtensionFastRefreshBeginInputV2 *, GDExtensionFastRefreshTargetsV1 *);
+
+	static constexpr uint32_t MAX_TEST_SLOTS = 4;
+
+	Enrollment enrollment;
+	GDExtensionProductionAttachmentRefV1 attachment = {};
+	GDExtensionDeviceExit::ProductionRequest *requests[MAX_TEST_SLOTS] = {};
+	GDExtensionProductionRequestRefV1 req_refs[MAX_TEST_SLOTS] = {};
+	GDExtensionDeviceExit::ProductionOutputPin pins[MAX_TEST_SLOTS];
+	uint32_t slot_count = 0;
+	uint32_t private_before = 0;
+	uint32_t device_before = 0;
+	RendererRD::ParticlesStorage::Gap30MultiViewTestFixture ps_fixture;
+	bool initialized = false;
+
+	BeginV1Fn begin_v1 = nullptr;
+	BeginV2Fn begin_v2 = nullptr;
+	BeginBatchV1Fn begin_batch_v1 = nullptr;
+	BeginBatchV2Fn begin_batch_v2 = nullptr;
+
+	void init(uint32_t p_max_views, uint32_t p_max_inflight, const SlotSpec *p_specs, uint32_t p_slot_count, uint64_t p_op_base) {
+		using namespace GDExtensionDeviceExit;
+		REQUIRE(p_slot_count > 0);
+		REQUIRE(p_slot_count <= MAX_TEST_SLOTS);
+
+		begin_v1 = reinterpret_cast<BeginV1Fn>(GDExtension::get_interface_function("ange_external_output_begin_fast_refresh_v1"));
+		begin_v2 = reinterpret_cast<BeginV2Fn>(GDExtension::get_interface_function("ange_external_output_begin_fast_refresh_v2"));
+		begin_batch_v1 = reinterpret_cast<BeginBatchV1Fn>(GDExtension::get_interface_function("ange_external_output_begin_fast_refresh_batch_v1"));
+		begin_batch_v2 = reinterpret_cast<BeginBatchV2Fn>(GDExtension::get_interface_function("ange_external_output_begin_fast_refresh_batch_v2"));
+		REQUIRE(begin_v1 != nullptr);
+		REQUIRE(begin_v2 != nullptr);
+		REQUIRE(begin_batch_v1 != nullptr);
+		REQUIRE(begin_batch_v2 != nullptr);
+
+		auto &registry = *enrollment.registry;
+		private_before = registry.records[0].private_refs;
+		device_before = registry.device_records[0].refs;
+
+		const GDExtensionProductionCapacityV1 whole = {
+			production_dto_abi<GDExtensionProductionCapacityV1>(),
+			MAX_TEST_SLOTS, MAX_TEST_SLOTS, MAX_TEST_SLOTS, 32, MAX_TEST_SLOTS, 128, 0, MAX_TEST_SLOTS, 256, 0
+		};
+		GDExtensionProductionMetadataQuoteV1 quote = {};
+		GDExtensionProductionInstallationReportV1 report = {};
+		REQUIRE(registry.production_quote(&Enrollment::ABI, { Enrollment::INSTANCE, 5 }, { Enrollment::INSTANCE, 9 }, { Enrollment::INSTANCE, 6 }, { Enrollment::INSTANCE, 7 }, &whole, &quote).native_error == OK);
+		REQUIRE(registry.production_accept(&Enrollment::ABI, { Enrollment::INSTANCE, 5 }, { Enrollment::INSTANCE, 9 }, { Enrollment::INSTANCE, 6 }, { Enrollment::INSTANCE, 7 }, { Enrollment::INSTANCE, 3 }, &quote, &attachment, &report).native_error == OK);
+		CHECK(report.state == GDEXTENSION_PRODUCTION_INSTALL_ACCEPTED_V1);
+
+		struct PinProbe {
+			Registry *registry = nullptr;
+			RenderingDevice *rd = nullptr;
+			ProductionOutputPin *target = nullptr;
+			Error err = ERR_UNCONFIGURED;
+		} probe{ &registry, &enrollment.rd, nullptr, ERR_UNCONFIGURED };
+		auto pin_receiver = +[](void *p_userdata, GDExtensionProductionPhysicalContextRefV1, GDExtensionProductionRequestRefV1, const GDExtensionProductionOperationV1 *) {
+			auto &p = *static_cast<PinProbe *>(p_userdata);
+			p.err = p.registry->production_output_pin_current(*p.rd, *p.target);
+		};
+		REQUIRE(registry.production_install_record_receiver({ Enrollment::INSTANCE, 5 }, attachment, pin_receiver, &probe, nullptr) == OK);
+		REQUIRE(registry.production_open({ Enrollment::INSTANCE, 5 }, attachment).native_error == OK);
+
+		const GDExtensionProductionCapacityV1 single = {
+			production_dto_abi<GDExtensionProductionCapacityV1>(),
+			1, 1, 1, 8, 1, 32, 0, 1, 64, 0
+		};
+		enrollment.driver.execution_thread = Thread::get_caller_id();
+		registry.device_records[0].execution_thread = Thread::get_caller_id();
+		registry.phase = Registry::Phase::RUNNING;
+		enrollment.rd.render_thread_id = Thread::get_caller_id();
+		enrollment.rd.is_main_instance = true;
+
+		slot_count = p_slot_count;
+		for (uint32_t i = 0; i < slot_count; ++i) {
+			REQUIRE(enrollment.reserve(attachment, single, p_op_base + i, requests[i]) == OK);
+			REQUIRE(requests[i] != nullptr);
+			req_refs[i] = { Enrollment::INSTANCE, requests[i]->serial };
+			probe.target = &pins[i];
+			probe.err = ERR_UNCONFIGURED;
+			{
+				MutexLock lock(registry.mutex);
+				requests[i]->frozen = true;
+				requests[i]->next_action = 0;
+				requests[i]->graph_count = 0;
+				requests[i]->control.state = ProductionControlState::EXECUTING;
+				requests[i]->control.serial = 1;
+				requests[i]->control.input.kind = ProductionControlKind::RECORD;
+				requests[i]->control.input.output_cancel = false;
+				REQUIRE(registry.production_record_receive_locked(*requests[i], enrollment.rd, nullptr) == OK);
+			}
+			REQUIRE(probe.err == OK);
+			REQUIRE_FALSE(pins[i].is_empty());
+			requests[i]->control.state = ProductionControlState::OWNER_CONSUMED;
+		}
+
+		REQUIRE(ps_fixture.create(enrollment.rd, p_max_views, p_max_inflight, p_specs, slot_count, pins) == OK);
+		initialized = true;
+	}
+
+	void teardown() {
+		if (!initialized) {
+			return;
+		}
+		using namespace GDExtensionDeviceExit;
+		initialized = false;
+		ps_fixture.destroy();
+		auto &registry = *enrollment.registry;
+		for (uint32_t i = 0; i < slot_count; ++i) {
+			CHECK(registry.production_output_unpin(pins[i]) == OK);
+			requests[i]->frozen = false;
+			requests[i]->control.state = ProductionControlState::OWNER_CONSUMED;
+			requests[i]->next_action = 0;
+			REQUIRE(registry.production_cancel(req_refs[i]).native_error == OK);
+			REQUIRE(registry.production_release(req_refs[i]).native_error == OK);
+		}
+		REQUIRE(registry.production_close(attachment).native_error == OK);
+		CHECK(registry.records[0].private_refs == private_before);
+		CHECK(registry.device_records[0].refs == device_before);
+		CHECK(enrollment.holder.production_children == 0);
+		CHECK(registry.records[0].cleanup_reservations == 0);
+	}
+
+	~Gap30TestHarness() {
+		teardown();
+	}
+};
+
+TEST_CASE_CLASS("[ParticlesExternal] GAP-30 V2 view-scoped fast-refresh isolates View 0 and View 1 slots") {
+	Gap30TestHarness::SlotSpec specs[3] = {};
+	// View 0, inflight 0: SEALED_RECORDED (lower priority than ADOPTED slot 1)
+	specs[0].view_index = 0;
+	specs[0].inflight_index = 0;
+	specs[0].view_id = 101;
+	specs[0].viewport_rid = 5001;
+	specs[0].present_seq = 10;
+	specs[0].lease_serial = 11;
+	specs[0].adopted = false;
+	specs[0].current_records_rid = 0xA001;
+	specs[0].output_meta_rid = 0xA101;
+	specs[0].guard_status_rid = 0xA201;
+	specs[0].protected_commands_rid = 0xA301;
+	// View 0, inflight 1: ADOPTED (best slot for View 0)
+	specs[1].view_index = 0;
+	specs[1].inflight_index = 1;
+	specs[1].view_id = 101;
+	specs[1].viewport_rid = 5001;
+	specs[1].present_seq = 12;
+	specs[1].lease_serial = 12;
+	specs[1].adopted = true;
+	specs[1].current_records_rid = 0xA002;
+	specs[1].output_meta_rid = 0xA102;
+	specs[1].guard_status_rid = 0xA202;
+	specs[1].protected_commands_rid = 0xA302;
+	// View 1, inflight 0: ADOPTED with HIGHER present_seq=50 (must NEVER be returned for View 0!)
+	specs[2].view_index = 1;
+	specs[2].inflight_index = 0;
+	specs[2].view_id = 202;
+	specs[2].viewport_rid = 5002;
+	specs[2].present_seq = 50;
+	specs[2].lease_serial = 21;
+	specs[2].adopted = true;
+	specs[2].current_records_rid = 0xB001;
+	specs[2].output_meta_rid = 0xB101;
+	specs[2].guard_status_rid = 0xB201;
+	specs[2].protected_commands_rid = 0xB301;
+
+	Gap30TestHarness h;
+	h.init(2, 2, specs, 3, 3000);
+	const uint64_t part_id = h.ps_fixture.particles_rid.get_id();
+
+	auto make_v2 = [&](uint32_t p_mode, uint32_t p_view_index, uint64_t p_view_id, uint64_t p_viewport_rid, uint64_t p_next_seq) {
+		GDExtensionFastRefreshBeginInputV2 in = {};
+		in.abi_version = 2;
+		in.struct_size = sizeof(GDExtensionFastRefreshBeginInputV2);
+		in.view_selector_mode = p_mode;
+		in.target_view_index = p_view_index;
+		in.particles_rid = part_id;
+		in.next_present_seq = p_next_seq;
+		in.has_host_affine = 0;
+		in.flags = 0;
+		in.target_view_id = p_view_id;
+		in.target_viewport_rid = p_viewport_rid;
+		return in;
+	};
+
+	// VIEW_INDEX isolation: View 0 -> slot 1, View 1 -> slot 2.
+	{
+		const GDExtensionFastRefreshBeginInputV2 in0 = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX, 0, 0, 0, 60);
+		GDExtensionFastRefreshTargetsV1 out0 = {};
+		CHECK(h.begin_v2(&in0, &out0) == int32_t(OK));
+		CHECK(out0.native_error == int32_t(OK));
+		CHECK(out0.slot_index == 1u);
+		CHECK(out0.lease_serial == 12u);
+		CHECK(out0.current_present_seq == 12u);
+		CHECK(out0.current_records_rid == 0xA002u);
+		CHECK(out0.output_meta_rid == 0xA102u);
+
+		const GDExtensionFastRefreshBeginInputV2 in1 = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX, 1, 0, 0, 61);
+		GDExtensionFastRefreshTargetsV1 out1 = {};
+		CHECK(h.begin_v2(&in1, &out1) == int32_t(OK));
+		CHECK(out1.native_error == int32_t(OK));
+		CHECK(out1.slot_index == 2u);
+		CHECK(out1.lease_serial == 21u);
+		CHECK(out1.current_present_seq == 50u);
+		CHECK(out1.current_records_rid == 0xB001u);
+		CHECK(out1.output_meta_rid == 0xB101u);
+	}
+
+	// VIEW_ID isolation: 101 -> slot 1, 202 -> slot 2.
+	{
+		const GDExtensionFastRefreshBeginInputV2 in0 = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID, 0, 101, 0, 62);
+		GDExtensionFastRefreshTargetsV1 out0 = {};
+		CHECK(h.begin_v2(&in0, &out0) == int32_t(OK));
+		CHECK(out0.slot_index == 1u);
+		CHECK(out0.current_records_rid == 0xA002u);
+
+		const GDExtensionFastRefreshBeginInputV2 in1 = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID, 0, 202, 0, 63);
+		GDExtensionFastRefreshTargetsV1 out1 = {};
+		CHECK(h.begin_v2(&in1, &out1) == int32_t(OK));
+		CHECK(out1.slot_index == 2u);
+		CHECK(out1.current_records_rid == 0xB001u);
+	}
+
+	// VIEWPORT_RID isolation: 5001 -> slot 1, 5002 -> slot 2.
+	{
+		const GDExtensionFastRefreshBeginInputV2 in0 = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID, 0, 0, 5001, 64);
+		GDExtensionFastRefreshTargetsV1 out0 = {};
+		CHECK(h.begin_v2(&in0, &out0) == int32_t(OK));
+		CHECK(out0.slot_index == 1u);
+		CHECK(out0.current_records_rid == 0xA002u);
+
+		const GDExtensionFastRefreshBeginInputV2 in1 = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID, 0, 0, 5002, 65);
+		GDExtensionFastRefreshTargetsV1 out1 = {};
+		CHECK(h.begin_v2(&in1, &out1) == int32_t(OK));
+		CHECK(out1.slot_index == 2u);
+		CHECK(out1.current_records_rid == 0xB001u);
+	}
+
+	// Batch V2 simultaneously prepares View 0 (slot 1) and View 1 (slot 2) in one scope without stomping.
+	{
+		GDExtensionFastRefreshBeginInputV2 batch_in[2] = {
+			make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID, 0, 101, 0, 66),
+			make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID, 0, 0, 5002, 67),
+		};
+		GDExtensionFastRefreshTargetsV1 batch_out[2] = {};
+		CHECK(h.begin_batch_v2(2, batch_in, batch_out) == int32_t(OK));
+		CHECK(batch_out[0].native_error == int32_t(OK));
+		CHECK(batch_out[0].slot_index == 1u);
+		CHECK(batch_out[0].current_records_rid == 0xA002u);
+		CHECK(batch_out[1].native_error == int32_t(OK));
+		CHECK(batch_out[1].slot_index == 2u);
+		CHECK(batch_out[1].current_records_rid == 0xB001u);
+		CHECK(h.enrollment.rd.production_output_fast_refresh.count == 2u);
+	}
+
+	// Strict V2 input validation checks.
+	{
+		GDExtensionFastRefreshTargetsV1 out = {};
+		GDExtensionFastRefreshBeginInputV2 bad = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX, 0, 0, 0, 70);
+		bad.abi_version = 1;
+		CHECK(h.begin_v2(&bad, &out) == int32_t(ERR_INVALID_PARAMETER));
+		CHECK(out.slot_index == UINT32_MAX);
+
+		bad = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX, 0, 0, 0, 70);
+		bad.struct_size = sizeof(GDExtensionFastRefreshBeginInputV1);
+		CHECK(h.begin_v2(&bad, &out) == int32_t(ERR_INVALID_PARAMETER));
+
+		bad = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX, 0, 0, 0, 70);
+		bad.flags = 1;
+		CHECK(h.begin_v2(&bad, &out) == int32_t(ERR_INVALID_PARAMETER));
+
+		bad = make_v2(4u, 0, 0, 0, 70);
+		CHECK(h.begin_v2(&bad, &out) == int32_t(ERR_INVALID_PARAMETER));
+
+		bad = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX, 2, 0, 0, 70);
+		CHECK(h.begin_v2(&bad, &out) == int32_t(ERR_INVALID_PARAMETER));
+
+		bad = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID, 0, 0, 0, 70);
+		CHECK(h.begin_v2(&bad, &out) == int32_t(ERR_INVALID_PARAMETER));
+
+		bad = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID, 0, 0, 0, 70);
+		CHECK(h.begin_v2(&bad, &out) == int32_t(ERR_INVALID_PARAMETER));
+
+		const GDExtensionFastRefreshBeginInputV2 miss_id = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID, 0, 999, 0, 70);
+		CHECK(h.begin_v2(&miss_id, &out) == int32_t(ERR_UNAVAILABLE));
+
+		const GDExtensionFastRefreshBeginInputV2 miss_vp = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID, 0, 0, 9999, 70);
+		CHECK(h.begin_v2(&miss_vp, &out) == int32_t(ERR_UNAVAILABLE));
+
+		const GDExtensionFastRefreshBeginInputV2 legacy_ambig = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_LEGACY_ANY, 0, 0, 0, 70);
+		CHECK(h.begin_v2(&legacy_ambig, &out) == int32_t(ERR_UNAVAILABLE));
+	}
+
+	h.teardown();
+}
+
+TEST_CASE_CLASS("[ParticlesExternal] GAP-30 V1 legacy begin_fast_refresh refuses ambiguous multi-view owner") {
+	// Part A: Multi-view owner with 2 active open views -> V1 single and batch both refuse with ERR_UNAVAILABLE.
+	{
+		Gap30TestHarness::SlotSpec specs[2] = {};
+		specs[0].view_index = 0;
+		specs[0].inflight_index = 0;
+		specs[0].view_id = 111;
+		specs[0].viewport_rid = 6101;
+		specs[0].present_seq = 10;
+		specs[0].lease_serial = 101;
+		specs[0].adopted = true;
+		specs[0].current_records_rid = 0xC001;
+		specs[0].output_meta_rid = 0xC101;
+		specs[0].guard_status_rid = 0xC201;
+		specs[0].protected_commands_rid = 0xC301;
+
+		specs[1].view_index = 1;
+		specs[1].inflight_index = 0;
+		specs[1].view_id = 222;
+		specs[1].viewport_rid = 6102;
+		specs[1].present_seq = 20;
+		specs[1].lease_serial = 102;
+		specs[1].adopted = true;
+		specs[1].current_records_rid = 0xC002;
+		specs[1].output_meta_rid = 0xC102;
+		specs[1].guard_status_rid = 0xC202;
+		specs[1].protected_commands_rid = 0xC302;
+
+		Gap30TestHarness h;
+		h.init(2, 1, specs, 2, 3100);
+
+		GDExtensionFastRefreshBeginInputV1 in_v1 = {};
+		in_v1.abi_version = 1;
+		in_v1.struct_size = sizeof(GDExtensionFastRefreshBeginInputV1);
+		in_v1.particles_rid = h.ps_fixture.particles_rid.get_id();
+		in_v1.next_present_seq = 30;
+
+		GDExtensionFastRefreshTargetsV1 out_single = {};
+		CHECK(h.begin_v1(&in_v1, &out_single) == int32_t(ERR_UNAVAILABLE));
+		CHECK(out_single.native_error == int32_t(ERR_UNAVAILABLE));
+		CHECK(out_single.slot_index == UINT32_MAX);
+
+		GDExtensionFastRefreshTargetsV1 out_batch = {};
+		CHECK(h.begin_batch_v1(1, &in_v1, &out_batch) == int32_t(ERR_UNAVAILABLE));
+		CHECK(out_batch.native_error == int32_t(ERR_UNAVAILABLE));
+		CHECK(out_batch.slot_index == UINT32_MAX);
+
+		// When View 1 becomes unoccupied (only 1 active view), legacy V1 succeeds and selects View 0.
+		h.ps_fixture.set_view_occupied(1, false);
+		CHECK(h.begin_v1(&in_v1, &out_single) == int32_t(OK));
+		CHECK(out_single.slot_index == 0u);
+		CHECK(out_single.current_records_rid == 0xC001u);
+
+		h.teardown();
+	}
+
+	// Part B: Single-view owner continues working identically through V1 single and batch.
+	{
+		Gap30TestHarness::SlotSpec spec = {};
+		spec.view_index = 0;
+		spec.inflight_index = 0;
+		spec.view_id = 333;
+		spec.viewport_rid = 6201;
+		spec.present_seq = 15;
+		spec.lease_serial = 201;
+		spec.adopted = true;
+		spec.current_records_rid = 0xD001;
+		spec.output_meta_rid = 0xD101;
+		spec.guard_status_rid = 0xD201;
+		spec.protected_commands_rid = 0xD301;
+
+		Gap30TestHarness h;
+		h.init(1, 1, &spec, 1, 3200);
+
+		GDExtensionFastRefreshBeginInputV1 in_v1 = {};
+		in_v1.abi_version = 1;
+		in_v1.struct_size = sizeof(GDExtensionFastRefreshBeginInputV1);
+		in_v1.particles_rid = h.ps_fixture.particles_rid.get_id();
+		in_v1.next_present_seq = 16;
+
+		GDExtensionFastRefreshTargetsV1 out_single = {};
+		CHECK(h.begin_v1(&in_v1, &out_single) == int32_t(OK));
+		CHECK(out_single.native_error == int32_t(OK));
+		CHECK(out_single.slot_index == 0u);
+		CHECK(out_single.lease_serial == 201u);
+		CHECK(out_single.current_records_rid == 0xD001u);
+
+		GDExtensionFastRefreshTargetsV1 out_batch = {};
+		CHECK(h.begin_batch_v1(1, &in_v1, &out_batch) == int32_t(OK));
+		CHECK(out_batch.native_error == int32_t(OK));
+		CHECK(out_batch.slot_index == 0u);
+		CHECK(out_batch.current_records_rid == 0xD001u);
+
+		h.teardown();
+	}
+}
+
+TEST_CASE_CLASS("[ParticlesExternal] GAP-30 closed view slot is excluded from V2 selection") {
+	Gap30TestHarness::SlotSpec specs[2] = {};
+	specs[0].view_index = 0;
+	specs[0].inflight_index = 0;
+	specs[0].view_id = 301;
+	specs[0].viewport_rid = 7001;
+	specs[0].present_seq = 10;
+	specs[0].lease_serial = 301;
+	specs[0].adopted = true;
+	specs[0].current_records_rid = 0xE001;
+	specs[0].output_meta_rid = 0xE101;
+	specs[0].guard_status_rid = 0xE201;
+	specs[0].protected_commands_rid = 0xE301;
+
+	specs[1].view_index = 1;
+	specs[1].inflight_index = 0;
+	specs[1].view_id = 302;
+	specs[1].viewport_rid = 7002;
+	specs[1].present_seq = 99;
+	specs[1].lease_serial = 302;
+	specs[1].adopted = true;
+	specs[1].current_records_rid = 0xE002;
+	specs[1].output_meta_rid = 0xE102;
+	specs[1].guard_status_rid = 0xE202;
+	specs[1].protected_commands_rid = 0xE302;
+
+	Gap30TestHarness h;
+	h.init(2, 1, specs, 2, 3300);
+	const uint64_t part_id = h.ps_fixture.particles_rid.get_id();
+
+	auto make_v2 = [&](uint32_t p_mode, uint32_t p_view_index, uint64_t p_view_id, uint64_t p_viewport_rid) {
+		GDExtensionFastRefreshBeginInputV2 in = {};
+		in.abi_version = 2;
+		in.struct_size = sizeof(GDExtensionFastRefreshBeginInputV2);
+		in.view_selector_mode = p_mode;
+		in.target_view_index = p_view_index;
+		in.particles_rid = part_id;
+		in.next_present_seq = 120;
+		in.target_view_id = p_view_id;
+		in.target_viewport_rid = p_viewport_rid;
+		return in;
+	};
+
+	// Before closing View 1, View 1 is selectable across all 3 explicit selector modes.
+	{
+		GDExtensionFastRefreshTargetsV1 out = {};
+		const GDExtensionFastRefreshBeginInputV2 by_idx = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX, 1, 0, 0);
+		CHECK(h.begin_v2(&by_idx, &out) == int32_t(OK));
+		CHECK(out.slot_index == 1u);
+	}
+
+	// Close View 1: all explicit V2 selectors for View 1 must refuse with ERR_UNAVAILABLE.
+	h.ps_fixture.set_view_closed(1, true);
+	{
+		GDExtensionFastRefreshTargetsV1 out = {};
+		const GDExtensionFastRefreshBeginInputV2 by_idx = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX, 1, 0, 0);
+		CHECK(h.begin_v2(&by_idx, &out) == int32_t(ERR_UNAVAILABLE));
+		CHECK(out.slot_index == UINT32_MAX);
+
+		const GDExtensionFastRefreshBeginInputV2 by_id = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID, 0, 302, 0);
+		CHECK(h.begin_v2(&by_id, &out) == int32_t(ERR_UNAVAILABLE));
+		CHECK(out.slot_index == UINT32_MAX);
+
+		const GDExtensionFastRefreshBeginInputV2 by_vp = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID, 0, 0, 7002);
+		CHECK(h.begin_v2(&by_vp, &out) == int32_t(ERR_UNAVAILABLE));
+		CHECK(out.slot_index == UINT32_MAX);
+
+		// Open View 0 remains selectable across all modes (including LEGACY_ANY since only 1 open view remains, never picking closed View 1!).
+		const GDExtensionFastRefreshBeginInputV2 v0_idx = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX, 0, 0, 0);
+		CHECK(h.begin_v2(&v0_idx, &out) == int32_t(OK));
+		CHECK(out.slot_index == 0u);
+		CHECK(out.current_records_rid == 0xE001u);
+
+		const GDExtensionFastRefreshBeginInputV2 v0_legacy = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_LEGACY_ANY, 0, 0, 0);
+		CHECK(h.begin_v2(&v0_legacy, &out) == int32_t(OK));
+		CHECK(out.slot_index == 0u);
+		CHECK(out.current_records_rid == 0xE001u);
+	}
+
+	// Close View 0 as well: no open views remain, so every selector mode refuses with ERR_UNAVAILABLE.
+	h.ps_fixture.set_view_closed(0, true);
+	{
+		GDExtensionFastRefreshTargetsV1 out = {};
+		const GDExtensionFastRefreshBeginInputV2 v0_idx = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX, 0, 0, 0);
+		CHECK(h.begin_v2(&v0_idx, &out) == int32_t(ERR_UNAVAILABLE));
+		const GDExtensionFastRefreshBeginInputV2 v0_id = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID, 0, 301, 0);
+		CHECK(h.begin_v2(&v0_id, &out) == int32_t(ERR_UNAVAILABLE));
+		const GDExtensionFastRefreshBeginInputV2 v0_vp = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID, 0, 0, 7001);
+		CHECK(h.begin_v2(&v0_vp, &out) == int32_t(ERR_UNAVAILABLE));
+		const GDExtensionFastRefreshBeginInputV2 v0_legacy = make_v2(GDEXTENSION_FAST_REFRESH_VIEW_SELECT_LEGACY_ANY, 0, 0, 0);
+		CHECK(h.begin_v2(&v0_legacy, &out) == int32_t(ERR_UNAVAILABLE));
+	}
+
+	h.teardown();
+}

@@ -5069,6 +5069,7 @@ struct Access {
 		sibling->actions[0].declaration.action_kind = GDEXTENSION_PRODUCTION_MATERIAL_QUALIFICATION_V1;
 		sibling->graph_count = 1;
 		sibling->graphs[0].pending = true;
+		sibling->pending_graph_count = 1;
 		e.rd.frame = 0;
 		{
 			ProductionServiceUsage used = {};
@@ -5080,6 +5081,8 @@ struct Access {
 		CHECK_FALSE(e.rd.native_disposal_active);
 		CHECK(rb_slot.source.error == OK);
 		CHECK(rb_slot.source.returned == 0);
+		sibling->graphs[0].pending = false;
+		sibling->pending_graph_count = 0;
 		sibling->graph_count = 0;
 		sibling->resource_count = saved_sib_res;
 		sibling->action_count = saved_sib_act;
@@ -5088,6 +5091,7 @@ struct Access {
 		// 3b. rb_frame fast-path MUST stall frame 1 FIRST (offset=0) and frame 0 SECOND (offset=8) with 0 ERR_INVALID_DATA!
 		r->graph_count = 1;
 		r->graphs[0].pending = false;
+		r->pending_graph_count = 0;
 		for (uint32_t step = 0; step < 32 && !rb_slot.source.delivered; ++step) {
 			ProductionServiceUsage used = {};
 			MutexLock reg_lock(e.registry->mutex);
@@ -7055,6 +7059,7 @@ struct Access {
 					graph.fact.action_ordinal = g;
 				}
 				r->graph_count = TOTAL_CELLS;
+				r->pending_graph_count = TOTAL_CELLS;
 
 				RDD::QueueCallReport report0;
 				report0.calls.push_back(e.driver.issue());
@@ -9650,6 +9655,140 @@ struct Access {
 		REQUIRE(e.registry->production_release(req_ref).native_error == OK);
 		REQUIRE(e.registry->production_close(att_ref).native_error == OK);
 	}
+
+	static void bug246b_live_viewport_retire_and_pending_graph_avoid_draw_abort() {
+		using namespace GDExtensionDeviceExit;
+		Enrollment e;
+		auto *r = setup(e, 1);
+		REQUIRE(r != nullptr);
+		graph_initialize(e);
+		e.rd.is_main_instance = true;
+		e.rd.frames.resize(2);
+		e.rd.frames[0].primary_command_buffer_begun = true;
+		e.rd.frames[1].qualification_epoch = 2;
+		e.rd.frames[1].fence = RDD::FenceID(93);
+		e.rd.frames[1].command_buffer = RDD::CommandBufferID(92);
+		e.rd.frames[1].command_pool = RDD::CommandPoolID(96);
+		e.rd.next_qualification_frame_epoch = 3;
+		e.rd.frame = 0;
+
+		// Simulate an active presenting live viewport with previous frame (frame 1) still in flight on GPU.
+		e.rd.screen_swap_chains[DisplayServerEnums::MAIN_WINDOW_ID] = RDD::SwapChainID(1);
+		e.rd.has_presented_frame = true;
+		e.rd.idle_sync_ticks_without_draw = 0;
+		e.rd.frames[1].fence_signaled = true;
+		RDD::QueueCallReport rep1;
+		rep1.submission_serial = 2461;
+		e.rd.frames[1].chain_reports.push_back(rep1);
+		e.driver.complete = false;
+
+		// 1. Retiring STORAGE resource on a live window (no output disposal groups) must NOT open a
+		//    whole-frame production maintenance cursor while the previous GPU frame is still in flight.
+		REQUIRE(r->resource_count >= 1);
+		auto &slot = r->resources[0];
+		slot.declaration.resource_kind = GDEXTENSION_PRODUCTION_STORAGE_V1;
+		slot.declaration.ownership = GDEXTENSION_PRODUCTION_CREATED_BY_OWNER_V1;
+		slot.request = r;
+		slot.request_serial = r->serial;
+		slot.retiring = true;
+		slot.returned = false;
+		slot.owned_physical.bridge = r->attachment->serial;
+		slot.owned_physical.child = slot.owned_serial ? slot.owned_serial : 24601;
+		slot.owned_physical.use_closed.store(true);
+		const RID buf_rid = e.rd._qualification_storage_create(64, &slot.owned_physical);
+		REQUIRE(buf_rid.is_valid());
+		slot.primary = buf_rid;
+		slot.owned_physical.rid = buf_rid.get_id();
+		{
+			const bool prev_ret = e.rd.qualification_retiring;
+			e.rd.qualification_retiring = true;
+			e.rd.free_rid(buf_rid);
+			e.rd.qualification_retiring = prev_ret;
+		}
+		REQUIRE(slot.owned_physical.enqueued);
+		REQUIRE(e.rd.frames[0].buffers_to_dispose_of.size() == 1);
+
+		r->control.state = ProductionControlState::EXECUTING;
+		r->control.serial = 24602;
+		{
+			ProductionServiceUsage used = {};
+			MutexLock reg_lock(e.registry->mutex);
+			MutexLock rd_lock(e.rd._thread_safe_);
+			BudgetDriverGuard guard(e.driver);
+			const Error err = e.registry->production_maintenance_locked(*r, e.rd, budget(64, 16), used);
+			CHECK(err == ERR_BUSY);
+		}
+		// Critical BUG-246B invariants: no production frame maintenance cursor, _draw() is NOT aborted,
+		// and buffer is NOT freed while GPU fence on frame 1 is still unsignaled (GPU UAF safe).
+		CHECK_FALSE(e.rd.native_disposal_active.load(std::memory_order_acquire));
+		CHECK_FALSE(e.rd.has_pending_production_frame_maintenance());
+		CHECK(e.rd.ensure_ordinary_draw_ready() == OK);
+		CHECK(e.rd.frames[0].buffers_to_dispose_of.size() == 1);
+		CHECK(slot.owned_physical.free_event == 0);
+
+		// Once frame 1's GPU fence completes, owned disposal drains cleanly without opening native_disposal_active.
+		e.driver.complete = true;
+		{
+			ProductionServiceUsage used = {};
+			MutexLock reg_lock(e.registry->mutex);
+			MutexLock rd_lock(e.rd._thread_safe_);
+			BudgetDriverGuard guard(e.driver);
+			const Error err = e.registry->production_maintenance_locked(*r, e.rd, budget(64, 16), used);
+			CHECK(err == OK);
+		}
+		CHECK_FALSE(e.rd.native_disposal_active.load(std::memory_order_acquire));
+		CHECK_FALSE(e.rd.has_pending_production_frame_maintenance());
+		CHECK(e.rd.ensure_ordinary_draw_ready() == OK);
+		CHECK(e.rd.frames[0].buffers_to_dispose_of.is_empty());
+		CHECK(slot.owned_physical.free_event != 0);
+		slot.returned = true;
+
+		// 2. Pending graph work on an actively presenting live viewport defers to normal swap_buffers()
+		//    instead of hijacking the RD frame ring mid-frame.
+		r->graph_count = 1;
+		r->graphs[0].pending = true;
+		r->pending_graph_count = 1;
+		e.rd.frames[1].fence_signaled = true;
+		e.rd.frames[1].maintenance_wait = {};
+		e.driver.complete = false;
+		{
+			ProductionServiceUsage used = {};
+			MutexLock reg_lock(e.registry->mutex);
+			MutexLock rd_lock(e.rd._thread_safe_);
+			BudgetDriverGuard guard(e.driver);
+			const Error err = e.registry->production_maintenance_locked(*r, e.rd, budget(64, 16), used);
+			CHECK(err == ERR_BUSY);
+		}
+		CHECK_FALSE(e.rd.native_disposal_active.load(std::memory_order_acquire));
+		CHECK_FALSE(e.rd.has_pending_production_frame_maintenance());
+		CHECK(e.rd.ensure_ordinary_draw_ready() == OK);
+
+		// 3. When the live render loop pauses (idle_sync_ticks_without_draw >= 2), bounded whole-frame
+		//    maintenance resumes automatically so pending graph work never deadlocks.
+		e.rd.idle_sync_ticks_without_draw = 2;
+		e.driver.expected_begin_frame = 1;
+		e.driver.complete = true;
+		{
+			ProductionServiceUsage used = {};
+			MutexLock reg_lock(e.registry->mutex);
+			MutexLock rd_lock(e.rd._thread_safe_);
+			BudgetDriverGuard guard(e.driver);
+			const Error err = e.registry->production_maintenance_locked(*r, e.rd, budget(64, 16), used);
+			CHECK((err == OK || err == ERR_BUSY));
+		}
+		if (e.rd.native_disposal_active.load(std::memory_order_acquire)) {
+			REQUIRE(finish_owned_maintenance(e, *r, budget(64, 16)));
+		}
+		CHECK_FALSE(e.rd.has_pending_production_frame_maintenance());
+
+		r->graphs[0].pending = false;
+		r->pending_graph_count = 0;
+		r->graph_count = 0;
+		r->control = {};
+		e.rd.frames[0].chain_reports.clear();
+		e.rd.frames[1].chain_reports.clear();
+		e.rd.screen_swap_chains.clear();
+	}
 };
 TEST_CASE("[ProductionNativeObserve][PreparedNativeRecordV2] cancel rejects transferred native wait before consume without erasing actual prefix") {
 	Access::native_record_wait_rejection(false);
@@ -10018,4 +10157,8 @@ TEST_CASE("[ProductionNativeObserve][BUG-237] transient command and pending comp
 
 TEST_CASE("[ProductionNativeObserve][BUG-241B] production_output_demand_locked omits PREVIOUS_RECORDS when motion_required == 0 while preserving aux and legacy role counts") {
 	TestProductionNativeObserve::Access::bug241b_production_output_demand_no_motion();
+}
+
+TEST_CASE("[ProductionNativeObserve][BUG-246B] live viewport retiring disposals and pending graph deferrals avoid opening production maintenance cursors that abort draw") {
+	TestProductionNativeObserve::Access::bug246b_live_viewport_retire_and_pending_graph_avoid_draw_abort();
 }

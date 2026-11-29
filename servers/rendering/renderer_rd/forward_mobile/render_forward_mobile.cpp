@@ -3010,6 +3010,8 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 	}
 	const bool allow_override = surf->external_surface_index == UINT32_MAX && p_override.shader;
 	const bool shadow_pass = p_params.native_pass.pass_mode == PASS_MODE_SHADOW || p_params.native_pass.pass_mode == PASS_MODE_SHADOW_DP;
+	const bool color_pass = p_params.native_pass.pass_mode == PASS_MODE_COLOR || p_params.native_pass.pass_mode == PASS_MODE_COLOR_TRANSPARENT;
+	bool uses_dynamic_particle_lighting = false;
 	NativeSurfacePipelineSelection selected;
 	auto &specialization = selected.base_key.shader_specialization;
 	specialization = p_params.base_specialization;
@@ -3025,23 +3027,29 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 		specialization.use_light_projector = inst->use_projector;
 		specialization.use_light_soft_shadows = inst->use_soft_shadow;
 		uint32_t total_omni_lights = MIN(uint32_t(MAX_RDL_CULL), inst->omni_light_count);
+		uint32_t particle_omni_lights = 0;
 		if (total_omni_lights < uint32_t(MAX_RDL_CULL)) {
 			if (const RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton()) {
-				total_omni_lights += ls->count_intersecting_particle_omni_lights(inst->transformed_aabb, nullptr, uint32_t(MAX_RDL_CULL) - total_omni_lights);
+				particle_omni_lights = ls->count_intersecting_particle_omni_lights(inst->transformed_aabb, nullptr, uint32_t(MAX_RDL_CULL) - total_omni_lights);
+				total_omni_lights += particle_omni_lights;
 			}
 		}
 		specialization.omni_lights = SceneShaderForwardMobile::shader_count_for(total_omni_lights);
 		uint32_t total_spot_lights = MIN(uint32_t(MAX_RDL_CULL), inst->spot_light_count);
+		uint32_t particle_spot_lights = 0;
 		if (total_spot_lights < uint32_t(MAX_RDL_CULL)) {
 			if (const RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton()) {
-				total_spot_lights += ls->count_intersecting_particle_spot_lights(inst->transformed_aabb, nullptr, uint32_t(MAX_RDL_CULL) - total_spot_lights);
+				particle_spot_lights = ls->count_intersecting_particle_spot_lights(inst->transformed_aabb, nullptr, uint32_t(MAX_RDL_CULL) - total_spot_lights);
+				total_spot_lights += particle_spot_lights;
 			}
 		}
 		specialization.spot_lights = SceneShaderForwardMobile::shader_count_for(total_spot_lights);
 		specialization.area_lights = SceneShaderForwardMobile::shader_count_for(inst->area_light_count);
 		specialization.reflection_probes = SceneShaderForwardMobile::shader_count_for(inst->reflection_probe_count);
 		const RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton();
-		specialization.decals = (inst->decals_count > 0) || (ts && ts->count_intersecting_particle_decals(inst->transformed_aabb, nullptr, 1) > 0);
+		const uint32_t particle_decals = (inst->decals_count == 0 && ts) ? ts->count_intersecting_particle_decals(inst->transformed_aabb, nullptr, 1) : 0;
+		specialization.decals = (inst->decals_count > 0) || (particle_decals > 0);
+		uses_dynamic_particle_lighting = color_pass && (particle_omni_lights > 0 || particle_spot_lights > 0 || particle_decals > 0);
 		selected.material_uniform_set = allow_override ? p_override.material_uniform_set : surf->material_uniform_set;
 		selected.shader = allow_override ? p_override.shader : surf->shader;
 		selected.used_material = allow_override ? nullptr : surf->material;
@@ -3058,7 +3066,10 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 	selected.base_key.framebuffer_format_id = p_params.native_pass.framebuffer_format;
 	selected.base_key.wireframe = p_params.force_wireframe;
 	selected.base_key.render_pass = p_params.native_pass.subpass;
-	selected.base_key.ubershader = false;
+	// BUG-246A: Route color-pass scene meshes affected by dynamic GPU particle lights or decals
+	// through Forward Mobile's native ubershader (mirroring BUG-227) so fluctuating particle
+	// light/decal counts flow via push constants instead of churning specialized render PSOs.
+	selected.base_key.ubershader = uses_dynamic_particle_lighting;
 	r_selection = selected;
 	return true;
 }
@@ -3356,6 +3367,9 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 		RID pipeline_rd;
 		RID vertex_array_rd;
 		RID index_array_rd;
+		if (disable_ubershaders) {
+			pipeline_key.ubershader = false;
+		}
 		uint32_t ubershader_iterations = (disable_ubershaders ? 1 : 2);
 		bool pipeline_valid = false;
 		while (pipeline_key.ubershader < ubershader_iterations) {

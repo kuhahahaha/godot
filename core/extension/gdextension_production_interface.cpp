@@ -32,6 +32,7 @@
 #include "core/extension/gdextension_external_output_interface.h"
 #include "core/extension/gdextension_production_request.h"
 
+#include <cstddef>
 #include <cstring>
 #include <type_traits>
 
@@ -756,14 +757,31 @@ void register_production_interfaces() {
 
 	static_assert(std::is_standard_layout_v<GDExtensionFastRefreshBeginInputV1> && std::is_trivially_copyable_v<GDExtensionFastRefreshBeginInputV1>);
 	static_assert(sizeof(GDExtensionFastRefreshBeginInputV1) == 136);
+	static_assert(std::is_standard_layout_v<GDExtensionFastRefreshBeginInputV2> && std::is_trivially_copyable_v<GDExtensionFastRefreshBeginInputV2>);
+	static_assert(sizeof(GDExtensionFastRefreshBeginInputV2) == 152);
+	static_assert(alignof(GDExtensionFastRefreshBeginInputV2) == 8);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, abi_version) == 0);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, struct_size) == 4);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, view_selector_mode) == 8);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, target_view_index) == 12);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, particles_rid) == 16);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, next_present_seq) == 24);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, has_host_affine) == 32);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, flags) == 36);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, current_host_affine) == 40);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, previous_host_affine) == 88);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, target_view_id) == 136);
+	static_assert(offsetof(GDExtensionFastRefreshBeginInputV2, target_viewport_rid) == 144);
 	static_assert(std::is_standard_layout_v<GDExtensionFastRefreshTargetsV1> && std::is_trivially_copyable_v<GDExtensionFastRefreshTargetsV1>);
 	static_assert(sizeof(GDExtensionFastRefreshTargetsV1) == 120);
 	static_assert(std::is_standard_layout_v<GDExtensionFastRefreshEndInputV1> && std::is_trivially_copyable_v<GDExtensionFastRefreshEndInputV1>);
 	static_assert(sizeof(GDExtensionFastRefreshEndInputV1) == 104);
 	GDExtension::register_interface_function("ange_external_output_begin_fast_refresh_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_begin_fast_refresh_v1));
+	GDExtension::register_interface_function("ange_external_output_begin_fast_refresh_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_begin_fast_refresh_v2));
 	GDExtension::register_interface_function("ange_external_output_end_fast_refresh_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_end_fast_refresh_v1));
 	GDExtension::register_interface_function("ange_external_output_release_fast_refresh_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_release_fast_refresh_v1));
 	GDExtension::register_interface_function("ange_external_output_begin_fast_refresh_batch_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_begin_fast_refresh_batch_v1));
+	GDExtension::register_interface_function("ange_external_output_begin_fast_refresh_batch_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_begin_fast_refresh_batch_v2));
 	GDExtension::register_interface_function("ange_external_output_end_fast_refresh_batch_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&ange_external_output_end_fast_refresh_batch_v1));
 }
 } // namespace GDExtensionDeviceExit

@@ -188,14 +188,64 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 	if (declaration.first_use > request.use_count || declaration.use_count > request.use_count - declaration.first_use) {
 		return ERR_INVALID_DATA;
 	}
-	auto compatible = [&](const GDExtensionProductionSetBindingV1 &binding, const RenderingDevice::ShaderUniform &uniform, const GDExtensionProductionUseV1 &use) {
+	auto binding_covers_use = [](const GDExtensionProductionSetBindingV1 &binding, bool storage_writable, const GDExtensionProductionUseV1 &use) {
 		// Binding spans are physical windows; sealed uses are logical accesses.
 		// A writable alias's use must not be imposed on a readonly alias.
-		return uniform.binding == binding.binding && uniform.type == RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER &&
-				use.resource_slot == binding.resource_slot && use.byte_size && use.byte_offset >= binding.offset &&
+		return use.resource_slot == binding.resource_slot && use.byte_size && use.byte_offset >= binding.offset &&
 				use.byte_offset - binding.offset <= binding.bytes && use.byte_size <= binding.bytes - (use.byte_offset - binding.offset) &&
-				(uniform.writable || use.access == GDEXTENSION_PRODUCTION_READ_V1);
+				(storage_writable || use.access == GDEXTENSION_PRODUCTION_READ_V1);
 	};
+	auto build_set_masks = [](const Vector<RenderingDevice::ShaderUniform> &p_uniforms, uint64_t &r_writable_mask, uint64_t &r_storage_mask, uint64_t &r_storage_writable_mask) {
+		r_writable_mask = 0;
+		r_storage_mask = 0;
+		r_storage_writable_mask = 0;
+		for (const auto &uniform : p_uniforms) {
+			if (uint32_t(uniform.binding) < 64u) {
+				const uint64_t bit = uint64_t(1) << uint32_t(uniform.binding);
+				if (uniform.writable) {
+					r_writable_mask |= bit;
+				}
+				if (uniform.type == RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER) {
+					r_storage_mask |= bit;
+					if (uniform.writable) {
+						r_storage_writable_mask |= bit;
+					}
+				}
+			}
+		}
+	};
+	auto lookup_set_uniform = [](const Vector<RenderingDevice::ShaderUniform> &p_uniforms, uint64_t p_writable_mask, uint64_t p_storage_mask, uint64_t p_storage_writable_mask, uint32_t p_binding, bool &r_any_writable, bool &r_has_storage, bool &r_storage_writable) {
+		if (p_binding < 64u) {
+			const uint64_t bit = uint64_t(1) << p_binding;
+			r_any_writable = (p_writable_mask & bit) != 0;
+			r_has_storage = (p_storage_mask & bit) != 0;
+			r_storage_writable = (p_storage_writable_mask & bit) != 0;
+			return;
+		}
+		r_any_writable = false;
+		r_has_storage = false;
+		r_storage_writable = false;
+		for (const auto &uniform : p_uniforms) {
+			if (uint32_t(uniform.binding) == p_binding) {
+				r_any_writable |= uniform.writable;
+				if (uniform.type == RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER) {
+					r_has_storage = true;
+					r_storage_writable |= uniform.writable;
+				}
+			}
+		}
+	};
+	uint8_t use_covered_stack[64];
+	LocalVector<uint8_t> use_covered_heap;
+	uint8_t *use_covered = use_covered_stack;
+	if (declaration.use_count > 64u) {
+		use_covered_heap.resize(declaration.use_count);
+		use_covered = use_covered_heap.ptr();
+	}
+	if (declaration.use_count > 0) {
+		std::memset(use_covered, 0, declaration.use_count);
+	}
+	uint32_t uncovered_uses = declaration.use_count;
 	for (uint32_t i = 0; i < dispatch.set_count; ++i) {
 		const auto &slot = request.resources[dispatch.first_set_slot + i];
 		const auto *set = rd.uniform_set_owner.get_or_null(slot.primary);
@@ -289,6 +339,12 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 			if (uint32_t(shader->uniform_sets[1].size()) != sd_expanded_bindings + storage_count) {
 				return ERR_INVALID_DATA;
 			}
+			uint64_t sd_writable_mask = 0;
+			uint64_t sd_storage_mask = 0;
+			uint64_t sd_storage_writable_mask = 0;
+			if (storage_count > 0) {
+				build_set_masks(shader->uniform_sets[1], sd_writable_mask, sd_storage_mask, sd_storage_writable_mask);
+			}
 			for (uint32_t s = 0; s < storage_count; ++s) {
 				const auto &binding = request.uses[slot.first_binding + sd_entry_count + s].binding;
 				if (is_scene_depth_snapshot_resource_slot(binding.resource_slot) ||
@@ -300,23 +356,40 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 				bool physical_dependency = storage.use_count == 1 && storage.uses[0].linked() && storage.uses[0].same_physical() && set->qualification_dependencies.has(storage.uses[0].physical);
 				const bool history_guard = storage.output_guard_history && production_output_history_guard_uses_locked(request, storage, action.declaration.action_ordinal) && production_output_guard_matches_locked(request, storage, rd);
 				if (storage.output_guard_readonly && !history_guard) { return ERR_UNAUTHORIZED; }
+				bool any_writable = false;
+				bool has_storage_uniform = false;
+				bool storage_writable = false;
+				lookup_set_uniform(shader->uniform_sets[1], sd_writable_mask, sd_storage_mask, sd_storage_writable_mask, binding.binding, any_writable, has_storage_uniform, storage_writable);
 				const bool predecessor = production_output_predecessor_matches_locked(request, storage, rd) || history_guard;
 				if (predecessor) {
 					physical_dependency = false;
 					for (const auto &dependency : set->production_output_dependencies) {
 						physical_dependency |= dependency.cell == (history_guard ? storage.output_witness.cell : storage.output_predecessor_witness.cell);
 					}
-					for (const auto &uniform : shader->uniform_sets[1]) {
-						if (uniform.binding == binding.binding && uniform.writable) { return ERR_UNAUTHORIZED; }
-					}
+					if (any_writable) { return ERR_UNAUTHORIZED; }
 				}
 				if (!storage.imported || storage.retiring || storage.output_alias_prepared || storage.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || !physical_dependency) {
 					return ERR_INVALID_DATA;
 				}
+				if (!has_storage_uniform) {
+					return ERR_INVALID_DATA;
+				}
 				bool covered = false;
-				for (const auto &uniform : shader->uniform_sets[1]) {
-					for (uint32_t u = 0; u < declaration.use_count; ++u) {
-						covered |= compatible(binding, uniform, request.uses[declaration.first_use + u].declaration);
+				for (uint32_t u = 0; u < declaration.use_count; ++u) {
+					if (covered) {
+						if (uncovered_uses == 0) {
+							break;
+						}
+						if (use_covered[u]) {
+							continue;
+						}
+					}
+					if (binding_covers_use(binding, storage_writable, request.uses[declaration.first_use + u].declaration)) {
+						covered = true;
+						if (!use_covered[u]) {
+							use_covered[u] = 1;
+							--uncovered_uses;
+						}
 					}
 				}
 				if (!covered) {
@@ -328,6 +401,12 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 		const bool deferred = !request.frozen && slot.output_set_deferred && !slot.imported && !set && slot.owned_serial && !slot.creating && !slot.retiring;
 		if ((!deferred && (!slot.imported || !set || !set->driver_id || set->shader_id != pipeline->shader || set->format != pipeline->set_formats[i] || !set->shared_textures_to_update.is_empty() || !set->pending_clear_textures.is_empty())) || slot.imported_unit_slot != dispatch.unit_slot || slot.shader_set != i || slot.binding_count != shader->uniform_sets[i].size() || slot.first_binding > request.capacity.resource_uses || slot.binding_count > request.capacity.resource_uses - slot.first_binding) {
 			return ERR_INVALID_DATA;
+		}
+		uint64_t set_writable_mask = 0;
+		uint64_t set_storage_mask = 0;
+		uint64_t set_storage_writable_mask = 0;
+		if (slot.binding_count > 0) {
+			build_set_masks(shader->uniform_sets[i], set_writable_mask, set_storage_mask, set_storage_writable_mask);
 		}
 		for (uint32_t b = 0; b < slot.binding_count; ++b) {
 			const auto &binding = request.uses[slot.first_binding + b].binding;
@@ -346,6 +425,10 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 			}
 			const bool history_guard = storage.output_guard_history && production_output_history_guard_uses_locked(request, storage, action.declaration.action_ordinal) && production_output_guard_matches_locked(request, storage, rd);
 			if (storage.output_guard_readonly && !history_guard) { return ERR_UNAUTHORIZED; }
+			bool any_writable = false;
+			bool has_storage_uniform = false;
+			bool storage_writable = false;
+			lookup_set_uniform(shader->uniform_sets[i], set_writable_mask, set_storage_mask, set_storage_writable_mask, binding.binding, any_writable, has_storage_uniform, storage_writable);
 			const bool predecessor = production_output_predecessor_matches_locked(request, storage, rd) || history_guard;
 			if (predecessor) {
 				physical_dependency = deferred;
@@ -354,17 +437,30 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 						physical_dependency |= dependency.cell == (history_guard ? storage.output_witness.cell : storage.output_predecessor_witness.cell);
 					}
 				}
-				for (const auto &uniform : shader->uniform_sets[i]) {
-					if (uniform.binding == binding.binding && uniform.writable) { return ERR_UNAUTHORIZED; }
-				}
+				if (any_writable) { return ERR_UNAUTHORIZED; }
 			}
 			if ((!storage.imported && !(deferred && storage.output_alias_prepared)) || storage.retiring || storage.declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1 || !physical_dependency) {
 				return ERR_INVALID_DATA;
 			}
+			if (!has_storage_uniform) {
+				return ERR_INVALID_DATA;
+			}
 			bool covered = false;
-			for (const auto &uniform : shader->uniform_sets[i]) {
-				for (uint32_t u = 0; u < declaration.use_count; ++u) {
-					covered |= compatible(binding, uniform, request.uses[declaration.first_use + u].declaration);
+			for (uint32_t u = 0; u < declaration.use_count; ++u) {
+				if (covered) {
+					if (uncovered_uses == 0) {
+						break;
+					}
+					if (use_covered[u]) {
+						continue;
+					}
+				}
+				if (binding_covers_use(binding, storage_writable, request.uses[declaration.first_use + u].declaration)) {
+					covered = true;
+					if (!use_covered[u]) {
+						use_covered[u] = 1;
+						--uncovered_uses;
+					}
 				}
 			}
 			if (!covered) {
@@ -384,18 +480,7 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 		if (request.resources[use.resource_slot].declaration.resource_kind != GDEXTENSION_PRODUCTION_STORAGE_V1) {
 			continue;
 		}
-		bool covered = false;
-		for (uint32_t i = 0; i < dispatch.set_count; ++i) {
-			const auto &slot = request.resources[dispatch.first_set_slot + i];
-			const uint32_t b_start = slot.scene_depth_set1 ? slot.scene_depth_lease_count : 0u;
-			for (uint32_t b = b_start; b < slot.binding_count; ++b) {
-				const auto &binding = request.uses[slot.first_binding + b].binding;
-				for (const auto &uniform : shader->uniform_sets[i]) {
-					covered |= compatible(binding, uniform, use);
-				}
-			}
-		}
-		if (!covered) {
+		if (!use_covered[u]) {
 			return ERR_INVALID_DATA;
 		}
 	}
@@ -417,17 +502,23 @@ Error Registry::production_capture_graph_locked(ProductionRequest &request, Rend
 	// merely creating a resource must not be reclassified as business append.
 	production_append_effect_enter_locked(request);
 	const auto &declaration = request.actions[ordinal].declaration;
-	for (uint32_t i = 0; i < request.graph_count; ++i) {
-		const auto &old = request.graphs[i];
-		if (old.handle.graph_instance == handle.graph_instance && old.handle.graph_frame == handle.graph_frame && old.handle.kind == handle.kind && old.handle.index == handle.index && old.handle.offset == handle.offset) {
-			return old.fact.action_ordinal == ordinal && old.fact.canonical_suboperation == declaration.canonical_suboperation && old.fact.source_recipe_substep == declaration.source_recipe_substep ? OK : ERR_INVALID_DATA;
-		}
+	const uint32_t existing = request.find_graph_by_handle(handle);
+	if (existing != UINT32_MAX) {
+		const auto &old = request.graphs[existing];
+		return old.fact.action_ordinal == ordinal && old.fact.canonical_suboperation == declaration.canonical_suboperation && old.fact.source_recipe_substep == declaration.source_recipe_substep ? OK : ERR_INVALID_DATA;
 	}
-	auto &cell = request.graphs[request.graph_count++];
+	const uint32_t g = request.graph_count++;
+	auto &cell = request.graphs[g];
 	cell.handle = handle;
 	cell.device_frame = uint32_t(rd.frame);
 	cell.device_epoch = rd.frames[rd.frame].qualification_epoch;
-	cell.pending = true;
+	if (!cell.pending) {
+		cell.pending = true;
+		++request.pending_graph_count;
+	}
+	cell.action_next_graph = UINT32_MAX;
+	cell.first_native = UINT32_MAX;
+	cell.last_native = UINT32_MAX;
 	cell.fact.action_ordinal = ordinal;
 	cell.fact.canonical_suboperation = declaration.canonical_suboperation;
 	cell.fact.source_recipe_substep = declaration.source_recipe_substep;
@@ -439,34 +530,59 @@ Error Registry::production_capture_graph_locked(ProductionRequest &request, Rend
 	cell.fact.command_slot = UINT32_MAX;
 	cell.fact.membership_parent = UINT32_MAX;
 	cell.fact.phase = 1;
+	auto &action = request.actions[ordinal];
+	if (action.first_graph == UINT32_MAX) {
+		action.first_graph = g;
+	} else {
+		request.graphs[action.last_graph].action_next_graph = g;
+	}
+	action.last_graph = g;
+	request.index_graph_handle(g, handle);
 	rd.frames_pending_resources_for_processing = uint32_t(rd.frames.size());
 	++request.revision;
 	return OK;
 }
 
 void Registry::production_seal_graphs_locked(RenderingDevice &rd) {
-	for (auto *attachment : production_attachments) {
+	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
+	if (!active_att) {
+		return;
+	}
+	for (uint32_t a_slot : *active_att) {
+		ProductionAttachment *attachment = production_attachments[a_slot];
 		if (!attachment || attachment->held_device != &rd) {
 			continue;
 		}
-		for (uint32_t r = 0; r < attachment->quote.capacity.requests; ++r) {
+		for (uint32_t r : attachment->active_request_slots) {
 			auto &request = attachment->requests[r];
-			if (!request.serial) {
+			if (!request.serial || request.pending_seal_graph_begin >= request.graph_count) {
 				continue;
 			}
-			for (uint32_t g = 0; g < request.graph_count; ++g) {
+			bool all_prefix_done = true;
+			for (uint32_t g = request.pending_seal_graph_begin; g < request.graph_count; ++g) {
 				auto &cell = request.graphs[g];
-				if (!cell.pending || cell.fact.phase >= 2 || cell.device_frame != uint32_t(rd.frame) || cell.device_epoch != rd.frames[rd.frame].qualification_epoch) {
+				if (!cell.pending || cell.fact.phase >= 2) {
+					if (all_prefix_done) {
+						request.pending_seal_graph_begin = g + 1;
+					}
+					continue;
+				}
+				if (cell.device_frame != uint32_t(rd.frame) || cell.device_epoch != rd.frames[rd.frame].qualification_epoch) {
+					all_prefix_done = false;
 					continue;
 				}
 				uint32_t slot = UINT32_MAX;
 				if (rd.draw_graph.record_mapping_state(cell.handle) != RDG::RecordMappingState::Recorded || !rd.draw_graph.resolve_record_command_buffer_slot(cell.handle, slot)) {
 					cell.fact.issue_error = FAILED;
 					request.effects_pending = true;
+					all_prefix_done = false;
 				} else {
 					cell.fact.command_slot = slot;
 					cell.fact.phase = 2;
 					// Source issue has not occurred; mapping alone is no native fact.
+					if (all_prefix_done) {
+						request.pending_seal_graph_begin = g + 1;
+					}
 				}
 				++request.revision;
 			}
@@ -481,31 +597,66 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 	if (slot == UINT32_MAX && worker == UINT32_MAX && report.calls.is_empty() && !report.issued && (error == OK || error == ERR_BUSY) && (report.error == OK || report.error == ERR_BUSY)) {
 		return;
 	}
-	for (auto *attachment : production_attachments) {
+	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
+	if (!active_att) {
+		return;
+	}
+	const uint32_t cur_frame = uint32_t(rd.frame);
+	const uint64_t cur_epoch = cur_frame < rd.frames.size() ? rd.frames[cur_frame].qualification_epoch : 0;
+	const bool hidden = worker == UINT32_MAX && slot == UINT32_MAX;
+	for (uint32_t a_slot : *active_att) {
+		ProductionAttachment *attachment = production_attachments[a_slot];
 		if (!attachment || attachment->held_device != &rd) {
 			continue;
 		}
-		for (uint32_t r = 0; r < attachment->quote.capacity.requests; ++r) {
+		for (uint32_t r : attachment->active_request_slots) {
 			auto &request = attachment->requests[r];
-			if (!request.serial) {
+			if (!request.serial || request.pending_issue_graph_begin >= request.graph_count) {
 				continue;
 			}
-			for (uint32_t g = 0; g < request.graph_count; ++g) {
-				auto &graph = request.graphs[g];
-				bool transfer = false, read_transfer = false;
-				for (uint32_t t = 0; t < graph.output_read_transfer_count && worker != UINT32_MAX; ++t) {
-					const auto &dependency = graph.output_read_transfers[t];
-					read_transfer |= dependency.pending && dependency.worker == worker && dependency.operation >= first_operation && dependency.operation <= last_operation;
-				}
-				transfer = read_transfer;
-				if (worker != UINT32_MAX) {
-					for (uint32_t u = 0; u < request.resource_count; ++u) {
-						const auto &resource = request.resources[u];
-						transfer |= resource.transfer_pending && resource.transfer_worker == worker && resource.transfer_operation >= first_operation && resource.transfer_operation <= last_operation && resource.transfer_action_ordinal == graph.fact.action_ordinal;
+			bool any_matching_resource_transfer = false;
+			if (worker != UINT32_MAX && request.pending_resource_transfer_count > 0) {
+				for (uint32_t u = 0; u < request.resource_count; ++u) {
+					const auto &resource = request.resources[u];
+					if (resource.transfer_pending && resource.transfer_worker == worker && resource.transfer_operation >= first_operation && resource.transfer_operation <= last_operation) {
+						any_matching_resource_transfer = true;
+						break;
 					}
 				}
-				const bool hidden = worker == UINT32_MAX && slot == UINT32_MAX;
-				if ((!read_transfer && (graph.device_frame != uint32_t(rd.frame) || graph.device_epoch != rd.frames[rd.frame].qualification_epoch)) || (!transfer && !hidden && (graph.fact.phase < 2 || graph.fact.command_slot != slot))) {
+			}
+			bool all_prefix_done = true;
+			for (uint32_t g = request.pending_issue_graph_begin; g < request.graph_count; ++g) {
+				auto &graph = request.graphs[g];
+				bool transfer = false, read_transfer = false;
+				bool any_output_read_transfer_pending = false;
+				for (uint32_t t = 0; t < graph.output_read_transfer_count; ++t) {
+					const auto &dependency = graph.output_read_transfers[t];
+					if (dependency.pending) {
+						any_output_read_transfer_pending = true;
+						if (worker != UINT32_MAX && dependency.worker == worker && dependency.operation >= first_operation && dependency.operation <= last_operation) {
+							read_transfer = true;
+						}
+					}
+				}
+				transfer = read_transfer;
+				const bool same_frame_epoch = graph.device_frame == cur_frame && graph.device_epoch == cur_epoch;
+				if (any_matching_resource_transfer && same_frame_epoch) {
+					for (uint32_t u = 0; u < request.resource_count; ++u) {
+						const auto &resource = request.resources[u];
+						if (resource.transfer_pending && resource.transfer_worker == worker && resource.transfer_operation >= first_operation && resource.transfer_operation <= last_operation && resource.transfer_action_ordinal == graph.fact.action_ordinal) {
+							transfer = true;
+							break;
+						}
+					}
+				}
+				if ((!read_transfer && !same_frame_epoch) || (!transfer && !hidden && (graph.fact.phase < 2 || graph.fact.command_slot != slot))) {
+					if (all_prefix_done) {
+						if (!graph.pending && !any_output_read_transfer_pending && graph.device_epoch < cur_epoch && request.pending_resource_transfer_count == 0) {
+							request.pending_issue_graph_begin = g + 1;
+						} else {
+							all_prefix_done = false;
+						}
+					}
 					continue;
 				}
 				const uint32_t native_before = request.native_count;
@@ -521,17 +672,41 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 					}
 					uint32_t owner = UINT32_MAX;
 					bool duplicate = false;
-					for (uint32_t n = 0; n < request.native_count; ++n) {
-						const auto &old = request.natives[n];
-						if (old.member.source.serial == source.serial && old.member.source.queue_index == source.queue_index && old.member.source.completion_serial == source.completion_serial) {
+					if (request.native_count > 0 && request.native_owner_count == 0 && !request.native_owners_overflowed) {
+						for (uint32_t n = 0; n < request.native_count; ++n) {
+							const auto &old = request.natives[n];
+							if (old.member.source.serial == source.serial && old.member.source.queue_index == source.queue_index && old.member.source.completion_serial == source.completion_serial) {
+								const auto &prior = old.member.source;
+								if (prior.issue != source.issue || prior.error != source.error || prior.native_code != source.native_code || prior.completion != source.completion || prior.present != source.present || prior.presentation_only != source.presentation_only || prior.source_owner_returned != source.source_owner_returned || prior.frame_observer_owned != source.frame_observer_owned) {
+									captured = false;
+									duplicate = true;
+									break;
+								}
+								owner = old.owner_index;
+								duplicate |= old.fact.membership_parent == g;
+							}
+						}
+					} else {
+						const uint32_t existing_owner = request.find_native_owner_by_source(source.serial, source.queue_index, source.completion_serial);
+						if (existing_owner != UINT32_MAX) {
+							const auto &old = request.natives[existing_owner];
 							const auto &prior = old.member.source;
 							if (prior.issue != source.issue || prior.error != source.error || prior.native_code != source.native_code || prior.completion != source.completion || prior.present != source.present || prior.presentation_only != source.presentation_only || prior.source_owner_returned != source.source_owner_returned || prior.frame_observer_owned != source.frame_observer_owned) {
 								captured = false;
 								duplicate = true;
-								break;
+							} else {
+								owner = old.owner_index;
+								for (uint32_t n = graph.first_native; n != UINT32_MAX; n = request.natives[n].graph_next_native) {
+									if (n >= request.native_count) {
+										break;
+									}
+									const auto &gn = request.natives[n];
+									if (gn.owner_index == owner && gn.fact.membership_parent == g) {
+										duplicate = true;
+										break;
+									}
+								}
 							}
-							owner = old.owner_index;
-							duplicate |= old.fact.membership_parent == g;
 						}
 					}
 					if (duplicate) {
@@ -542,16 +717,21 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 						continue;
 					}
 					const uint32_t index = request.native_count++;
+					if (index == 0 && (request.native_owner_count != 0 || request.native_owners_overflowed || !request.native_owner_map.is_empty())) {
+						request.native_owner_count = 0;
+						request.native_owners_overflowed = false;
+						request.native_owner_map.clear();
+					}
 					auto &native = request.natives[index];
 					new (&native) ProductionNativeCell();
 					native.request = &request;
 					native.owner_index = owner == UINT32_MAX ? index : owner;
+					native.member.source = source;
 					if (owner == UINT32_MAX) {
 						request.note_native_owner(index);
 					}
-					native.member.source = source;
-					native.member.frame = uint32_t(rd.frame);
-					native.member.epoch = read_transfer ? rd.frames[rd.frame].qualification_epoch : graph.device_epoch;
+					native.member.frame = cur_frame;
+					native.member.epoch = read_transfer ? cur_epoch : graph.device_epoch;
 					native.member.slot = slot;
 					native.member.fact = index;
 					native.fact = graph.fact;
@@ -563,20 +743,43 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 					native.fact.completion_serial = source.completion_serial;
 					native.fact.issue_native_code = source.native_code;
 					native.fact.issue_error = source.error;
+					native.graph_next_native = UINT32_MAX;
+					if (graph.first_native == UINT32_MAX) {
+						graph.first_native = index;
+					} else {
+						request.natives[graph.last_native].graph_next_native = index;
+					}
+					graph.last_native = index;
 				}
 				if (!transfer && !hidden) {
-					graph.pending = !captured;
+					const bool next_pending = !captured;
+					if (graph.pending != next_pending) {
+						graph.pending = next_pending;
+						if (next_pending) {
+							++request.pending_graph_count;
+						} else {
+							CRASH_COND(!request.pending_graph_count);
+							--request.pending_graph_count;
+						}
+					}
 				} else if (transfer && captured) {
+					any_output_read_transfer_pending = false;
 					for (uint32_t t = 0; t < graph.output_read_transfer_count; ++t) {
 						auto &dependency = graph.output_read_transfers[t];
 						if (dependency.worker == worker && dependency.operation >= first_operation && dependency.operation <= last_operation) {
 							dependency.pending = false;
 						}
+						if (dependency.pending) {
+							any_output_read_transfer_pending = true;
+						}
 					}
-					for (uint32_t u = 0; u < request.resource_count; ++u) {
-						auto &resource = request.resources[u];
-						if (resource.transfer_worker == worker && resource.transfer_operation >= first_operation && resource.transfer_operation <= last_operation && resource.transfer_action_ordinal == graph.fact.action_ordinal) {
-							resource.transfer_pending = false;
+					if (any_matching_resource_transfer) {
+						for (uint32_t u = 0; u < request.resource_count; ++u) {
+							auto &resource = request.resources[u];
+							if (resource.transfer_pending && resource.transfer_worker == worker && resource.transfer_operation >= first_operation && resource.transfer_operation <= last_operation && resource.transfer_action_ordinal == graph.fact.action_ordinal) {
+								resource.transfer_pending = false;
+								--request.pending_resource_transfer_count;
+							}
 						}
 					}
 				}
@@ -589,17 +792,54 @@ void Registry::production_capture_issue_locked(RenderingDevice &rd, uint32_t slo
 					CRASH_COND(request.revision == UINT64_MAX);
 					++request.revision;
 				}
+				if (all_prefix_done) {
+					if (!graph.pending && !any_output_read_transfer_pending && graph.device_epoch < cur_epoch && request.pending_resource_transfer_count == 0) {
+						request.pending_issue_graph_begin = g + 1;
+					} else {
+						all_prefix_done = false;
+					}
+				}
 			}
 		}
 	}
 }
 
 Error Registry::production_retain_sources_locked(RenderingDevice &rd, uint32_t frame, uint64_t epoch, const NativeSourceIssueView *view) {
-	for (auto *attachment : production_attachments) {
-		if (!attachment || attachment->held_device != &rd) {
+	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
+	if (!active_att) {
+		return OK;
+	}
+	uint32_t att_stack[16];
+	LocalVector<uint32_t> att_heap;
+	uint32_t *att_slots = att_stack;
+	const uint32_t att_count = active_att->size();
+	if (att_count > 16u) {
+		att_heap.resize(att_count);
+		att_slots = att_heap.ptr();
+	}
+	std::memcpy(att_slots, active_att->ptr(), sizeof(uint32_t) * att_count);
+
+	uint32_t req_stack[64];
+	LocalVector<uint32_t> req_heap;
+	for (uint32_t a_i = 0; a_i < att_count; ++a_i) {
+		const uint32_t a_slot = att_slots[a_i];
+		ProductionAttachment *attachment = production_attachments[a_slot];
+		if (!attachment || attachment->held_device != &rd || attachment->active_request_slots.is_empty()) {
 			continue;
 		}
-		for (uint32_t r = 0; r < attachment->quote.capacity.requests; ++r) {
+		const uint64_t attachment_serial = attachment->serial;
+		const uint32_t req_count = attachment->active_request_slots.size();
+		uint32_t *req_slots = req_stack;
+		if (req_count > 64u) {
+			req_heap.resize(req_count);
+			req_slots = req_heap.ptr();
+		}
+		std::memcpy(req_slots, attachment->active_request_slots.ptr(), sizeof(uint32_t) * req_count);
+		for (uint32_t r_i = 0; r_i < req_count; ++r_i) {
+			if (production_attachments[a_slot] != attachment || attachment->serial != attachment_serial) {
+				break;
+			}
+			const uint32_t r = req_slots[r_i];
 			auto &request = attachment->requests[r];
 			if (!request.serial) {
 				continue;
@@ -692,10 +932,7 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 	}
 	// Pending inherited wrapper sources can change after reservation. Recheck
 	// all still-unissued graph edges before entering any actual append effect.
-	uint32_t uncaptured_graphs = request.capacity.graph_memberships - request.graph_count;
-	for (uint32_t g = 0; g < request.graph_count; ++g) {
-		uncaptured_graphs += request.graphs[g].pending;
-	}
+	const uint32_t uncaptured_graphs = (request.capacity.graph_memberships - request.graph_count) + request.pending_graph_count;
 	uint32_t memberships = 0;
 	observed.error = production_membership_bound_locked(rd, uncaptured_graphs, request.native_workers_bound, memberships);
 	if (observed.error != OK) {
@@ -790,7 +1027,10 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 			auto &resource = request.resources[i];
 			if (resource.transfer_staged) {
 				if (!transfer_effect_entered || observed.state == CheckedRecordAppend::State::Rejected) {
-					resource.transfer_pending = false;
+					if (resource.transfer_pending) {
+						resource.transfer_pending = false;
+						--request.pending_resource_transfer_count;
+					}
 				}
 				resource.transfer_staged = false;
 			}
@@ -819,7 +1059,8 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 			if (already_returned) {
 				return OK;
 			}
-			resource.transfer_staged = !resource.transfer_pending;
+			const bool was_pending = resource.transfer_pending;
+			resource.transfer_staged = !was_pending;
 			if (resource.transfer_staged) {
 				any_transfer_staged = true;
 			}
@@ -827,6 +1068,9 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 			resource.transfer_operation = buffer->transfer_worker_operation;
 			resource.transfer_action_ordinal = action.declaration.action_ordinal;
 			resource.transfer_pending = true;
+			if (!was_pending) {
+				++request.pending_resource_transfer_count;
+			}
 		}
 		return OK;
 	};
@@ -1388,20 +1632,16 @@ bool Registry::production_readback_ready_to_pump(const BufferReadbackSourceCaptu
 	}
 	const ProductionRequest *target = nullptr;
 	RenderingDevice *target_rd = nullptr;
-	for (auto *attachment : production_attachments) {
-		if (!attachment) {
-			continue;
-		}
-		for (uint32_t i = 0; i < attachment->quote.capacity.requests; ++i) {
-			const auto &candidate = attachment->requests[i];
+	uint32_t target_att_slot = UINT32_MAX;
+	uint32_t target_req_idx = UINT32_MAX;
+	if (production_serial_index_lookup_request(*this, capture.request_serial, target_att_slot, target_req_idx) && target_att_slot < RECORD_CAPACITY) {
+		ProductionAttachment *attachment = production_attachments[target_att_slot];
+		if (attachment && attachment->requests && target_req_idx < attachment->quote.capacity.requests) {
+			const auto &candidate = attachment->requests[target_req_idx];
 			if (candidate.serial == capture.request_serial && candidate.attachment == attachment) {
 				target = &candidate;
 				target_rd = attachment->held_device;
-				break;
 			}
-		}
-		if (target) {
-			break;
 		}
 	}
 	if (!target || !target_rd) {
@@ -1421,20 +1661,23 @@ bool Registry::production_readback_ready_to_pump(const BufferReadbackSourceCaptu
 	// actively open compute/draw list or an in-flight RT recording call. Idle siblings
 	// with closed lists (even mid-plan or with a queued/returned RECORD control) must
 	// not starve a completed sibling's readback pump (BUG-120).
-	for (auto *attachment : production_attachments) {
-		if (!attachment || attachment->held_device != target_rd) {
-			continue;
-		}
-		for (uint32_t i = 0; i < attachment->quote.capacity.requests; ++i) {
-			const auto &other = attachment->requests[i];
-			if (!other.serial || &other == target) {
+	if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+		for (uint32_t a_slot : *active_att) {
+			ProductionAttachment *attachment = production_attachments[a_slot];
+			if (!attachment || attachment->held_device != target_rd) {
 				continue;
 			}
-			if (other.compute_list_open || other.draw_list_open ||
-					other.capture_inflight || other.continuation_inflight ||
-					(other.control.state == ProductionControlState::EXECUTING &&
-							other.control.input.kind == ProductionControlKind::RECORD)) {
-				return false;
+			for (uint32_t i : attachment->active_request_slots) {
+				const auto &other = attachment->requests[i];
+				if (!other.serial || &other == target) {
+					continue;
+				}
+				if (other.compute_list_open || other.draw_list_open ||
+						other.capture_inflight || other.continuation_inflight ||
+						(other.control.state == ProductionControlState::EXECUTING &&
+								other.control.input.kind == ProductionControlKind::RECORD)) {
+					return false;
+				}
 			}
 		}
 	}
@@ -1450,31 +1693,42 @@ Error Registry::production_readback_delivery(BufferReadbackSourceCapture &captur
 	}
 	// This is the original Frame's internal RT return, not a public owner
 	// request. Its fixed accepted arena and held device survive owner close.
-	for (auto *attachment : production_attachments) {
-		if (!attachment) {
-			continue;
-		}
-		for (uint32_t i = 0; i < attachment->quote.capacity.requests; ++i) {
-			auto &candidate = attachment->requests[i];
+	uint32_t att_slot = UINT32_MAX;
+	uint32_t req_idx = UINT32_MAX;
+	if (production_serial_index_lookup_request(*this, capture.request_serial, att_slot, req_idx) && att_slot < RECORD_CAPACITY) {
+		ProductionAttachment *attachment = production_attachments[att_slot];
+		if (attachment && attachment->requests && req_idx < attachment->quote.capacity.requests) {
+			auto &candidate = attachment->requests[req_idx];
 			if (candidate.serial == capture.request_serial && candidate.attachment == attachment) {
 				request = &candidate;
 				rd = attachment->held_device;
-				break;
 			}
-		}
-		if (request) {
-			break;
 		}
 	}
 	if (!request || !rd || rd->render_thread_id != Thread::get_caller_id()) {
 		return ERR_UNAUTHORIZED;
 	}
 	bool original = false;
-	for (uint32_t i = 0; i < request->readback_count; ++i) {
-		original |= &request->readbacks[i].capture == &capture && capture.state == &request->readbacks[i].source;
+	if (request->readback_count > 0 && request->readbacks) {
+		const uintptr_t cap_addr = reinterpret_cast<uintptr_t>(&capture);
+		const uintptr_t base_addr = reinterpret_cast<uintptr_t>(&request->readbacks[0].capture);
+		const uintptr_t stride = sizeof(ProductionReadbackCell);
+		const uintptr_t max_offset = uintptr_t(request->readback_count - 1) * stride;
+		if (cap_addr >= base_addr) {
+			const uintptr_t delta = cap_addr - base_addr;
+			if (delta <= max_offset && (delta % stride) == 0) {
+				const uint32_t idx = uint32_t(delta / stride);
+				original = &request->readbacks[idx].capture == &capture && capture.state == &request->readbacks[idx].source;
+			}
+		}
 	}
-	for (uint32_t i = 0; i < request->action_count; ++i) {
-		original |= production_material_qualification_owns_readback_capture(request->actions[i], capture);
+	if (!original && request->material_qualification_action_count > 0) {
+		for (uint32_t i = 0; i < request->action_count; ++i) {
+			if (production_material_qualification_owns_readback_capture(request->actions[i], capture)) {
+				original = true;
+				break;
+			}
+		}
 	}
 	if (!original) {
 		return ERR_INVALID_DATA;

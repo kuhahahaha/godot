@@ -421,7 +421,7 @@ class ProductionResourceSlot {
 	GDExtensionStorageRetireRequestV1 retire_origin = {};
 	GDExtensionStorageRetireReportV1 retire_report = {};
 	uint64_t owned_serial = 0, retire_serial = 0;
-	bool creating = false, batched_set_create = false, cached_persistent_set = false, retiring = false, returned = false;
+	bool creating = false, creating_set_counted = false, batched_set_create = false, cached_persistent_set = false, retiring = false, returned = false;
 	// Independent CPU allocation, not a GPU storage backing or return fact.
 	ProductionOutputMetadataLease *metadata_consumer = nullptr;
 	void *metadata_data = nullptr;
@@ -567,6 +567,7 @@ class ProductionActionCell {
 	bool output_camera_pending = false; // Only explicit staged preparation may leave camera fields unresolved.
 	bool material_qualification_constructed = false;
 	MaterialQualificationState *material_qualification = nullptr;
+	uint32_t first_graph = UINT32_MAX, last_graph = UINT32_MAX;
 };
 struct ProductionOutputDemandSnapshot {
 	uint32_t capacity = 0, surfaces = 0, view_capacity = 0, read_capacity = 0, surface_capacity = 0;
@@ -634,6 +635,7 @@ class ProductionReadbackCell {
 	uint64_t bytes_offset = 0;
 };
 class ProductionGraphCell {
+	friend class ProductionRequest;
 	friend class Registry;
 	friend class ::RenderingDevice;
 #ifdef TESTS_ENABLED
@@ -652,6 +654,7 @@ private:
 	uint64_t device_epoch = 0;
 	uint32_t device_frame = UINT32_MAX;
 	uint32_t output_read_transfer_count = 0;
+	uint32_t action_next_graph = UINT32_MAX, first_native = UINT32_MAX, last_native = UINT32_MAX;
 	bool pending = false;
 	bool output_read = false; // Actual native read graph; no shader recipe credit.
 	struct OutputReadTransfer {
@@ -662,6 +665,7 @@ private:
 	OutputReadTransfer output_read_transfers[MAX_OUTPUT_READ_TRANSFERS];
 };
 class ProductionNativeCell {
+	friend class ProductionRequest;
 	friend class Registry;
 	friend class ::RenderingDevice;
 #ifdef TESTS_ENABLED
@@ -676,6 +680,7 @@ class ProductionNativeCell {
 	GDExtensionProductionFactV2 fact = {};
 	NativeSourceObservation observation;
 	uint32_t owner_index = UINT32_MAX;
+	uint32_t graph_next_native = UINT32_MAX;
 	Error release_error = OK;
 };
 class ProductionReturnCell {
@@ -782,6 +787,52 @@ struct ProductionControlCell {
 	ProductionControlState state;
 	bool scene_waiting = false;
 };
+struct ProductionGraphHandleKey {
+	uint64_t graph_instance = 0;
+	uint64_t graph_frame = 0;
+	uint32_t kind = 0;
+	uint32_t index = 0;
+	uint32_t offset = 0;
+	bool operator==(const ProductionGraphHandleKey &p_other) const {
+		return graph_instance == p_other.graph_instance &&
+				graph_frame == p_other.graph_frame &&
+				kind == p_other.kind &&
+				index == p_other.index &&
+				offset == p_other.offset;
+	}
+};
+
+struct ProductionGraphHandleKeyHasher {
+	static uint32_t hash(const ProductionGraphHandleKey &p_key) {
+		uint32_t h = hash_murmur3_one_64(p_key.graph_instance);
+		h = hash_murmur3_one_64(p_key.graph_frame, h);
+		h = hash_murmur3_one_32(p_key.kind, h);
+		h = hash_murmur3_one_32(p_key.index, h);
+		h = hash_murmur3_one_32(p_key.offset, h);
+		return hash_fmix32(h);
+	}
+};
+
+struct ProductionNativeOwnerKey {
+	uint64_t serial = 0;
+	uint64_t queue_index = 0;
+	uint64_t completion_serial = 0;
+	bool operator==(const ProductionNativeOwnerKey &p_other) const {
+		return serial == p_other.serial &&
+				queue_index == p_other.queue_index &&
+				completion_serial == p_other.completion_serial;
+	}
+};
+
+struct ProductionNativeOwnerKeyHasher {
+	static uint32_t hash(const ProductionNativeOwnerKey &p_key) {
+		uint32_t h = hash_murmur3_one_64(p_key.serial);
+		h = hash_murmur3_one_64(p_key.queue_index, h);
+		h = hash_murmur3_one_64(p_key.completion_serial, h);
+		return hash_fmix32(h);
+	}
+};
+
 class ProductionRequest {
 	friend class ProductionAttachment;
 	friend class ProductionOutputPreparationScope;
@@ -797,6 +848,7 @@ class ProductionRequest {
 	ProductionRequest() = default;
 	ProductionAttachment *attachment = nullptr;
 	uint64_t serial = 0;
+	uint32_t active_list_index = UINT32_MAX;
 	GDExtensionProductionOperationV1 operation = {};
 	uint32_t contract_version = 1;
 	bool native_prepared_executor = false;
@@ -846,15 +898,118 @@ class ProductionRequest {
 	uint32_t command_count = 0, frame_count = 0;
 	uint64_t revision = 1;
 	uint32_t graph_count = 0, native_count = 0;
+	uint32_t pending_seal_graph_begin = 0;
+	uint32_t pending_issue_graph_begin = 0;
+	uint32_t pending_graph_count = 0;
+	uint32_t pending_resource_transfer_count = 0;
+	bool has_incoming_readbacks = false;
+	bool has_guarded_output_action = false;
+	uint32_t material_qualification_action_count = 0;
+	uint32_t material_qualification_constructed_count = 0;
+	uint32_t creating_set_count = 0;
+	void set_slot_creating(ProductionResourceSlot &p_slot, bool p_creating) {
+		p_slot.creating = p_creating;
+		if (p_slot.declaration.resource_kind == GDEXTENSION_PRODUCTION_SET_V1) {
+			if (p_creating) {
+				if (!p_slot.creating_set_counted) {
+					p_slot.creating_set_counted = true;
+					++creating_set_count;
+				}
+			} else if (p_slot.creating_set_counted) {
+				p_slot.creating_set_counted = false;
+				CRASH_COND(!creating_set_count);
+				--creating_set_count;
+			}
+		}
+	}
+	static constexpr uint32_t GRAPH_LOOKUP_LINEAR_THRESHOLD = 8u;
+	HashMap<ProductionGraphHandleKey, uint32_t, ProductionGraphHandleKeyHasher> graph_handle_index;
+	uint32_t find_graph_by_handle(const RDG::RecordHandle &p_handle) const {
+		if (!graph_handle_index.is_empty()) {
+			const ProductionGraphHandleKey key{ p_handle.graph_instance, p_handle.graph_frame, p_handle.kind, p_handle.index, p_handle.offset };
+			if (const uint32_t *idx = graph_handle_index.getptr(key)) {
+				if (*idx < graph_count) {
+					const auto &old = graphs[*idx];
+					if (old.handle.graph_instance == p_handle.graph_instance && old.handle.graph_frame == p_handle.graph_frame && old.handle.kind == p_handle.kind && old.handle.index == p_handle.index && old.handle.offset == p_handle.offset) {
+						return *idx;
+					}
+				}
+			}
+			return UINT32_MAX;
+		}
+		for (uint32_t i = 0; i < graph_count; ++i) {
+			const auto &old = graphs[i];
+			if (old.handle.graph_instance == p_handle.graph_instance && old.handle.graph_frame == p_handle.graph_frame && old.handle.kind == p_handle.kind && old.handle.index == p_handle.index && old.handle.offset == p_handle.offset) {
+				return i;
+			}
+		}
+		return UINT32_MAX;
+	}
+	void index_graph_handle(uint32_t p_graph_index, const RDG::RecordHandle &p_handle) {
+		if (p_graph_index == 0 && !graph_handle_index.is_empty()) {
+			graph_handle_index.clear();
+		}
+		if (!graph_handle_index.is_empty()) {
+			graph_handle_index.insert({ p_handle.graph_instance, p_handle.graph_frame, p_handle.kind, p_handle.index, p_handle.offset }, p_graph_index);
+		} else if (graph_count > GRAPH_LOOKUP_LINEAR_THRESHOLD && graphs) {
+			for (uint32_t i = 0; i < graph_count; ++i) {
+				const auto &h = graphs[i].handle;
+				graph_handle_index.insert({ h.graph_instance, h.graph_frame, h.kind, h.index, h.offset }, i);
+			}
+		}
+	}
 	static constexpr uint32_t NATIVE_OWNER_INLINE_CAP = 64;
+	static constexpr uint32_t NATIVE_OWNER_MAP_THRESHOLD = 8u;
 	uint32_t native_owner_indices[NATIVE_OWNER_INLINE_CAP] = {};
 	uint32_t native_owner_count = 0;
 	bool native_owners_overflowed = false;
+	HashMap<ProductionNativeOwnerKey, uint32_t, ProductionNativeOwnerKeyHasher> native_owner_map;
+	uint32_t find_native_owner_by_source(uint64_t p_serial, uint64_t p_queue_index, uint64_t p_completion_serial) const {
+		if (!native_owner_map.is_empty()) {
+			if (const uint32_t *idx = native_owner_map.getptr({ p_serial, p_queue_index, p_completion_serial })) {
+				if (*idx < native_count) {
+					const auto &old = natives[*idx];
+					if (old.member.source.serial == p_serial && old.member.source.queue_index == p_queue_index && old.member.source.completion_serial == p_completion_serial) {
+						return *idx;
+					}
+				}
+			}
+			return UINT32_MAX;
+		}
+		for (uint32_t k = 0; k < native_owner_count; ++k) {
+			const uint32_t idx = native_owner_indices[k];
+			if (idx < native_count) {
+				const auto &old = natives[idx];
+				if (old.member.source.serial == p_serial && old.member.source.queue_index == p_queue_index && old.member.source.completion_serial == p_completion_serial) {
+					return idx;
+				}
+			}
+		}
+		return UINT32_MAX;
+	}
 	void note_native_owner(uint32_t index) {
 		if (native_owner_count < NATIVE_OWNER_INLINE_CAP) {
 			native_owner_indices[native_owner_count++] = index;
 		} else {
 			native_owners_overflowed = true;
+		}
+		if (natives && index < capacity.native_memberships) {
+			if (!native_owner_map.is_empty()) {
+				const auto &src = natives[index].member.source;
+				native_owner_map.insert({ uint64_t(src.serial), uint64_t(src.queue_index), uint64_t(src.completion_serial) }, index);
+			} else if (native_owners_overflowed || native_owner_count > NATIVE_OWNER_MAP_THRESHOLD) {
+				for (uint32_t k = 0; k < native_owner_count; ++k) {
+					const uint32_t oi = native_owner_indices[k];
+					if (oi < capacity.native_memberships) {
+						const auto &src = natives[oi].member.source;
+						native_owner_map.insert({ uint64_t(src.serial), uint64_t(src.queue_index), uint64_t(src.completion_serial) }, oi);
+					}
+				}
+				if (native_owners_overflowed) {
+					const auto &src = natives[index].member.source;
+					native_owner_map.insert({ uint64_t(src.serial), uint64_t(src.queue_index), uint64_t(src.completion_serial) }, index);
+				}
+			}
 		}
 	}
 	uint32_t observe_cursor = 0, release_cursor = 0;
@@ -1071,12 +1226,41 @@ class ProductionAttachment {
 	uint32_t actions_free_cursor = 0, resources_free_cursor = 0, uses_free_cursor = 0, readbacks_free_cursor = 0;
 	uint32_t graphs_free_cursor = 0, returns_free_cursor = 0, commands_free_cursor = 0, frames_free_cursor = 0;
 	uint32_t registry_slot = UINT32_MAX;
+	LocalVector<uint32_t> active_request_slots;
+	uint32_t next_request_slot_hint = 0;
+	void track_active_request(uint32_t p_slot) {
+		CRASH_COND(!requests || p_slot >= quote.capacity.requests);
+		auto &req = requests[p_slot];
+		if (req.active_list_index == UINT32_MAX) {
+			req.active_list_index = active_request_slots.size();
+			active_request_slots.push_back(p_slot);
+		}
+	}
+	void untrack_active_request(uint32_t p_slot) {
+		if (!requests || p_slot >= quote.capacity.requests) {
+			return;
+		}
+		auto &req = requests[p_slot];
+		const uint32_t idx = req.active_list_index;
+		if (idx < active_request_slots.size() && active_request_slots[idx] == p_slot) {
+			active_request_slots.remove_at_unordered(idx);
+			if (idx < active_request_slots.size()) {
+				requests[active_request_slots[idx]].active_list_index = idx;
+			}
+			req.active_list_index = UINT32_MAX;
+			if (p_slot < next_request_slot_hint) {
+				next_request_slot_hint = p_slot;
+			}
+		}
+	}
 	uint32_t material_qualifications_live = 0, material_qualifications_constructed_total = 0;
 	uint64_t payload_reclaim_hwm = 0, readback_reclaim_hwm = 0, natives_reclaim_hwm = 0;
 	uint64_t readback_reclaim_top_lwm = UINT64_MAX, natives_reclaim_top_lwm = UINT64_MAX;
 	uint32_t mq_reclaim_hwm = 0;
-	static constexpr uint32_t ARENA_IDLE_RECLAIM_FRAMES = 120u;
-	static constexpr uint32_t ARENA_TAIL_RECLAIM_FRAMES = 30u;
+	static constexpr uint32_t ARENA_IDLE_RECLAIM_FRAMES = 15u;
+	static constexpr uint32_t ARENA_TAIL_RECLAIM_FRAMES = 8u;
+	static constexpr size_t ARENA_TAIL_RECLAIM_CUSHION_BYTES = 256u * 1024u;
+	static constexpr size_t ARENA_TAIL_LARGE_RECLAIM_MIN_BYTES = 1024u * 1024u;
 	uint32_t idle_reclaim_frames = 0;
 	uint64_t arena_reclaimed_bytes_total = 0;
 	struct TailReclaimWindow {
@@ -1228,4 +1412,7 @@ bool production_serial_index_has_attachment(const Registry &p_registry, uint64_t
 bool production_serial_index_has_request(const Registry &p_registry, uint64_t p_serial);
 uint32_t production_serial_index_attachment_count(const Registry &p_registry);
 uint32_t production_serial_index_request_count(const Registry &p_registry);
+const LocalVector<uint32_t> *production_active_attachment_slots(const Registry &p_registry);
+bool production_serial_index_lookup_attachment_slot(const Registry &p_registry, uint64_t p_serial, uint32_t &r_slot);
+bool production_serial_index_lookup_request(const Registry &p_registry, uint64_t p_serial, uint32_t &r_attachment_slot, uint32_t &r_request_index);
 } // namespace GDExtensionDeviceExit

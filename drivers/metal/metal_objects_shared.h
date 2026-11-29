@@ -29,9 +29,8 @@
 /**************************************************************************/
 
 #pragma once
-#ifdef TESTS_ENABLED
+
 #include <atomic>
-#endif
 
 #include "drivers/metal/metal_allocator.h"
 #include "drivers/metal/metal_buffer_size_table.h"
@@ -263,9 +262,6 @@ public:
 			head = 0;
 		}
 		current_segment = 0;
-		if (allocator != nullptr) {
-			allocator->trim_idle();
-		}
 	}
 };
 
@@ -904,6 +900,11 @@ public:
 	virtual bool release_loaded_library() { return false; }
 	virtual bool is_library_loaded() const { return true; }
 	virtual uint32_t get_stored_source_bytes() const { return 0; }
+	virtual bool is_lazy_library() const { return false; }
+	virtual void mark_used_frame(uint32_t) {}
+	virtual uint32_t get_last_used_frame() const { return 0; }
+	virtual uint32_t get_load_count() const { return 0; }
+	static uint64_t get_total_lazy_libraries_loaded();
 	virtual NS::Error *get_error() = 0;
 	virtual void set_label(NS::String *p_label);
 #ifdef DEV_ENABLED

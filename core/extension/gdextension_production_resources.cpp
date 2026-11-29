@@ -127,10 +127,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_import_unit(GDExtensionPro
 		if (!bridge || bridge->library != request->attachment->library || bridge->device != request->attachment->device || bridge->epoch != request->attachment->epoch) {
 			continue;
 		}
-		for (auto *child : bridge->units) {
-			if (!child || child->serial != p_backing->unit.handle_serial) {
-				continue;
-			}
+		QualificationBridge::NativeUnit *child = bridge->find_unit_by_serial_locked(p_backing->unit.handle_serial);
+		if (!child) {
+			continue;
+		}
+		{
 			const auto &stored = child->backing;
 			auto *shader = rd->shader_owner.get_or_null(RID::from_uint64(stored.shader_rid));
 			auto *pipeline = rd->compute_pipeline_owner.get_or_null(RID::from_uint64(stored.pipeline_rid));
@@ -206,6 +207,7 @@ Error Registry::production_unpin_resources_locked(ProductionRequest &p_request) 
 			}
 		}
 	}
+	bool any_unpinned = false;
 	for (uint32_t i = 0; i < p_request.resource_count; i++) {
 		auto &slot = p_request.resources[i];
 		// Prior guard aliases borrow the anchor's existing ViewLease. Sets have
@@ -223,9 +225,13 @@ Error Registry::production_unpin_resources_locked(ProductionRequest &p_request) 
 		while (slot.use_count) {
 			Error error = slot.uses[slot.use_count - 1].detach(p_request, p_request.serial);
 			if (error != OK) {
+				if (any_unpinned) {
+					bump_resource_permission_epoch();
+				}
 				return error;
 			}
 			slot.use_count--;
+			any_unpinned = true;
 		}
 		if (slot.output_alias_prepared) {
 			// All original root pins have returned above. Release this observer
@@ -233,7 +239,7 @@ Error Registry::production_unpin_resources_locked(ProductionRequest &p_request) 
 			slot.output_witness = NativeDisposalWitness();
 		}
 		slot.imported = false;
-		bump_resource_permission_epoch();
+		any_unpinned = true;
 		slot.cached_persistent_set = false;
 		slot.scene_depth_set1 = false;
 		for (uint32_t d = 0; d < MAX_SCENE_DEPTH_SET1_PAIRS; ++d) {
@@ -243,6 +249,9 @@ Error Registry::production_unpin_resources_locked(ProductionRequest &p_request) 
 		slot.binding_count = 0;
 		slot.imported_unit_slot = UINT32_MAX;
 		slot.shader_set = UINT32_MAX;
+	}
+	if (any_unpinned) {
+		bump_resource_permission_epoch();
 	}
 	for (uint32_t i = p_request.use_count; i < binding_end; ++i) {
 		p_request.uses[i].binding = {};

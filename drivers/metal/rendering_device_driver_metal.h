@@ -330,6 +330,24 @@ protected:
 	static std::atomic<uint64_t> total_compute_archive_hits;
 	static std::atomic<uint64_t> total_compute_archive_additions;
 
+	struct WarmLazyLibraryEntry {
+		std::weak_ptr<MDLibrary> library;
+	};
+	struct WarmLazyLibraryEvict {
+		std::shared_ptr<MDLibrary> library;
+		bool is_render = false;
+	};
+	std::atomic<uint32_t> last_segment_frame{ 0 };
+	bool local_driver_registered = false;
+	Mutex warm_lazy_libraries_mutex;
+	LocalVector<WarmLazyLibraryEntry> warm_lazy_libraries;
+	LocalVector<WarmLazyLibraryEntry> warm_render_lazy_libraries;
+	void _track_warm_lazy_library(const std::shared_ptr<MDLibrary> &p_lib, bool p_is_render);
+	bool _sweep_warm_lazy_libraries(uint32_t p_frames_drawn, bool p_force_all = false);
+	void _register_local_driver();
+	void _unregister_local_driver();
+	void _tick_local_idle_maintenance();
+
 #pragma mark - Copy Queue
 
 	Mutex copy_queue_mutex;
@@ -853,6 +871,10 @@ public:
 	static uint64_t get_total_compute_pso_cache_hits() { return total_compute_pso_cache_hits.load(std::memory_order_relaxed); }
 	static uint64_t get_total_compute_pso_cache_misses() { return total_compute_pso_cache_misses.load(std::memory_order_relaxed); }
 	static uint64_t get_total_compute_pso_cache_evictions() { return total_compute_pso_cache_evictions.load(std::memory_order_relaxed); }
+	static constexpr uint32_t LAZY_LIB_IDLE_FRAMES = 4u;
+	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES = 16u;
+	static constexpr uint32_t RENDER_LAZY_LIB_IDLE_FRAMES = 8u;
+	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES = 16u;
 	static uint64_t get_total_compute_libraries_released() { return total_compute_libraries_released.load(std::memory_order_relaxed); }
 	static uint64_t get_total_render_libraries_released() { return total_render_libraries_released.load(std::memory_order_relaxed); }
 	static uint64_t get_total_lazy_libraries_unloaded() { return total_lazy_libraries_unloaded.load(std::memory_order_relaxed); }
@@ -887,6 +909,18 @@ public:
 	uint32_t test_get_compute_pso_cache_size() {
 		MutexLock lock(pipeline_state_cache_mutex);
 		return compute_pso_cache.size();
+	}
+	uint32_t test_get_warm_lazy_library_count() {
+		MutexLock lock(warm_lazy_libraries_mutex);
+		return warm_lazy_libraries.size() + warm_render_lazy_libraries.size();
+	}
+	uint32_t test_get_warm_compute_lazy_library_count() {
+		MutexLock lock(warm_lazy_libraries_mutex);
+		return warm_lazy_libraries.size();
+	}
+	uint32_t test_get_warm_render_lazy_library_count() {
+		MutexLock lock(warm_lazy_libraries_mutex);
+		return warm_render_lazy_libraries.size();
 	}
 #endif
 

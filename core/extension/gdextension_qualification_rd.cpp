@@ -207,40 +207,22 @@ Error RenderingDevice::_qualification_pin_resources(QualificationTicket *ticket,
 			for (auto *bridge : registry.qualification_bridges) {
 				if (bridge && bridge->serial == ticket->bridge_serial) {
 					if (raster_pipeline || framebuffer) {
-						for (auto *child : bridge->units) {
-							if (child && child->raster && !child->creating && !child->retiring && !child->acknowledged && physical && physical->bridge == bridge->serial && physical->child == child->serial && physical->rid == rid.get_id() && physical->serial && ((raster_pipeline && physical == &child->pipeline && rid.get_id() == child->raster->backing.pipeline_rid && physical->serial == child->raster->backing.pipeline_serial) || (framebuffer && physical == &child->raster->framebuffer && rid.get_id() == child->raster->backing.framebuffer_rid && physical->serial == child->raster->backing.framebuffer_serial))) {
-								original = true;
-								break;
-							}
-						}
+						original = bridge->any_unit_locked([&](const Registry::QualificationBridge::NativeUnit *child) {
+							return child->raster && !child->creating && !child->retiring && !child->acknowledged && physical && physical->bridge == bridge->serial && physical->child == child->serial && physical->rid == rid.get_id() && physical->serial && ((raster_pipeline && physical == &child->pipeline && rid.get_id() == child->raster->backing.pipeline_rid && physical->serial == child->raster->backing.pipeline_serial) || (framebuffer && physical == &child->raster->framebuffer && rid.get_id() == child->raster->backing.framebuffer_rid && physical->serial == child->raster->backing.framebuffer_serial));
+						});
 					}
 					auto match = [&](const auto *child) { return child && &child->physical == physical && !child->creating && !child->retiring && !child->acknowledged && child->serial && child->rid == rid.get_id() && child->object_serial && child->object_serial == child->physical.serial && child->physical.rid == child->rid && child->physical.bridge == bridge->serial && child->physical.child == child->serial; };
-					if (texture) {
-						for (auto *child : bridge->textures) {
-							if (match(child)) {
-								original = true;
-								break;
-							}
-						}
+					if (texture && !original) {
+						original = bridge->any_texture_locked(match);
 					}
-					if (sampler) {
-						for (auto *child : bridge->samplers) {
-							if (match(child)) {
-								original = true;
-								break;
-							}
-						}
+					if (sampler && !original) {
+						original = bridge->any_sampler_locked(match);
 					}
 					if (set && ticket->system_scalar && physical == &ticket->system_set_physical && ticket->system_set == rid && !ticket->system_set_physical.use_closed.load()) {
 						original = true;
 					}
 					if (set && !original) {
-						for (auto *child : bridge->sets) {
-							if (match(child)) {
-								original = true;
-								break;
-							}
-						}
+						original = bridge->any_set_locked(match);
 					}
 					break;
 				}

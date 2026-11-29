@@ -360,7 +360,9 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_scene_depth_quote(GDExt
 			}
 			return result(OK);
 		}
-		if (const auto *old = bridge->scene_depth_origins.find_retired([&](const auto &q) { return origin(q, request->allocation_slot, request->part, request->allocation_generation); })) {
+		if (const auto *old = bridge->scene_depth_origins.find_retired_by_hash(
+					qualification_scene_depth_origin_hash(*request),
+					[&](const auto &q) { return origin(q, request->allocation_slot, request->part, request->allocation_generation); })) {
 			return result(memcmp(&old->origin, request, sizeof(*request)) ? ERR_INVALID_DATA : ERR_DOES_NOT_EXIST, 17);
 		}
 		// Exact retries above are observations of an admitted transaction. New

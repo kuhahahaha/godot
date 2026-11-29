@@ -93,7 +93,7 @@ Error Registry::production_create_service(GDExtensionProductionRequestRefV1 ref,
 			ProductionRequest *admitted = nullptr;
 			const Error admission = production_request_locked(ref, true, admitted, rd);
 			if (admission != OK) {
-				slot.creating = false;
+				request->set_slot_creating(slot, false);
 				slot.handoff_error = admission;
 				request->returns[index].pending = false;
 				return admission;
@@ -170,7 +170,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_storage_create(GDExtension
 			slot->create_origin = origin;
 			slot->owned_physical.bridge = request->attachment->serial;
 			slot->owned_physical.child = slot->owned_serial;
-			slot->creating = true;
+			request->set_slot_creating(*slot, true);
 			request->returns[index].serial = slot->retire_serial;
 			request->returns[index].pending = true;
 			error = production_create_accept_locked(*request, ProductionControlKind::STORAGE_CREATE, index);
@@ -444,43 +444,46 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 	LocalVector<RID> to_free;
 	{
 		Lock lock(*this);
-		for (auto *attachment : production_attachments) {
-			if (!attachment || attachment->held_device != p_rd || attachment->persistent_sets_pending_reap.is_empty()) {
-				continue;
-			}
-			uint32_t i = 0;
-			while (i < attachment->persistent_sets_pending_reap.size()) {
-				PersistentSetEntry *entry = attachment->persistent_sets_pending_reap[i];
-				if (!entry) {
-					attachment->persistent_sets_pending_reap.remove_at_unordered(i);
-					if (i < attachment->persistent_sets_pending_reap.size() && attachment->persistent_sets_pending_reap[i]) {
-						attachment->persistent_sets_pending_reap[i]->pending_reap_index = i;
+		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+			for (uint32_t a_slot : *active_att) {
+				ProductionAttachment *attachment = production_attachments[a_slot];
+				if (!attachment || attachment->held_device != p_rd || attachment->persistent_sets_pending_reap.is_empty()) {
+					continue;
+				}
+				uint32_t i = 0;
+				while (i < attachment->persistent_sets_pending_reap.size()) {
+					PersistentSetEntry *entry = attachment->persistent_sets_pending_reap[i];
+					if (!entry) {
+						attachment->persistent_sets_pending_reap.remove_at_unordered(i);
+						if (i < attachment->persistent_sets_pending_reap.size() && attachment->persistent_sets_pending_reap[i]) {
+							attachment->persistent_sets_pending_reap[i]->pending_reap_index = i;
+						}
+						continue;
 					}
-					continue;
+					++attachment->persistent_set_reap_entries_scanned;
+					uint64_t free_event = 0;
+					{
+						MutexLock phys_lock(entry->physical.mutex);
+						free_event = entry->physical.free_event;
+					}
+					if (entry->evicted && entry->physical.production_uses == nullptr && free_event != 0) {
+						attachment->persistent_set_lookup.erase(entry->key);
+						production_persistent_set_unindex_deps_locked(*attachment, *entry);
+						attachment->persistent_set_remove_owned(entry);
+						memdelete(entry);
+						continue;
+					}
+					if (can_free && entry->evicted && !entry->retire_enqueued &&
+							entry->physical.production_uses == nullptr &&
+							p_rd->_qualification_free_event_available(entry->physical.event_capacity_reserved) &&
+							(attachment->closing || to_free.size() < 256u)) {
+						entry->physical.use_closed.store(true);
+						bump_resource_permission_epoch();
+						entry->retire_enqueued = true;
+						to_free.push_back(entry->rid);
+					}
+					++i;
 				}
-				++attachment->persistent_set_reap_entries_scanned;
-				uint64_t free_event = 0;
-				{
-					MutexLock phys_lock(entry->physical.mutex);
-					free_event = entry->physical.free_event;
-				}
-				if (entry->evicted && entry->physical.production_uses == nullptr && free_event != 0) {
-					attachment->persistent_set_lookup.erase(entry->key);
-					production_persistent_set_unindex_deps_locked(*attachment, *entry);
-					attachment->persistent_set_remove_owned(entry);
-					memdelete(entry);
-					continue;
-				}
-				if (can_free && entry->evicted && !entry->retire_enqueued &&
-						entry->physical.production_uses == nullptr &&
-						p_rd->_qualification_free_event_available(entry->physical.event_capacity_reserved) &&
-						(attachment->closing || to_free.size() < 256u)) {
-					entry->physical.use_closed.store(true);
-					bump_resource_permission_epoch();
-					entry->retire_enqueued = true;
-					to_free.push_back(entry->rid);
-				}
-				++i;
 			}
 		}
 	}
@@ -501,39 +504,42 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 	p_rd->qualification_retiring = previous_retiring;
 	{
 		Lock lock(*this);
-		for (auto *attachment : production_attachments) {
-			if (!attachment || attachment->held_device != p_rd || attachment->persistent_sets_pending_reap.is_empty()) {
-				continue;
-			}
-			uint32_t i = 0;
-			while (i < attachment->persistent_sets_pending_reap.size()) {
-				PersistentSetEntry *entry = attachment->persistent_sets_pending_reap[i];
-				if (!entry) {
-					attachment->persistent_sets_pending_reap.remove_at_unordered(i);
-					if (i < attachment->persistent_sets_pending_reap.size() && attachment->persistent_sets_pending_reap[i]) {
-						attachment->persistent_sets_pending_reap[i]->pending_reap_index = i;
+		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+			for (uint32_t a_slot : *active_att) {
+				ProductionAttachment *attachment = production_attachments[a_slot];
+				if (!attachment || attachment->held_device != p_rd || attachment->persistent_sets_pending_reap.is_empty()) {
+					continue;
+				}
+				uint32_t i = 0;
+				while (i < attachment->persistent_sets_pending_reap.size()) {
+					PersistentSetEntry *entry = attachment->persistent_sets_pending_reap[i];
+					if (!entry) {
+						attachment->persistent_sets_pending_reap.remove_at_unordered(i);
+						if (i < attachment->persistent_sets_pending_reap.size() && attachment->persistent_sets_pending_reap[i]) {
+							attachment->persistent_sets_pending_reap[i]->pending_reap_index = i;
+						}
+						continue;
 					}
-					continue;
+					++attachment->persistent_set_reap_entries_scanned;
+					bool enqueued = false;
+					uint64_t free_event = 0;
+					{
+						MutexLock phys_lock(entry->physical.mutex);
+						enqueued = entry->physical.enqueued;
+						free_event = entry->physical.free_event;
+					}
+					if (entry->evicted && entry->physical.production_uses == nullptr && free_event != 0) {
+						attachment->persistent_set_lookup.erase(entry->key);
+						production_persistent_set_unindex_deps_locked(*attachment, *entry);
+						attachment->persistent_set_remove_owned(entry);
+						memdelete(entry);
+						continue;
+					}
+					if (entry->retire_enqueued && !enqueued && free_event == 0) {
+						entry->retire_enqueued = false;
+					}
+					++i;
 				}
-				++attachment->persistent_set_reap_entries_scanned;
-				bool enqueued = false;
-				uint64_t free_event = 0;
-				{
-					MutexLock phys_lock(entry->physical.mutex);
-					enqueued = entry->physical.enqueued;
-					free_event = entry->physical.free_event;
-				}
-				if (entry->evicted && entry->physical.production_uses == nullptr && free_event != 0) {
-					attachment->persistent_set_lookup.erase(entry->key);
-					production_persistent_set_unindex_deps_locked(*attachment, *entry);
-					attachment->persistent_set_remove_owned(entry);
-					memdelete(entry);
-					continue;
-				}
-				if (entry->retire_enqueued && !enqueued && free_event == 0) {
-					entry->retire_enqueued = false;
-				}
-				++i;
 			}
 		}
 	}
@@ -546,23 +552,26 @@ void Registry::production_persistent_sets_evict_for_dependency_rt(RenderingDevic
 	bool any_evicted = false;
 	{
 		Lock lock(*this);
-		for (auto *attachment : production_attachments) {
-			if (!attachment || attachment->held_device != p_rd || attachment->persistent_sets_by_dep.is_empty()) {
-				continue;
-			}
-			LocalVector<PersistentSetEntry *> *bucket = attachment->persistent_sets_by_dep.getptr(p_dep);
-			if (!bucket || bucket->is_empty()) {
-				continue;
-			}
-			for (uint32_t i = 0; i < bucket->size(); ++i) {
-				PersistentSetEntry *entry = (*bucket)[i];
-				if (!entry) {
+		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+			for (uint32_t a_slot : *active_att) {
+				ProductionAttachment *attachment = production_attachments[a_slot];
+				if (!attachment || attachment->held_device != p_rd || attachment->persistent_sets_by_dep.is_empty()) {
 					continue;
 				}
-				if (!entry->evicted) {
-					attachment->persistent_set_mark_evicted(entry);
+				LocalVector<PersistentSetEntry *> *bucket = attachment->persistent_sets_by_dep.getptr(p_dep);
+				if (!bucket || bucket->is_empty()) {
+					continue;
 				}
-				any_evicted = true;
+				for (uint32_t i = 0; i < bucket->size(); ++i) {
+					PersistentSetEntry *entry = (*bucket)[i];
+					if (!entry) {
+						continue;
+					}
+					if (!entry->evicted) {
+						attachment->persistent_set_mark_evicted(entry);
+					}
+					any_evicted = true;
+				}
 			}
 		}
 	}
@@ -578,11 +587,12 @@ void Registry::production_persistent_sets_close_drain_rt(uint64_t p_registry_ins
 	RenderingDevice *rd = nullptr;
 	{
 		Lock lock(*this);
-		for (auto *attachment : production_attachments) {
+		uint32_t att_slot = UINT32_MAX;
+		if (production_serial_index_lookup_attachment_slot(*this, p_attachment_serial, att_slot) && att_slot < RECORD_CAPACITY) {
+			ProductionAttachment *attachment = production_attachments[att_slot];
 			if (attachment && attachment->serial == p_attachment_serial) {
 				attachment->persistent_set_close_drain_queued = false;
 				rd = attachment->held_device;
-				break;
 			}
 		}
 	}
@@ -616,6 +626,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 			return result(ERR_INVALID_DATA);
 		}
 		auto has_earlier_creating_set = [&]() {
+			if (request->creating_set_count == 0) {
+				return false;
+			}
 			for (uint32_t j = 0; j < index; ++j) {
 				const auto &prior = request->resources[j];
 				if (prior.declaration.resource_kind == GDEXTENSION_PRODUCTION_SET_V1 && prior.creating && !prior.primary.is_valid()) {
@@ -674,13 +687,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 				} else if (slot.creating && can_batch_with_leader) {
 					ProductionAttachment *checked = nullptr;
 					if ((error = production_attachment_locked({ instance, request->attachment->serial }, true, checked, rd)) != OK) {
-						slot.creating = false;
+						request->set_slot_creating(slot, false);
 						slot.handoff_error = error;
 						request->returns[index].pending = false;
 						return result(error);
 					}
 					if (request->cancelled || request->release_started || (request->native_static_sealed && !request->frozen) || request->continuation_inflight) {
-						slot.creating = false;
+						request->set_slot_creating(slot, false);
 						slot.handoff_error = ERR_BUSY;
 						request->returns[index].pending = false;
 						return result(ERR_BUSY);
@@ -809,7 +822,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 								slot.use_count = 1;
 								slot.imported = true;
 								slot.cached_persistent_set = true;
-								slot.creating = false;
+								request->set_slot_creating(slot, false);
 								slot.handoff_error = OK;
 								request->returns[index].pending = false;
 								request->returns[index].serial = 0;
@@ -847,7 +860,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 					// set after its actual aliases exist, inside the same RECORD.
 					return result(OK);
 				}
-				slot.creating = true;
+				request->set_slot_creating(slot, true);
 				request->returns[index].pending = true;
 				request->returns[index].serial = slot.retire_serial;
 				if (can_batch_with_leader) {
@@ -967,7 +980,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_raster_prepare(GDExtension
 				request->returns[i].serial = slot.retire_serial;
 				request->returns[i].pending = true;
 			}
-			request->resources[0].creating = true;
+			request->set_slot_creating(request->resources[0], true);
 			request->raster_prepare_origin = *input;
 			action.payload_offset = request->payload_offset + request->payload_used;
 			action.payload_bytes = bytes;
@@ -987,7 +1000,7 @@ Error Registry::production_raster_prepare_finish_locked(ProductionRequest &reque
 	if (!request.raster_reserved || request.resource_count != 4 || request.capacity.return_cells < 4 || request.raster_prepare_control != request.control.serial) {
 		return ERR_INVALID_DATA;
 	}
-	request.resources[0].creating = false;
+	request.set_slot_creating(request.resources[0], false);
 	request.resources[0].handoff_error = error;
 	for (uint32_t i = 0; i < 4; ++i) {
 		if (!request.resources[i].primary.is_valid()) {
@@ -1154,7 +1167,7 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 		return ERR_INVALID_DATA;
 	}
 	auto finish = [&](Error error) {
-		slot.creating = false;
+		request.set_slot_creating(slot, false);
 		slot.handoff_error = error;
 		if (!slot.primary.is_valid()) {
 			request.returns[index].pending = false;
@@ -1547,7 +1560,7 @@ void Registry::production_set_create_cancel_batched_locked(ProductionRequest &re
 				slot.declaration.resource_kind == GDEXTENSION_PRODUCTION_STORAGE_V1;
 		slot.batched_set_create = false;
 		if (is_create_slot && slot.creating && !slot.primary.is_valid()) {
-			slot.creating = false;
+			request.set_slot_creating(slot, false);
 			slot.cached_persistent_set = false;
 			slot.handoff_error = p_error;
 			if (i < request.capacity.return_cells) {
@@ -1603,30 +1616,31 @@ Error Registry::production_maintenance_frame_admission_locked(ProductionRequest 
 		}
 		memset(covered, 0, cmd_count);
 		uint32_t covered_count = 0;
-		for (auto *attachment : production_attachments) {
-			if (!attachment || attachment->held_device != &rd || attachment->children == 0) {
-				continue;
-			}
-			uint32_t seen_children = 0;
-			for (uint32_t r = 0; r < attachment->quote.capacity.requests && covered_count < cmd_count && seen_children < attachment->children; ++r) {
-				const auto &owner = attachment->requests[r];
-				if (!owner.serial) {
+		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+			for (uint32_t a_slot : *active_att) {
+				ProductionAttachment *attachment = production_attachments[a_slot];
+				if (!attachment || attachment->held_device != &rd || attachment->active_request_slots.is_empty()) {
 					continue;
 				}
-				++seen_children;
-				if (owner.compute_list_open || owner.draw_list_open || owner.capture_inflight) {
-					continue;
-				}
-				for (uint32_t g = 0; g < owner.graph_count && covered_count < cmd_count; ++g) {
-					uint32_t actual = UINT32_MAX;
-					if (rd.draw_graph._resolve_record_command_index(owner.graphs[g].handle, actual) && actual < cmd_count && !covered[actual]) {
-						covered[actual] = 1;
-						++covered_count;
+				for (uint32_t r : attachment->active_request_slots) {
+					if (covered_count >= cmd_count) {
+						break;
+					}
+					const auto &owner = attachment->requests[r];
+					if (!owner.serial || owner.compute_list_open || owner.draw_list_open || owner.capture_inflight) {
+						continue;
+					}
+					for (uint32_t g = 0; g < owner.graph_count && covered_count < cmd_count; ++g) {
+						uint32_t actual = UINT32_MAX;
+						if (rd.draw_graph._resolve_record_command_index(owner.graphs[g].handle, actual) && actual < cmd_count && !covered[actual]) {
+							covered[actual] = 1;
+							++covered_count;
+						}
 					}
 				}
-			}
-			if (covered_count == cmd_count) {
-				break;
+				if (covered_count == cmd_count) {
+					break;
+				}
 			}
 		}
 		if (covered_count < cmd_count) {
@@ -1925,8 +1939,10 @@ Error Registry::production_maintenance_locked(ProductionRequest &request, Render
 	bool has_retiring_disposals = false;
 	for (uint32_t i = 0; i < request.resource_count && !has_retiring_disposals; ++i) {
 		const auto &slot = request.resources[i];
-		MutexLock physical(slot.owned_physical.mutex);
-		has_retiring_disposals |= slot.retiring && slot.owned_physical.enqueued && !slot.owned_physical.free_event && !slot.returned;
+		if (slot.retiring && !slot.returned) {
+			MutexLock physical(slot.owned_physical.mutex);
+			has_retiring_disposals |= slot.owned_physical.enqueued && !slot.owned_physical.free_event;
+		}
 	}
 	bool has_retiring_output_groups = false;
 	const uint32_t member_end = MIN(request.disposal_use_high_water, request.capacity.resource_uses);
@@ -2111,29 +2127,32 @@ Error Registry::production_maintenance_locked(ProductionRequest &request, Render
 		if (!physical) {
 			return false;
 		}
-		for (auto *attachment : production_attachments) {
-			if (!attachment || attachment->held_device != &rd) {
-				continue;
-			}
-			for (uint32_t r = 0; r < attachment->quote.capacity.requests; ++r) {
-				const auto &owner = attachment->requests[r];
-				if (!owner.serial) {
+		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+			for (uint32_t a_slot : *active_att) {
+				ProductionAttachment *attachment = production_attachments[a_slot];
+				if (!attachment || attachment->held_device != &rd) {
 					continue;
 				}
-				for (uint32_t i = 0; i < owner.resource_count; ++i) {
-					if (&owner.resources[i].owned_physical == physical) {
-						return true;
+				for (uint32_t r : attachment->active_request_slots) {
+					const auto &owner = attachment->requests[r];
+					if (!owner.serial) {
+						continue;
+					}
+					for (uint32_t i = 0; i < owner.resource_count; ++i) {
+						if (&owner.resources[i].owned_physical == physical) {
+							return true;
+						}
+					}
+					for (uint32_t a = 0; a < owner.action_count; ++a) {
+						if (production_material_qualification_owns_framebuffer_physical(owner.actions[a], physical)) {
+							return true;
+						}
 					}
 				}
-				for (uint32_t a = 0; a < owner.action_count; ++a) {
-					if (production_material_qualification_owns_framebuffer_physical(owner.actions[a], physical)) {
+				for (uint32_t p = 0; p < attachment->persistent_sets.size(); ++p) {
+					if (attachment->persistent_sets[p] && &attachment->persistent_sets[p]->physical == physical) {
 						return true;
 					}
-				}
-			}
-			for (uint32_t p = 0; p < attachment->persistent_sets.size(); ++p) {
-				if (attachment->persistent_sets[p] && &attachment->persistent_sets[p]->physical == physical) {
-					return true;
 				}
 			}
 		}
@@ -2149,14 +2168,17 @@ Error Registry::production_maintenance_locked(ProductionRequest &request, Render
 			}
 			// Mirror owned_physical: admit live sibling production requests on this same RD
 			// so concurrent slots do not mutually starve on each other's output closures (BUG-120).
-			for (auto *attachment : production_attachments) {
-				if (!attachment || attachment->held_device != &rd) {
-					continue;
-				}
-				for (uint32_t r = 0; r < attachment->quote.capacity.requests; ++r) {
-					const auto &owner = attachment->requests[r];
-					if (owner.serial && node->request == &owner && node->request_serial == owner.serial) {
-						return true;
+			if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+				for (uint32_t a_slot : *active_att) {
+					ProductionAttachment *attachment = production_attachments[a_slot];
+					if (!attachment || attachment->held_device != &rd) {
+						continue;
+					}
+					for (uint32_t r : attachment->active_request_slots) {
+						const auto &owner = attachment->requests[r];
+						if (owner.serial && node->request == &owner && node->request_serial == owner.serial) {
+							return true;
+						}
 					}
 				}
 			}
@@ -2164,10 +2186,23 @@ Error Registry::production_maintenance_locked(ProductionRequest &request, Render
 		return false;
 	};
 	const bool resuming = rd.native_disposal_active && request.maintenance_serial == rd.native_disposal_continuation.serial;
-	if (has_retiring_output_groups && !resuming && !rd.screen_swap_chains.is_empty()) {
+	// BUG-246B: On a live viewport (!screen_swap_chains.is_empty()), route all retiring
+	// owned disposals (output groups as well as STORAGE/SET/RASTER buffers) through the
+	// non-frame-hijacking owned-disposal drain instead of opening a production-owned
+	// whole-frame maintenance cursor that forces RenderingServerDefault::_draw() to drop frames.
+	if ((has_retiring_output_groups || (live_window_retire && !is_closing_exit)) && !resuming && !rd.screen_swap_chains.is_empty()) {
 		return drain_owned_on_close(ERR_BUSY);
 	}
 	const bool mq_in_place = production_request_is_pure_mq_in_place_locked(request);
+	// BUG-246B: While Godot's live presenting loop is actively driving _draw() -> swap_buffers(),
+	// do not start a fresh whole-frame production maintenance cursor mid-frame (e.g. for pending
+	// graph work before swap_buffers() submits the frame). Normal swap_buffers() submits the
+	// graph and retires safe-frame disposals without stalling or aborting _draw(). If the render
+	// loop pauses (idle_sync_ticks_without_draw >= 2) or closes, _is_live_presenting_loop_active()
+	// becomes false and bounded whole-frame maintenance resumes automatically.
+	if (!resuming && !is_closing_exit && !mq_in_place && rd._is_live_presenting_loop_active()) {
+		return drain_trace.result(ERR_BUSY, "live_presenting_loop_defers_frame_advance");
+	}
 	if (mq_in_place) {
 		const uint32_t target_frame = resuming ? rd.native_disposal_continuation.target : rd.frame;
 		if (target_frame >= rd.frames.size()) {
@@ -2356,18 +2391,21 @@ void Registry::try_complete_pending_production_frame_maintenance(RenderingDevice
 	}
 	Lock lock(*this);
 	ProductionRequest *owner = nullptr;
-	for (auto *attachment : production_attachments) {
-		if (!attachment || attachment->held_device != &rd || !attachment->requests) {
-			continue;
-		}
-		for (uint32_t i = 0; i < attachment->quote.capacity.requests; ++i) {
-			if (&attachment->requests[i] == owner_ptr) {
-				owner = &attachment->requests[i];
+	if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+		for (uint32_t a_slot : *active_att) {
+			ProductionAttachment *attachment = production_attachments[a_slot];
+			if (!attachment || attachment->held_device != &rd || !attachment->requests) {
+				continue;
+			}
+			for (uint32_t i : attachment->active_request_slots) {
+				if (&attachment->requests[i] == owner_ptr) {
+					owner = &attachment->requests[i];
+					break;
+				}
+			}
+			if (owner) {
 				break;
 			}
-		}
-		if (owner) {
-			break;
 		}
 	}
 	if (!owner || !owner->serial || owner->maintenance_serial != expected_serial ||
@@ -2398,48 +2436,54 @@ bool Registry::has_natural_close_pending_work(const RenderingDevice *p_rd) {
 	}
 	bool pending = false;
 	bool has_closing_attachment = false;
-	for (const auto *attachment : production_attachments) {
-		if (!attachment || attachment->held_device != p_rd || attachment->library >= RECORD_CAPACITY) {
-			continue;
-		}
-		if (!records[attachment->library].natural_close_draining) {
-			continue;
-		}
-		has_closing_attachment = true;
-		if (!attachment->requests) {
-			continue;
-		}
-		for (uint32_t r = 0; r < attachment->quote.capacity.requests && !pending; ++r) {
-			const auto &req = attachment->requests[r];
-			if (!req.serial) {
+	if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+		for (uint32_t a_slot : *active_att) {
+			const ProductionAttachment *attachment = production_attachments[a_slot];
+			if (!attachment || attachment->held_device != p_rd || attachment->library >= RECORD_CAPACITY) {
 				continue;
 			}
-			for (uint32_t g = 0; g < req.graph_count; ++g) {
-				if (req.graphs[g].pending) {
-					pending = true;
+			if (!records[attachment->library].natural_close_draining) {
+				continue;
+			}
+			has_closing_attachment = true;
+			if (!attachment->requests) {
+				continue;
+			}
+			for (uint32_t r : attachment->active_request_slots) {
+				if (pending) {
 					break;
 				}
-			}
-			if (!pending) {
-				for (uint32_t i = 0; i < req.resource_count; ++i) {
-					if (req.resources[i].retiring && !req.resources[i].returned) {
+				const auto &req = attachment->requests[r];
+				if (!req.serial) {
+					continue;
+				}
+				for (uint32_t g = 0; g < req.graph_count; ++g) {
+					if (req.graphs[g].pending) {
 						pending = true;
 						break;
 					}
 				}
-			}
-			if (!pending && req.disposal_group_head != UINT32_MAX) {
-				for (uint32_t g = req.disposal_group_head; g != UINT32_MAX; g = req.uses[g].disposal_group_next) {
-					const auto &group = req.uses[g];
-					if (group.output_role == ProductionUseCell::OutputRole::DISPOSAL_GROUP && group.disposal_group_release) {
-						pending = true;
-						break;
+				if (!pending) {
+					for (uint32_t i = 0; i < req.resource_count; ++i) {
+						if (req.resources[i].retiring && !req.resources[i].returned) {
+							pending = true;
+							break;
+						}
+					}
+				}
+				if (!pending && req.disposal_group_head != UINT32_MAX) {
+					for (uint32_t g = req.disposal_group_head; g != UINT32_MAX; g = req.uses[g].disposal_group_next) {
+						const auto &group = req.uses[g];
+						if (group.output_role == ProductionUseCell::OutputRole::DISPOSAL_GROUP && group.disposal_group_release) {
+							pending = true;
+							break;
+						}
 					}
 				}
 			}
-		}
-		if (pending) {
-			break;
+			if (pending) {
+				break;
+			}
 		}
 	}
 	if (!pending && has_closing_attachment) {

@@ -838,6 +838,12 @@ NS::SharedPtr<MTL::CompileOptions> make_shader_compile_options(uint32_t p_msl_ve
 	return options;
 }
 
+static std::atomic<uint64_t> total_lazy_libraries_loaded{ 0 };
+
+uint64_t MDLibrary::get_total_lazy_libraries_loaded() {
+	return total_lazy_libraries_loaded.load(std::memory_order_relaxed);
+}
+
 class MDLazyLibrary final : public MDLibrary {
 	NS::SharedPtr<MTL::Library> _library;
 	NS::SharedPtr<NS::Error> _error;
@@ -852,6 +858,8 @@ class MDLazyLibrary final : public MDLibrary {
 	uint32_t _decompressed_size = 0;
 	uint32_t _source_size = 0;
 	uint32_t _compression_flags = 0;
+	std::atomic<uint32_t> _last_used_frame{ 0 };
+	std::atomic<uint32_t> _load_count{ 0 };
 
 	void _store_uncompressed_bytes(const uint8_t *p_bytes, uint32_t p_size);
 	void _load_locked();
@@ -875,6 +883,10 @@ public:
 	bool release_loaded_library() override;
 	bool is_library_loaded() const override;
 	uint32_t get_stored_source_bytes() const override;
+	bool is_lazy_library() const override { return true; }
+	void mark_used_frame(uint32_t p_frame) override { _last_used_frame.store(p_frame, std::memory_order_relaxed); }
+	uint32_t get_last_used_frame() const override { return _last_used_frame.load(std::memory_order_relaxed); }
+	uint32_t get_load_count() const override { return _load_count.load(std::memory_order_relaxed); }
 	NS::Error *get_error() override;
 };
 
@@ -1007,6 +1019,10 @@ void MDLazyLibrary::_load_locked() {
 		os_signpost_interval_end(LOG_INTERVALS, compile_id, "shader_compile");
 	}
 	_error = error ? NS::RetainPtr(error) : NS::SharedPtr<NS::Error>();
+	if (_library) {
+		_load_count.fetch_add(1, std::memory_order_relaxed);
+		total_lazy_libraries_loaded.fetch_add(1, std::memory_order_relaxed);
+	}
 	_loaded = true;
 }
 

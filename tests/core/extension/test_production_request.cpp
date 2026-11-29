@@ -7041,6 +7041,7 @@ struct Access {
 		REQUIRE(r->actions[0].material_qualification_constructed);
 		auto *mq = &r->material_qualifications[0];
 		r->actions[0].material_qualification = mq;
+		r->material_qualification_action_count = 1;
 		mq->selection_done = false;
 		mq->recipe_requested = true;
 		mq->recipe_failed = false;
@@ -7073,6 +7074,7 @@ struct Access {
 		fixture.rd.frame_wait_error = OK;
 
 		r->actions[0].material_qualification = nullptr;
+		r->material_qualification_action_count = 0;
 		const GDExtensionProductionRequestRefV1 r_ref = { Enrollment::INSTANCE, r->serial };
 		REQUIRE(registry.production_cancel(r_ref).native_error == OK);
 		REQUIRE(registry.production_release(r_ref).native_error == OK);
@@ -7132,14 +7134,18 @@ struct Access {
 		{
 			MutexLock lock(registry.mutex);
 			r1->graphs[0].pending = true;
+			r1->pending_graph_count = 1;
 			CHECK_FALSE(registry.production_output_recorded_ordered_locked(*r1, fixture.rd));
 			r1->graphs[0].pending = false;
+			r1->pending_graph_count = 0;
 			CHECK(registry.production_output_recorded_ordered_locked(*r1, fixture.rd));
 			r1->graphs[0].output_read = true;
 			r1->graphs[0].pending = true;
+			r1->pending_graph_count = 1;
 			CHECK(registry.production_output_recorded_ordered_locked(*r1, fixture.rd));
 		}
 		r1->graphs[0].pending = false;
+		r1->pending_graph_count = 0;
 		r1->graphs[0].output_read = false;
 		r1->graph_count = 0;
 
@@ -17350,6 +17356,7 @@ struct Access {
 				const auto saved_issue = owner.member.source.issue;
 				const auto saved_readback = request.readbacks[0].source;
 				const bool saved_pending = request.graphs[0].pending;
+				const uint32_t saved_pending_graph_count = request.pending_graph_count;
 				auto *saved_owner = fixture.rd.native_disposal_continuation.production_owner;
 				switch (factor) {
 					case 0:
@@ -17368,7 +17375,10 @@ struct Access {
 						request.readbacks[0].source.error = ERR_UNAVAILABLE;
 						break;
 					case 5:
-						request.graphs[0].pending = true;
+						if (!request.graphs[0].pending) {
+							request.graphs[0].pending = true;
+							++request.pending_graph_count;
+						}
 						break;
 					case 6:
 						fixture.rd.native_disposal_continuation.production_owner = nullptr;
@@ -17397,6 +17407,7 @@ struct Access {
 				}
 				request.readbacks[0].source = saved_readback;
 				request.graphs[0].pending = saved_pending;
+				request.pending_graph_count = saved_pending_graph_count;
 				fixture.rd.native_disposal_continuation.production_owner = saved_owner;
 			}
 		}

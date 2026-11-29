@@ -452,6 +452,9 @@ bool Registry::production_material_qualification_owns_readback_capture(const Pro
 }
 
 bool Registry::production_material_qualification_needs_in_place_maintenance_locked(const ProductionRequest &request) const {
+	if (request.material_qualification_action_count == 0) {
+		return false;
+	}
 	for (uint32_t i = 0; i < request.action_count; ++i) {
 		const auto *mq = request.actions[i].material_qualification;
 		if (!mq) {
@@ -465,6 +468,9 @@ bool Registry::production_material_qualification_needs_in_place_maintenance_lock
 }
 
 bool Registry::production_material_qualification_needs_maintenance_locked(const ProductionRequest &request) const {
+	if (request.material_qualification_action_count == 0) {
+		return false;
+	}
 	if (production_material_qualification_needs_in_place_maintenance_locked(request)) {
 		return true;
 	}
@@ -640,6 +646,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_material_qualifica
 	mq->framebuffer_physical.child = mq->framebuffer_physical.serial;
 
 	action.material_qualification = mq;
+	++r->material_qualification_action_count;
 	++r->revision;
 	return mq_result(OK);
 }
@@ -728,6 +735,9 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_material_recipe(GD
 }
 
 Error Registry::production_material_qualification_observe_locked(ProductionRequest &request, RenderingDevice &rd, const GDExtensionProductionServiceBudgetV1 &budget, ProductionServiceUsage &usage) {
+	if (request.material_qualification_action_count == 0) {
+		return OK;
+	}
 	if (request.cancelled || request.release_started || request.source_device_lost || request.capture_inflight || request.continuation_inflight) {
 		return OK;
 	}
@@ -1395,10 +1405,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_record_material_qualificat
 			request->revision > UINT64_MAX - uint64_t(request->capacity.graph_memberships) * 2 - uint64_t(request->capacity.native_memberships) * 2 - request->capacity.readbacks - request->capacity.resources - 16) {
 		return mq_result(ERR_PARAMETER_RANGE_ERROR, 19);
 	}
-	uint32_t uncaptured_graphs = request->capacity.graph_memberships - request->graph_count;
-	for (uint32_t g = 0; g < request->graph_count; ++g) {
-		uncaptured_graphs += request->graphs[g].pending;
-	}
+	const uint32_t uncaptured_graphs = (request->capacity.graph_memberships - request->graph_count) + request->pending_graph_count;
 	uint32_t memberships = 0;
 	err = production_membership_bound_locked(*rd, uncaptured_graphs, request->native_workers_bound, memberships);
 	if (err != OK) {
@@ -1764,14 +1771,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_read_material_qualificatio
 }
 
 Error Registry::production_material_qualification_release_locked(ProductionRequest &request, RenderingDevice &rd, const GDExtensionProductionServiceBudgetV1 &budget, ProductionServiceUsage &usage) {
-	bool any_mq = false;
-	for (uint32_t i = 0; i < request.action_count; ++i) {
-		if (request.actions[i].material_qualification) {
-			any_mq = true;
-			break;
-		}
-	}
-	if (!any_mq) {
+	if (request.material_qualification_action_count == 0) {
 		return OK;
 	}
 	if (request.capture_inflight || request.continuation_inflight) {
@@ -2093,6 +2093,8 @@ Error Registry::production_material_qualification_release_locked(ProductionReque
 			}
 		}
 		production_material_qualification_destroy_empty(mq);
+		CRASH_COND(!request.material_qualification_action_count);
+		--request.material_qualification_action_count;
 	}
 	return OK;
 }

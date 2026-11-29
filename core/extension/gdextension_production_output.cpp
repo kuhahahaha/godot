@@ -138,10 +138,21 @@ GDExtensionDeviceSessionResultV1 Registry::production_retain_camera_ready(GDExte
 		return status(ERR_INVALID_DATA);
 	}
 	ProductionAttachment *attachment = nullptr;
-	for (auto *candidate : production_attachments) {
-		if (candidate && candidate->serial == scope->attachment.handle_serial) {
-			attachment = candidate;
-			break;
+	uint32_t att_slot = UINT32_MAX;
+	if (production_serial_index_lookup_attachment_slot(*this, scope->attachment.handle_serial, att_slot) && att_slot < RECORD_CAPACITY) {
+		ProductionAttachment *cand = production_attachments[att_slot];
+		if (cand && cand->serial == scope->attachment.handle_serial) {
+			attachment = cand;
+		}
+	}
+	if (!attachment) {
+		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+			for (uint32_t slot : *active_att) {
+				if (slot < RECORD_CAPACITY && production_attachments[slot] && production_attachments[slot]->serial == scope->attachment.handle_serial) {
+					attachment = production_attachments[slot];
+					break;
+				}
+			}
 		}
 	}
 	if (!attachment || attachment->library != entry->reference->slot || !attachment->camera_ready_active || attachment->closing || !attachment->opened || !attachment->held_device) {
@@ -159,10 +170,21 @@ GDExtensionDeviceSessionResultV1 Registry::production_retain_camera_ready(GDExte
 	// Resolve only this exact source delivery's original finite request arena.
 	// The normal owner-only resolver cannot authorize a distinct render thread.
 	ProductionRequest *request = nullptr;
-	for (uint32_t i = 0; i < attachment->quote.capacity.requests; ++i) {
-		if (attachment->requests[i].serial == ref.handle_serial) {
-			request = &attachment->requests[i];
-			break;
+	uint32_t req_att_slot = UINT32_MAX;
+	uint32_t req_idx = UINT32_MAX;
+	if (production_serial_index_lookup_request(*this, ref.handle_serial, req_att_slot, req_idx) &&
+			req_att_slot == attachment->registry_slot && attachment->requests && req_idx < attachment->quote.capacity.requests) {
+		ProductionRequest &cand_req = attachment->requests[req_idx];
+		if (cand_req.serial == ref.handle_serial) {
+			request = &cand_req;
+		}
+	}
+	if (!request && attachment->requests) {
+		for (uint32_t slot : attachment->active_request_slots) {
+			if (slot < attachment->quote.capacity.requests && attachment->requests[slot].serial == ref.handle_serial) {
+				request = &attachment->requests[slot];
+				break;
+			}
 		}
 	}
 	if (!request || request->attachment != attachment) {
@@ -3354,6 +3376,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_plan_intern
 		acquire.output_plan_prepared = true;
 		acquire.output_acquire_action_ordinal = input->acquire.action_ordinal;
 		finalizer.output_acquire_action_ordinal = seal.output_acquire_action_ordinal = input->acquire.action_ordinal;
+		request->has_guarded_output_action = true;
 		finalizer.prepared = seal.prepared = true;
 		return result(OK);
 	}
@@ -3371,6 +3394,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_output_plan_intern
 	acquire.output_plan_prepared = true;
 	acquire.output_acquire_action_ordinal = input->acquire.action_ordinal;
 	finalizer.output_acquire_action_ordinal = seal.output_acquire_action_ordinal = input->acquire.action_ordinal;
+	request->has_guarded_output_action = true;
 	finalizer.prepared = seal.prepared = true;
 	return result(OK);
 }
@@ -5705,15 +5729,7 @@ Error Registry::production_output_read_capture_locked(RendererRD::ExternalOutput
 		read.state = Owner::ReadCell::State::UNKNOWN;
 		return captured;
 	}
-	uint32_t graph = UINT32_MAX;
-	for (uint32_t i = 0; i < request.graph_count; ++i) {
-		const auto &handle = request.graphs[i].handle;
-		if (handle.graph_instance == append.handle.graph_instance && handle.graph_frame == append.handle.graph_frame &&
-				handle.kind == append.handle.kind && handle.index == append.handle.index && handle.offset == append.handle.offset) {
-			graph = i;
-			break;
-		}
-	}
+	uint32_t graph = request.find_graph_by_handle(append.handle);
 	CRASH_COND(graph == UINT32_MAX || request.graph_count > before + 1);
 	request.graphs[graph].output_read |= read.raster_bound;
 	bool existing = false;
@@ -5763,15 +5779,7 @@ Error Registry::production_output_read_close_locked(RendererRD::ExternalOutputOw
 	}
 	// A real list close shared by reads of the same request is one original
 	// graph fact. Each read references it; do not recapture under another parent.
-	uint32_t graph = UINT32_MAX;
-	for (uint32_t i = 0; i < request.graph_count; ++i) {
-		const auto &handle = request.graphs[i].handle;
-		if (handle.graph_instance == append.handle.graph_instance && handle.graph_frame == append.handle.graph_frame &&
-				handle.kind == append.handle.kind && handle.index == append.handle.index && handle.offset == append.handle.offset) {
-			graph = i;
-			break;
-		}
-	}
+	uint32_t graph = request.find_graph_by_handle(append.handle);
 	if (graph == UINT32_MAX) {
 		graph = request.graph_count;
 		const Error captured = production_capture_graph_locked(request, *owner.device, slot.original_action_ordinal, append);

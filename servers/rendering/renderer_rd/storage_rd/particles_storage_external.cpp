@@ -43,6 +43,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <utility>
 
 namespace RendererRD {
 
@@ -2287,61 +2288,97 @@ Transform3D fast_refresh_decode_transform(const float p_affine[12]) {
 	return xf;
 }
 
+void fast_refresh_init_targets(GDExtensionFastRefreshTargetsV1 &r_out) {
+	r_out = {};
+	r_out.abi_version = 1;
+	r_out.struct_size = sizeof(GDExtensionFastRefreshTargetsV1);
+	r_out.native_error = int32_t(ERR_INVALID_PARAMETER);
+	r_out.slot_index = UINT32_MAX;
+}
+
+bool fast_refresh_validate_begin_v1(const GDExtensionFastRefreshBeginInputV1 &p_in) {
+	return p_in.abi_version == 1 && p_in.struct_size == sizeof(GDExtensionFastRefreshBeginInputV1) &&
+			p_in.reserved == 0 && p_in.reserved2 == 0 && p_in.has_host_affine <= 1 &&
+			p_in.particles_rid != 0 && p_in.next_present_seq != 0;
+}
+
+bool fast_refresh_validate_begin_v2(const GDExtensionFastRefreshBeginInputV2 &p_in) {
+	if (p_in.abi_version != 2 || p_in.struct_size != sizeof(GDExtensionFastRefreshBeginInputV2) ||
+			p_in.flags != 0 || p_in.has_host_affine > 1 ||
+			p_in.particles_rid == 0 || p_in.next_present_seq == 0 ||
+			p_in.view_selector_mode > GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX) {
+		return false;
+	}
+	if (p_in.view_selector_mode == GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID && p_in.target_view_id == 0) {
+		return false;
+	}
+	if (p_in.view_selector_mode == GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID && p_in.target_viewport_rid == 0) {
+		return false;
+	}
+	return true;
+}
+
 } // namespace
 
-int32_t ParticlesStorage::particles_external_begin_fast_refresh_v1(const GDExtensionFastRefreshBeginInputV1 *p_input, GDExtensionFastRefreshTargetsV1 *p_out_targets) {
-	if (p_out_targets) {
-		*p_out_targets = {};
-		p_out_targets->abi_version = 1;
-		p_out_targets->struct_size = sizeof(GDExtensionFastRefreshTargetsV1);
-		p_out_targets->native_error = int32_t(ERR_INVALID_PARAMETER);
-		p_out_targets->slot_index = UINT32_MAX;
+uint32_t ParticlesStorage::particles_external_select_fast_refresh_slot(const ExternalOutputOwner &p_owner, const FastRefreshViewFilter &p_filter) {
+	if (p_owner.config.max_inflight == 0 || p_owner.config.max_views == 0) {
+		return UINT32_MAX;
 	}
-	auto fail = [&](Error p_err) -> int32_t {
-		if (p_out_targets) {
-			p_out_targets->native_error = int32_t(p_err);
+	const uint32_t max_views = MIN(p_owner.config.max_views, ExternalOutputOwner::MAX_VIEWS);
+	uint32_t active_views = 0;
+	for (uint32_t v = 0; v < max_views; ++v) {
+		if (p_owner.views[v].occupied && !p_owner.views[v].closed) {
+			++active_views;
 		}
-		return int32_t(p_err);
-	};
-	if (!p_input || !p_out_targets || p_input->abi_version != 1 || p_input->struct_size != sizeof(GDExtensionFastRefreshBeginInputV1) ||
-			p_input->reserved != 0 || p_input->reserved2 != 0 || p_input->has_host_affine > 1 ||
-			p_input->particles_rid == 0 || p_input->next_present_seq == 0) {
-		return fail(ERR_INVALID_PARAMETER);
 	}
-	RenderingServer *rs = RenderingServer::get_singleton();
-	RenderingDevice *rd = RenderingDevice::get_singleton();
-	if (!rs || !rs->is_on_render_thread() || !rd || rs->get_rendering_device() != rd) {
-		return fail(ERR_UNAUTHORIZED);
+	if (p_filter.mode == GDEXTENSION_FAST_REFRESH_VIEW_SELECT_LEGACY_ANY) {
+		if (active_views > 1u) {
+			return UINT32_MAX;
+		}
+	} else if (p_filter.mode == GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX) {
+		if (p_filter.view_index >= max_views || !p_owner.views[p_filter.view_index].occupied || p_owner.views[p_filter.view_index].closed) {
+			return UINT32_MAX;
+		}
+	} else if (p_filter.mode == GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID) {
+		if (p_filter.view_id == 0) {
+			return UINT32_MAX;
+		}
+	} else if (p_filter.mode == GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID) {
+		if (p_filter.viewport_rid == 0) {
+			return UINT32_MAX;
+		}
+	} else {
+		return UINT32_MAX;
 	}
-	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
-		return fail(ERR_BUSY);
-	}
-	const RID particles_rid = RID::from_uint64(p_input->particles_rid);
-	Particles *particles = particles_owner.get_or_null(particles_rid);
-	if (!particles || !particles->external) {
-		return fail(ERR_DOES_NOT_EXIST);
-	}
-	ExternalOutputOwner &owner = *particles->external;
-	if (owner.device != rd || owner.state != ExternalOutputOwner::GenerationState::ACTIVE) {
-		return fail(ERR_UNAVAILABLE);
-	}
-	if (owner.config.profile != ExternalOutputConfig::INSTANCE_192 &&
-			owner.config.profile != ExternalOutputConfig::INDEXED_144 &&
-			owner.config.profile != ExternalOutputConfig::PARTICLE_LIGHT_64 &&
-			owner.config.profile != ExternalOutputConfig::PARTICLE_DECAL_128) {
-		return fail(ERR_UNAVAILABLE);
-	}
+
 	uint32_t best_slot = UINT32_MAX;
 	bool best_is_adopted = false;
 	uint64_t best_present_seq = 0;
 	uint64_t best_lease_serial = 0;
-	for (uint32_t i = 0; i < owner.slot_count; ++i) {
-		const ExternalOutputOwner::Slot &cand = owner.slots[i];
+	for (uint32_t i = 0; i < p_owner.slot_count; ++i) {
+		const uint32_t view_idx = i / p_owner.config.max_inflight;
+		if (view_idx >= max_views || !p_owner.views[view_idx].occupied || p_owner.views[view_idx].closed) {
+			continue;
+		}
+		const ExternalOutputOwner::Slot &cand = p_owner.slots[i];
+		if (p_filter.mode == GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX) {
+			if (view_idx != p_filter.view_index) {
+				continue;
+			}
+		} else if (p_filter.mode == GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID) {
+			if (cand.request.common.current_camera_token.view_id != p_filter.view_id) {
+				continue;
+			}
+		} else if (p_filter.mode == GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID) {
+			if (cand.scene_cull_viewport.get_id() != p_filter.viewport_rid) {
+				continue;
+			}
+		}
 		const bool is_adopted = cand.state == ExternalOutputOwner::LeaseState::ADOPTED;
 		const bool is_sealed = cand.state == ExternalOutputOwner::LeaseState::SEALED_RECORDED;
 		if ((!is_adopted && !is_sealed) || cand.storage == nullptr ||
 				cand.publication_closed || cand.pass_uses_closed ||
-				cand.original_pin.is_empty() || owner.preparation_request(i) == nullptr) {
+				cand.original_pin.is_empty() || p_owner.preparation_request(i) == nullptr) {
 			continue;
 		}
 		if (best_slot == UINT32_MAX || (is_adopted && !best_is_adopted) ||
@@ -2353,19 +2390,78 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_v1(const GDExten
 			best_lease_serial = cand.lease_serial;
 		}
 	}
+	return best_slot;
+}
+
+Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
+		RenderingDevice *p_rd,
+		uint64_t p_particles_rid,
+		const FastRefreshViewFilter &p_filter,
+		bool p_has_host_affine,
+		const float p_current_host_affine[12],
+		const float p_previous_host_affine[12],
+		bool p_batch_mode,
+		GDExtensionFastRefreshTargetsV1 &r_out_targets) {
+	const RID particles_rid = RID::from_uint64(p_particles_rid);
+	Particles *particles = particles_owner.get_or_null(particles_rid);
+	if (!particles || !particles->external) {
+		return ERR_DOES_NOT_EXIST;
+	}
+	ExternalOutputOwner &owner = *particles->external;
+	if (owner.device != p_rd || owner.state != ExternalOutputOwner::GenerationState::ACTIVE) {
+		return ERR_UNAVAILABLE;
+	}
+	if (owner.config.profile != ExternalOutputConfig::INSTANCE_192 &&
+			owner.config.profile != ExternalOutputConfig::INDEXED_144 &&
+			owner.config.profile != ExternalOutputConfig::PARTICLE_LIGHT_64 &&
+			owner.config.profile != ExternalOutputConfig::PARTICLE_DECAL_128) {
+		return ERR_UNAVAILABLE;
+	}
+	if (p_filter.mode == GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX && p_filter.view_index >= owner.config.max_views) {
+		return ERR_INVALID_PARAMETER;
+	}
+	const uint32_t best_slot = particles_external_select_fast_refresh_slot(owner, p_filter);
 	if (best_slot == UINT32_MAX) {
-		return fail(ERR_UNAVAILABLE);
+		return ERR_UNAVAILABLE;
 	}
 	ExternalOutputOwner::Slot &slot = owner.slots[best_slot];
-	if (p_input->has_host_affine) {
-		float cur_inv[12] = {};
-		float prev_inv[12] = {};
-		if (!fast_refresh_invert_affine_f32(p_input->current_host_affine, cur_inv) ||
-				!fast_refresh_invert_affine_f32(p_input->previous_host_affine, prev_inv)) {
-			return fail(ERR_INVALID_DATA);
+
+	float cur_inv[12] = {};
+	float prev_inv[12] = {};
+	if (p_has_host_affine) {
+		if (!fast_refresh_invert_affine_f32(p_current_host_affine, cur_inv) ||
+				!fast_refresh_invert_affine_f32(p_previous_host_affine, prev_inv)) {
+			return ERR_INVALID_DATA;
 		}
-		slot.current_host = fast_refresh_decode_transform(p_input->current_host_affine);
-		slot.previous_host = fast_refresh_decode_transform(p_input->previous_host_affine);
+	}
+
+	bool already_in_scope = false;
+	if (p_batch_mode) {
+		for (uint32_t s = 0; s < p_rd->production_output_fast_refresh.count; ++s) {
+			const auto &existing = p_rd->production_output_fast_refresh.entry_at(s);
+			if (existing.owner == &owner && existing.slot_index == best_slot) {
+				already_in_scope = true;
+				break;
+			}
+		}
+	}
+	RenderingDevice::ProductionOutputFastRefreshEntry scope_entry;
+	scope_entry.owner = &owner;
+	scope_entry.slot_index = best_slot;
+	scope_entry.lease_serial = slot.lease_serial;
+	scope_entry.request = owner.preparation_request(best_slot);
+	scope_entry.request_serial = owner.preparation_request_serial(best_slot);
+	scope_entry.pin_serial = owner.preparation_pin_serial(best_slot);
+	scope_entry.owned_group = slot.owned_group;
+	if (p_batch_mode) {
+		p_rd->production_output_fast_refresh.push(scope_entry);
+	} else {
+		p_rd->production_output_fast_refresh.set_single(scope_entry);
+	}
+
+	if (p_has_host_affine) {
+		slot.current_host = fast_refresh_decode_transform(p_current_host_affine);
+		slot.previous_host = fast_refresh_decode_transform(p_previous_host_affine);
 		// Refresh committed scene cull bounds for ALL profiles (including PARTICLE_LIGHT_64,
 		// which has no GEOMETRY_PROOF buffer) so moving light emitters keep fresh world_bounds.
 		bool cull_updated = false;
@@ -2397,42 +2493,120 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_v1(const GDExten
 					header.cull_max[axis] = float(end[axis]);
 				}
 			}
-			memcpy(slot.guard_proof_payload, &header, sizeof(header));
-			const Error upd = rd->buffer_update(proof_rid, 0, sizeof(header), slot.guard_proof_payload);
-			if (upd != OK) {
-				return fail(upd);
+			if (memcmp(slot.guard_proof_payload, &header, sizeof(header)) != 0) {
+				memcpy(slot.guard_proof_payload, &header, sizeof(header));
+				const Error upd = p_rd->buffer_update(proof_rid, 0, sizeof(header), slot.guard_proof_payload);
+				if (upd != OK) {
+					if (p_batch_mode) {
+						if (!already_in_scope) {
+							p_rd->production_output_fast_refresh.remove_owner(&owner, best_slot);
+						}
+					} else {
+						p_rd->production_output_fast_refresh.clear();
+					}
+					return upd;
+				}
 			}
 		}
 	}
-	slot.fast_refresh_active = true;
-	RenderingDevice::ProductionOutputFastRefreshEntry scope_entry;
-	scope_entry.owner = &owner;
-	scope_entry.slot_index = best_slot;
-	scope_entry.lease_serial = slot.lease_serial;
-	scope_entry.request = owner.preparation_request(best_slot);
-	scope_entry.request_serial = owner.preparation_request_serial(best_slot);
-	scope_entry.pin_serial = owner.preparation_pin_serial(best_slot);
-	scope_entry.owned_group = slot.owned_group;
-	rd->production_output_fast_refresh.set_single(scope_entry);
 
-	p_out_targets->native_error = int32_t(OK);
-	p_out_targets->slot_index = best_slot;
-	p_out_targets->lease_serial = slot.lease_serial;
-	p_out_targets->current_present_seq = slot.request.common.present_seq;
-	p_out_targets->profile = uint32_t(owner.config.profile);
-	p_out_targets->capacity = owner.config.capacity;
-	p_out_targets->surface_count = slot.surface_count;
-	p_out_targets->aux_params_enabled = slot.storage->resources[ExternalOutputStorage::INSTANCE_AUX_PARAMS].bytes != 0 ? 1u : 0u;
-	p_out_targets->current_records_rid = slot.storage->resources[ExternalOutputStorage::CURRENT_RECORDS].rid.get_id();
-	p_out_targets->previous_records_rid = slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.get_id();
-	p_out_targets->output_meta_rid = slot.storage->resources[ExternalOutputStorage::OUTPUT_META].rid.get_id();
-	p_out_targets->aux_params_rid = slot.storage->resources[ExternalOutputStorage::INSTANCE_AUX_PARAMS].rid.get_id();
-	p_out_targets->indexed_staging_rid = slot.storage->resources[ExternalOutputStorage::INDEXED_STAGING].rid.get_id();
-	p_out_targets->indexed_history_rid = slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].rid.get_id();
-	p_out_targets->guard_status_rid = slot.storage->resources[ExternalOutputStorage::GUARD_STATUS].rid.get_id();
-	p_out_targets->protected_commands_rid = slot.storage->resources[ExternalOutputStorage::PROTECTED_COMMANDS].rid.get_id();
-	p_out_targets->motion_required = owner.config.motion == ExternalOutputConfig::REQUIRED ? 1u : 0u;
-	p_out_targets->reserved = 0;
+	slot.fast_refresh_active = true;
+	r_out_targets.native_error = int32_t(OK);
+	r_out_targets.slot_index = best_slot;
+	r_out_targets.lease_serial = slot.lease_serial;
+	r_out_targets.current_present_seq = slot.request.common.present_seq;
+	r_out_targets.profile = uint32_t(owner.config.profile);
+	r_out_targets.capacity = owner.config.capacity;
+	r_out_targets.surface_count = slot.surface_count;
+	r_out_targets.aux_params_enabled = slot.storage->resources[ExternalOutputStorage::INSTANCE_AUX_PARAMS].bytes != 0 ? 1u : 0u;
+	r_out_targets.current_records_rid = slot.storage->resources[ExternalOutputStorage::CURRENT_RECORDS].rid.get_id();
+	r_out_targets.previous_records_rid = slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.get_id();
+	r_out_targets.output_meta_rid = slot.storage->resources[ExternalOutputStorage::OUTPUT_META].rid.get_id();
+	r_out_targets.aux_params_rid = slot.storage->resources[ExternalOutputStorage::INSTANCE_AUX_PARAMS].rid.get_id();
+	r_out_targets.indexed_staging_rid = slot.storage->resources[ExternalOutputStorage::INDEXED_STAGING].rid.get_id();
+	r_out_targets.indexed_history_rid = slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].rid.get_id();
+	r_out_targets.guard_status_rid = slot.storage->resources[ExternalOutputStorage::GUARD_STATUS].rid.get_id();
+	r_out_targets.protected_commands_rid = slot.storage->resources[ExternalOutputStorage::PROTECTED_COMMANDS].rid.get_id();
+	r_out_targets.motion_required = owner.config.motion == ExternalOutputConfig::REQUIRED ? 1u : 0u;
+	r_out_targets.reserved = 0;
+	return OK;
+}
+
+int32_t ParticlesStorage::particles_external_begin_fast_refresh_v1(const GDExtensionFastRefreshBeginInputV1 *p_input, GDExtensionFastRefreshTargetsV1 *p_out_targets) {
+	if (p_out_targets) {
+		fast_refresh_init_targets(*p_out_targets);
+	}
+	auto fail = [&](Error p_err) -> int32_t {
+		if (p_out_targets) {
+			p_out_targets->native_error = int32_t(p_err);
+		}
+		return int32_t(p_err);
+	};
+	if (!p_input || !p_out_targets || !fast_refresh_validate_begin_v1(*p_input)) {
+		return fail(ERR_INVALID_PARAMETER);
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (!rs || !rs->is_on_render_thread() || !rd || rs->get_rendering_device() != rd) {
+		return fail(ERR_UNAUTHORIZED);
+	}
+	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+		return fail(ERR_BUSY);
+	}
+	const FastRefreshViewFilter filter;
+	const Error err = _particles_external_prepare_fast_refresh_slot(
+			rd,
+			p_input->particles_rid,
+			filter,
+			p_input->has_host_affine != 0,
+			p_input->current_host_affine,
+			p_input->previous_host_affine,
+			false,
+			*p_out_targets);
+	if (err != OK) {
+		return fail(err);
+	}
+	return int32_t(OK);
+}
+
+int32_t ParticlesStorage::particles_external_begin_fast_refresh_v2(const GDExtensionFastRefreshBeginInputV2 *p_input, GDExtensionFastRefreshTargetsV1 *p_out_targets) {
+	if (p_out_targets) {
+		fast_refresh_init_targets(*p_out_targets);
+	}
+	auto fail = [&](Error p_err) -> int32_t {
+		if (p_out_targets) {
+			p_out_targets->native_error = int32_t(p_err);
+		}
+		return int32_t(p_err);
+	};
+	if (!p_input || !p_out_targets || !fast_refresh_validate_begin_v2(*p_input)) {
+		return fail(ERR_INVALID_PARAMETER);
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (!rs || !rs->is_on_render_thread() || !rd || rs->get_rendering_device() != rd) {
+		return fail(ERR_UNAUTHORIZED);
+	}
+	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+		return fail(ERR_BUSY);
+	}
+	FastRefreshViewFilter filter;
+	filter.mode = p_input->view_selector_mode;
+	filter.view_index = p_input->target_view_index;
+	filter.view_id = p_input->target_view_id;
+	filter.viewport_rid = p_input->target_viewport_rid;
+	const Error err = _particles_external_prepare_fast_refresh_slot(
+			rd,
+			p_input->particles_rid,
+			filter,
+			p_input->has_host_affine != 0,
+			p_input->current_host_affine,
+			p_input->previous_host_affine,
+			false,
+			*p_out_targets);
+	if (err != OK) {
+		return fail(err);
+	}
 	return int32_t(OK);
 }
 
@@ -3004,11 +3178,76 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_batch_v1(
 		GDExtensionFastRefreshTargetsV1 *p_out_targets) {
 	if (p_out_targets && p_count > 0) {
 		for (uint32_t i = 0; i < p_count; ++i) {
-			p_out_targets[i] = {};
-			p_out_targets[i].abi_version = 1;
-			p_out_targets[i].struct_size = sizeof(GDExtensionFastRefreshTargetsV1);
-			p_out_targets[i].native_error = int32_t(ERR_INVALID_PARAMETER);
-			p_out_targets[i].slot_index = UINT32_MAX;
+			fast_refresh_init_targets(p_out_targets[i]);
+		}
+	}
+	auto fail_all = [&](Error p_err) -> int32_t {
+		if (p_out_targets && p_count > 0) {
+			for (uint32_t i = 0; i < p_count; ++i) {
+				p_out_targets[i].native_error = int32_t(p_err);
+			}
+		}
+		return int32_t(p_err);
+	};
+	if (p_count == 0 || !p_inputs || !p_out_targets) {
+		return fail_all(ERR_INVALID_PARAMETER);
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (!rs || !rs->is_on_render_thread() || !rd || rs->get_rendering_device() != rd) {
+		return fail_all(ERR_UNAUTHORIZED);
+	}
+	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+		return fail_all(ERR_BUSY);
+	}
+
+	rd->production_output_fast_refresh.clear();
+	uint32_t succeeded_count = 0;
+	Error first_error = OK;
+	auto record_item_error = [&](uint32_t p_idx, Error p_err) {
+		p_out_targets[p_idx].native_error = int32_t(p_err);
+		if (first_error == OK) {
+			first_error = p_err;
+		}
+	};
+
+	const FastRefreshViewFilter legacy_filter;
+	for (uint32_t idx = 0; idx < p_count; ++idx) {
+		const GDExtensionFastRefreshBeginInputV1 &in = p_inputs[idx];
+		if (!fast_refresh_validate_begin_v1(in)) {
+			record_item_error(idx, ERR_INVALID_PARAMETER);
+			continue;
+		}
+		const Error err = _particles_external_prepare_fast_refresh_slot(
+				rd,
+				in.particles_rid,
+				legacy_filter,
+				in.has_host_affine != 0,
+				in.current_host_affine,
+				in.previous_host_affine,
+				true,
+				p_out_targets[idx]);
+		if (err != OK) {
+			record_item_error(idx, err);
+			continue;
+		}
+		++succeeded_count;
+	}
+
+	if (succeeded_count == 0) {
+		rd->production_output_fast_refresh.clear();
+		return int32_t(first_error != OK ? first_error : ERR_UNAVAILABLE);
+	}
+	return int32_t(OK);
+}
+
+int32_t ParticlesStorage::particles_external_begin_fast_refresh_batch_v2(
+		uint32_t p_count,
+		const GDExtensionFastRefreshBeginInputV2 *p_inputs,
+		GDExtensionFastRefreshTargetsV1 *p_out_targets) {
+	if (p_out_targets && p_count > 0) {
+		for (uint32_t i = 0; i < p_count; ++i) {
+			fast_refresh_init_targets(p_out_targets[i]);
 		}
 	}
 	auto fail_all = [&](Error p_err) -> int32_t {
@@ -3042,153 +3281,29 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_batch_v1(
 	};
 
 	for (uint32_t idx = 0; idx < p_count; ++idx) {
-		const GDExtensionFastRefreshBeginInputV1 &in = p_inputs[idx];
-		GDExtensionFastRefreshTargetsV1 &out = p_out_targets[idx];
-		if (in.abi_version != 1 || in.struct_size != sizeof(GDExtensionFastRefreshBeginInputV1) ||
-				in.reserved != 0 || in.reserved2 != 0 || in.has_host_affine > 1 ||
-				in.particles_rid == 0 || in.next_present_seq == 0) {
+		const GDExtensionFastRefreshBeginInputV2 &in = p_inputs[idx];
+		if (!fast_refresh_validate_begin_v2(in)) {
 			record_item_error(idx, ERR_INVALID_PARAMETER);
 			continue;
 		}
-		const RID particles_rid = RID::from_uint64(in.particles_rid);
-		Particles *particles = particles_owner.get_or_null(particles_rid);
-		if (!particles || !particles->external) {
-			record_item_error(idx, ERR_DOES_NOT_EXIST);
+		FastRefreshViewFilter filter;
+		filter.mode = in.view_selector_mode;
+		filter.view_index = in.target_view_index;
+		filter.view_id = in.target_view_id;
+		filter.viewport_rid = in.target_viewport_rid;
+		const Error err = _particles_external_prepare_fast_refresh_slot(
+				rd,
+				in.particles_rid,
+				filter,
+				in.has_host_affine != 0,
+				in.current_host_affine,
+				in.previous_host_affine,
+				true,
+				p_out_targets[idx]);
+		if (err != OK) {
+			record_item_error(idx, err);
 			continue;
 		}
-		ExternalOutputOwner &owner = *particles->external;
-		if (owner.device != rd || owner.state != ExternalOutputOwner::GenerationState::ACTIVE) {
-			record_item_error(idx, ERR_UNAVAILABLE);
-			continue;
-		}
-		if (owner.config.profile != ExternalOutputConfig::INSTANCE_192 &&
-				owner.config.profile != ExternalOutputConfig::INDEXED_144 &&
-				owner.config.profile != ExternalOutputConfig::PARTICLE_LIGHT_64 &&
-				owner.config.profile != ExternalOutputConfig::PARTICLE_DECAL_128) {
-			record_item_error(idx, ERR_UNAVAILABLE);
-			continue;
-		}
-		uint32_t best_slot = UINT32_MAX;
-		bool best_is_adopted = false;
-		uint64_t best_present_seq = 0;
-		uint64_t best_lease_serial = 0;
-		for (uint32_t i = 0; i < owner.slot_count; ++i) {
-			const ExternalOutputOwner::Slot &cand = owner.slots[i];
-			const bool is_adopted = cand.state == ExternalOutputOwner::LeaseState::ADOPTED;
-			const bool is_sealed = cand.state == ExternalOutputOwner::LeaseState::SEALED_RECORDED;
-			if ((!is_adopted && !is_sealed) || cand.storage == nullptr ||
-					cand.publication_closed || cand.pass_uses_closed ||
-					cand.original_pin.is_empty() || owner.preparation_request(i) == nullptr) {
-				continue;
-			}
-			if (best_slot == UINT32_MAX || (is_adopted && !best_is_adopted) ||
-					(is_adopted == best_is_adopted && (cand.request.common.present_seq > best_present_seq ||
-					(cand.request.common.present_seq == best_present_seq && cand.lease_serial > best_lease_serial)))) {
-				best_slot = i;
-				best_is_adopted = is_adopted;
-				best_present_seq = cand.request.common.present_seq;
-				best_lease_serial = cand.lease_serial;
-			}
-		}
-		if (best_slot == UINT32_MAX) {
-			record_item_error(idx, ERR_UNAVAILABLE);
-			continue;
-		}
-		ExternalOutputOwner::Slot &slot = owner.slots[best_slot];
-
-		float cur_inv[12] = {};
-		float prev_inv[12] = {};
-		if (in.has_host_affine) {
-			if (!fast_refresh_invert_affine_f32(in.current_host_affine, cur_inv) ||
-					!fast_refresh_invert_affine_f32(in.previous_host_affine, prev_inv)) {
-				record_item_error(idx, ERR_INVALID_DATA);
-				continue;
-			}
-		}
-
-		bool already_in_scope = false;
-		for (uint32_t s = 0; s < rd->production_output_fast_refresh.count; ++s) {
-			const auto &existing = rd->production_output_fast_refresh.entry_at(s);
-			if (existing.owner == &owner && existing.slot_index == best_slot) {
-				already_in_scope = true;
-				break;
-			}
-		}
-		RenderingDevice::ProductionOutputFastRefreshEntry scope_entry;
-		scope_entry.owner = &owner;
-		scope_entry.slot_index = best_slot;
-		scope_entry.lease_serial = slot.lease_serial;
-		scope_entry.request = owner.preparation_request(best_slot);
-		scope_entry.request_serial = owner.preparation_request_serial(best_slot);
-		scope_entry.pin_serial = owner.preparation_pin_serial(best_slot);
-		scope_entry.owned_group = slot.owned_group;
-		rd->production_output_fast_refresh.push(scope_entry);
-
-		if (in.has_host_affine) {
-			slot.current_host = fast_refresh_decode_transform(in.current_host_affine);
-			slot.previous_host = fast_refresh_decode_transform(in.previous_host_affine);
-			// Refresh committed scene cull bounds for ALL profiles (including PARTICLE_LIGHT_64,
-			// which has no GEOMETRY_PROOF buffer) so moving light emitters keep fresh world_bounds.
-			bool cull_updated = false;
-			if (slot.scene_cull_bound) {
-				if (auto *scene = static_cast<RendererSceneCull *>(RSG::scene)) {
-					RendererSceneCull::NativeParticleSceneFacts actual;
-					if (scene->instance_get_committed_particle_scene_facts(slot.scene_cull_instance, slot.scene_cull_particles, actual) == OK &&
-							actual.scenario == slot.scene_cull_scenario &&
-							actual.world_aabb.is_finite() && actual.world_aabb.get_end().is_finite() && actual.world_aabb.has_volume()) {
-						slot.scene_cull_version = actual.version;
-						slot.scene_cull_local = actual.local_aabb;
-						slot.scene_cull_world = actual.world_aabb;
-						cull_updated = true;
-					}
-				}
-			}
-			const RID proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
-			if (slot.guard_proof_payload != nullptr &&
-					slot.guard_proof_bytes >= sizeof(ParticlesExternalGuard::GeometryProofHeader) &&
-					proof_rid.is_valid()) {
-				ParticlesExternalGuard::GeometryProofHeader header;
-				memcpy(&header, slot.guard_proof_payload, sizeof(header));
-				memcpy(header.current_host_inverse_rows, cur_inv, sizeof(cur_inv));
-				memcpy(header.previous_host_inverse_rows, prev_inv, sizeof(prev_inv));
-				if (cull_updated) {
-					const Vector3 end = slot.scene_cull_world.get_end();
-					for (uint32_t axis = 0; axis < 3; ++axis) {
-						header.cull_min[axis] = float(slot.scene_cull_world.position[axis]);
-						header.cull_max[axis] = float(end[axis]);
-					}
-				}
-				memcpy(slot.guard_proof_payload, &header, sizeof(header));
-				const Error upd = rd->buffer_update(proof_rid, 0, sizeof(header), slot.guard_proof_payload);
-				if (upd != OK) {
-					if (!already_in_scope) {
-						rd->production_output_fast_refresh.remove_owner(&owner, best_slot);
-					}
-					record_item_error(idx, upd);
-					continue;
-				}
-			}
-		}
-
-		slot.fast_refresh_active = true;
-		out.native_error = int32_t(OK);
-		out.slot_index = best_slot;
-		out.lease_serial = slot.lease_serial;
-		out.current_present_seq = slot.request.common.present_seq;
-		out.profile = uint32_t(owner.config.profile);
-		out.capacity = owner.config.capacity;
-		out.surface_count = slot.surface_count;
-		out.aux_params_enabled = slot.storage->resources[ExternalOutputStorage::INSTANCE_AUX_PARAMS].bytes != 0 ? 1u : 0u;
-		out.current_records_rid = slot.storage->resources[ExternalOutputStorage::CURRENT_RECORDS].rid.get_id();
-		out.previous_records_rid = slot.storage->resources[ExternalOutputStorage::PREVIOUS_RECORDS].rid.get_id();
-		out.output_meta_rid = slot.storage->resources[ExternalOutputStorage::OUTPUT_META].rid.get_id();
-		out.aux_params_rid = slot.storage->resources[ExternalOutputStorage::INSTANCE_AUX_PARAMS].rid.get_id();
-		out.indexed_staging_rid = slot.storage->resources[ExternalOutputStorage::INDEXED_STAGING].rid.get_id();
-		out.indexed_history_rid = slot.storage->resources[ExternalOutputStorage::INDEXED_VERTEX_HISTORY_VALIDITY].rid.get_id();
-		out.guard_status_rid = slot.storage->resources[ExternalOutputStorage::GUARD_STATUS].rid.get_id();
-		out.protected_commands_rid = slot.storage->resources[ExternalOutputStorage::PROTECTED_COMMANDS].rid.get_id();
-		out.motion_required = owner.config.motion == ExternalOutputConfig::REQUIRED ? 1u : 0u;
-		out.reserved = 0;
 		++succeeded_count;
 	}
 
@@ -4015,6 +4130,132 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 	return int32_t(first_error != OK ? first_error : ERR_UNAVAILABLE);
 }
 
+#ifdef TESTS_ENABLED
+Error ParticlesStorage::Gap30MultiViewTestFixture::create(
+		RenderingDevice &p_rd,
+		uint32_t p_max_views,
+		uint32_t p_max_inflight,
+		const SlotSpec *p_slots,
+		uint32_t p_slot_count,
+		GDExtensionDeviceExit::ProductionOutputPin *p_pins) {
+	if (storage || owner || !p_max_views || p_max_views > ExternalOutputOwner::MAX_VIEWS ||
+			!p_max_inflight || p_max_inflight > ExternalOutputOwner::MAX_INFLIGHT ||
+			(p_slot_count > 0 && (!p_slots || !p_pins))) {
+		return ERR_INVALID_PARAMETER;
+	}
+	storage = memnew(ParticlesStorage(static_cast<ExternalLinkedOwnerTest *>(nullptr)));
+	ExternalOutputConfig cfg;
+	cfg.profile = ExternalOutputConfig::INSTANCE_192;
+	cfg.capacity = 4;
+	cfg.max_views = p_max_views;
+	cfg.max_inflight = p_max_inflight;
+	cfg.motion = ExternalOutputConfig::DISABLED;
+	owner = memnew(ExternalOutputOwner(cfg, 1));
+	owner->device = &p_rd;
+	owner->state = ExternalOutputOwner::GenerationState::ACTIVE;
+	rd = &p_rd;
+	caller_pins = p_pins;
+	particles_rid = storage->particles_owner.allocate_rid();
+	storage->particles_owner.initialize_rid(particles_rid);
+	storage->particles_owner.get_or_null(particles_rid)->external = owner;
+
+	for (uint32_t i = 0; i < p_slot_count; ++i) {
+		const SlotSpec &spec = p_slots[i];
+		if (spec.view_index >= p_max_views || spec.inflight_index >= p_max_inflight) {
+			destroy();
+			return ERR_INVALID_PARAMETER;
+		}
+		const uint32_t slot_idx = spec.view_index * p_max_inflight + spec.inflight_index;
+		owner->views[spec.view_index].occupied = true;
+		owner->views[spec.view_index].closed = false;
+		owner->views[spec.view_index].epoch = 1;
+		owner->views[spec.view_index].last_present = MAX(owner->views[spec.view_index].last_present, spec.present_seq);
+
+		void *storage_mem = Memory::alloc_static(sizeof(ExternalOutputStorage));
+		ExternalOutputStorage *slot_storage = new (storage_mem) ExternalOutputStorage(p_rd);
+		slot_storage->resources[ExternalOutputStorage::CURRENT_RECORDS].rid = RID::from_uint64(spec.current_records_rid);
+		slot_storage->resources[ExternalOutputStorage::CURRENT_RECORDS].bytes = cfg.capacity * 192u;
+		slot_storage->resources[ExternalOutputStorage::OUTPUT_META].rid = RID::from_uint64(spec.output_meta_rid);
+		slot_storage->resources[ExternalOutputStorage::OUTPUT_META].bytes = 32u;
+		slot_storage->resources[ExternalOutputStorage::GUARD_STATUS].rid = RID::from_uint64(spec.guard_status_rid);
+		slot_storage->resources[ExternalOutputStorage::GUARD_STATUS].bytes = 32u;
+		slot_storage->resources[ExternalOutputStorage::PROTECTED_COMMANDS].rid = RID::from_uint64(spec.protected_commands_rid);
+		slot_storage->resources[ExternalOutputStorage::PROTECTED_COMMANDS].bytes = 20u;
+
+		ExternalOutputOwner::Slot &slot = owner->slots[slot_idx];
+		slot.state = spec.adopted ? ExternalOutputOwner::LeaseState::ADOPTED : ExternalOutputOwner::LeaseState::SEALED_RECORDED;
+		slot.storage = slot_storage;
+		slot.surface_count = 1;
+		slot.lease_serial = spec.lease_serial;
+		slot.request.common.generation = 1;
+		slot.request.common.present_seq = spec.present_seq;
+		slot.request.common.current_camera_token = { spec.view_id, 1, 1 };
+		slot.request.view_epoch = 1;
+		slot.scene_cull_viewport = RID::from_uint64(spec.viewport_rid);
+		slot.scene_cull_bound = spec.viewport_rid != 0;
+		slot.original_pin = std::move(p_pins[i]);
+
+		slot_storages.push_back(slot_storage);
+		installed_slots.push_back(slot_idx);
+	}
+	return OK;
+}
+
+void ParticlesStorage::Gap30MultiViewTestFixture::set_view_closed(uint32_t p_view_index, bool p_closed) {
+	if (owner && p_view_index < owner->config.max_views) {
+		owner->views[p_view_index].closed = p_closed;
+	}
+}
+
+void ParticlesStorage::Gap30MultiViewTestFixture::set_view_occupied(uint32_t p_view_index, bool p_occupied) {
+	if (owner && p_view_index < owner->config.max_views) {
+		owner->views[p_view_index].occupied = p_occupied;
+	}
+}
+
+void ParticlesStorage::Gap30MultiViewTestFixture::destroy() {
+	if (rd) {
+		rd->production_output_fast_refresh.clear();
+	}
+	if (owner) {
+		for (uint32_t i = 0; i < installed_slots.size(); ++i) {
+			const uint32_t slot_idx = installed_slots[i];
+			owner->slots[slot_idx].fast_refresh_active = false;
+			owner->slots[slot_idx].storage = nullptr;
+			if (caller_pins) {
+				caller_pins[i] = std::move(owner->slots[slot_idx].original_pin);
+			}
+			slot_storages[i]->~ExternalOutputStorage();
+			Memory::free_static(slot_storages[i]);
+		}
+		slot_storages.clear();
+		installed_slots.clear();
+		owner->state = ExternalOutputOwner::GenerationState::RELEASED;
+	}
+	if (storage && particles_rid.is_valid()) {
+		if (Particles *p = storage->particles_owner.get_or_null(particles_rid)) {
+			p->external = nullptr;
+		}
+		storage->particles_owner.free(particles_rid);
+		particles_rid = RID();
+	}
+	if (owner) {
+		memdelete(owner);
+		owner = nullptr;
+	}
+	if (storage) {
+		memdelete(storage);
+		storage = nullptr;
+	}
+	rd = nullptr;
+	caller_pins = nullptr;
+}
+
+ParticlesStorage::Gap30MultiViewTestFixture::~Gap30MultiViewTestFixture() {
+	destroy();
+}
+#endif
+
 } // namespace RendererRD
 
 namespace GDExtensionDeviceExit {
@@ -4032,6 +4273,21 @@ int32_t ange_external_output_begin_fast_refresh_v1(const GDExtensionFastRefreshB
 		return int32_t(ERR_UNAVAILABLE);
 	}
 	return storage->particles_external_begin_fast_refresh_v1(p_input, p_out_targets);
+}
+
+int32_t ange_external_output_begin_fast_refresh_v2(const GDExtensionFastRefreshBeginInputV2 *p_input, GDExtensionFastRefreshTargetsV1 *p_out_targets) {
+	RendererRD::ParticlesStorage *storage = RendererRD::ParticlesStorage::get_singleton();
+	if (!storage) {
+		if (p_out_targets) {
+			*p_out_targets = {};
+			p_out_targets->abi_version = 1;
+			p_out_targets->struct_size = sizeof(GDExtensionFastRefreshTargetsV1);
+			p_out_targets->native_error = int32_t(ERR_UNAVAILABLE);
+			p_out_targets->slot_index = UINT32_MAX;
+		}
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	return storage->particles_external_begin_fast_refresh_v2(p_input, p_out_targets);
 }
 
 int32_t ange_external_output_end_fast_refresh_v1(const GDExtensionFastRefreshEndInputV1 *p_input) {
@@ -4065,6 +4321,23 @@ int32_t ange_external_output_begin_fast_refresh_batch_v1(uint32_t p_count, const
 		return int32_t(ERR_UNAVAILABLE);
 	}
 	return storage->particles_external_begin_fast_refresh_batch_v1(p_count, p_inputs, p_out_targets);
+}
+
+int32_t ange_external_output_begin_fast_refresh_batch_v2(uint32_t p_count, const GDExtensionFastRefreshBeginInputV2 *p_inputs, GDExtensionFastRefreshTargetsV1 *p_out_targets) {
+	RendererRD::ParticlesStorage *storage = RendererRD::ParticlesStorage::get_singleton();
+	if (!storage) {
+		if (p_out_targets && p_count > 0) {
+			for (uint32_t i = 0; i < p_count; ++i) {
+				p_out_targets[i] = {};
+				p_out_targets[i].abi_version = 1;
+				p_out_targets[i].struct_size = sizeof(GDExtensionFastRefreshTargetsV1);
+				p_out_targets[i].native_error = int32_t(ERR_UNAVAILABLE);
+				p_out_targets[i].slot_index = UINT32_MAX;
+			}
+		}
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	return storage->particles_external_begin_fast_refresh_batch_v2(p_count, p_inputs, p_out_targets);
 }
 
 int32_t ange_external_output_end_fast_refresh_batch_v1(uint32_t p_count, const GDExtensionFastRefreshEndInputV1 *p_inputs, uint32_t p_flags, int32_t *p_out_errors) {

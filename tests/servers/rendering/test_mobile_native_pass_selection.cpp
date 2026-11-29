@@ -245,6 +245,118 @@ public:
 		CHECK(selected.used_material == surface.material);
 	}
 
+	static void bug246a_particle_lighting_ubershader_routing() {
+		using Renderer = RenderForwardMobile;
+		using Shader = SceneShaderForwardMobile;
+		using LightStorage = RendererRD::LightStorage;
+		using TextureStorage = RendererRD::TextureStorage;
+
+		LightStorage *prev_ls = LightStorage::get_singleton();
+		TextureStorage *prev_ts = TextureStorage::get_singleton();
+		LightStorage *test_ls = memnew(LightStorage(LightStorage::NativeHoldTestTag{}));
+		TextureStorage *test_ts = memnew(TextureStorage(TextureStorage::NativeHoldTestTag{}));
+		struct RestoreStorageScope {
+			LightStorage *prev_ls = nullptr;
+			TextureStorage *prev_ts = nullptr;
+			LightStorage *test_ls = nullptr;
+			TextureStorage *test_ts = nullptr;
+			~RestoreStorageScope() {
+				memdelete(test_ts);
+				memdelete(test_ls);
+				LightStorage::singleton = prev_ls;
+				TextureStorage::singleton = prev_ts;
+			}
+		} restore{ prev_ls, prev_ts, test_ls, test_ts };
+
+		uint64_t identities[5] = {};
+		Renderer::GeometryInstanceForwardMobile instance;
+		instance.instance_count = 1;
+		instance.transformed_aabb = AABB(Vector3(-5.0f, 0.0f, -5.0f), Vector3(10.0f, 2.0f, 10.0f));
+		instance.omni_light_count = 0;
+		instance.spot_light_count = 0;
+		instance.area_light_count = 0;
+		instance.reflection_probe_count = 0;
+		instance.decals_count = 0;
+
+		Renderer::GeometryInstanceSurfaceDataCache surface;
+		surface.owner = &instance;
+		surface.primitive = RSE::PRIMITIVE_TRIANGLES;
+		surface.surface = &identities[0];
+		surface.surface_shadow = &identities[1];
+		surface.shader = reinterpret_cast<Shader::ShaderData *>(&identities[2]);
+		surface.shader_shadow = reinterpret_cast<Shader::ShaderData *>(&identities[3]);
+		surface.material = reinterpret_cast<Shader::MaterialData *>(&identities[4]);
+
+		Renderer::GeometryInstanceSurfaceDataCache *elements[] = { &surface };
+		Renderer::RenderElementInfo info{};
+		Shader::ShaderSpecialization base = {};
+		Renderer::RenderListParameters params(elements, &info, 1, false, Renderer::PASS_MODE_COLOR, RID(), base, false);
+		Renderer::NativeSurfacePipelineOverride override;
+		Renderer::NativeSurfacePipelineSelection selected;
+
+		// 1. No particle lights or decals -> ordinary specialized path (ubershader == false).
+		REQUIRE(Renderer::_select_native_pass(Renderer::PASS_MODE_COLOR, 1, false, 401, 0, params.native_pass));
+		REQUIRE(Renderer::_select_native_surface_pipeline(params, 0, override, selected));
+		CHECK_FALSE(selected.base_key.ubershader);
+		CHECK(selected.base_key.shader_specialization.omni_lights == Shader::SHADER_COUNT_NONE);
+
+		// 2. Intersecting particle omni lights ramp 1 -> 16 -> 64:
+		//    color & transparent passes route to ubershader == true while live specialization
+		//    accurately transitions SINGLE -> MULTIPLE for push constants.
+		test_ls->frame_particle_omni_lights.push_back({ Vector3(0.0f, 1.0f, 0.0f), 3.0f, 0u });
+		for (auto mode : { Renderer::PASS_MODE_COLOR, Renderer::PASS_MODE_COLOR_TRANSPARENT }) {
+			params.pass_mode = mode;
+			REQUIRE(Renderer::_select_native_pass(mode, 1, false, 401, 0, params.native_pass));
+			REQUIRE(Renderer::_select_native_surface_pipeline(params, 0, override, selected));
+			CHECK(selected.base_key.ubershader);
+			CHECK(selected.base_key.shader_specialization.omni_lights == Shader::SHADER_COUNT_SINGLE);
+		}
+		for (uint32_t k = 1; k < 64; ++k) {
+			test_ls->frame_particle_omni_lights.push_back({ Vector3(0.0f, 1.0f, 0.0f), 3.0f, k });
+		}
+		params.pass_mode = Renderer::PASS_MODE_COLOR;
+		REQUIRE(Renderer::_select_native_pass(Renderer::PASS_MODE_COLOR, 1, false, 401, 0, params.native_pass));
+		REQUIRE(Renderer::_select_native_surface_pipeline(params, 0, override, selected));
+		CHECK(selected.base_key.ubershader);
+		CHECK(selected.base_key.shader_specialization.omni_lights == Shader::SHADER_COUNT_MULTIPLE);
+
+		// 3. Non-color passes (shadow, depth material, motion vectors) never route to ubershader.
+		for (auto mode : { Renderer::PASS_MODE_SHADOW, Renderer::PASS_MODE_SHADOW_DP, Renderer::PASS_MODE_DEPTH_MATERIAL, Renderer::PASS_MODE_MOTION_VECTORS }) {
+			params.pass_mode = mode;
+			REQUIRE(Renderer::_select_native_pass(mode, 1, false, 403, 0, params.native_pass));
+			REQUIRE(Renderer::_select_native_surface_pipeline(params, 0, override, selected));
+			CHECK_FALSE(selected.base_key.ubershader);
+		}
+
+		// 4. Distant (non-intersecting) scene mesh stays on specialized path.
+		params.pass_mode = Renderer::PASS_MODE_COLOR;
+		REQUIRE(Renderer::_select_native_pass(Renderer::PASS_MODE_COLOR, 1, false, 401, 0, params.native_pass));
+		instance.transformed_aabb = AABB(Vector3(100.0f, 0.0f, 100.0f), Vector3(2.0f, 2.0f, 2.0f));
+		REQUIRE(Renderer::_select_native_surface_pipeline(params, 0, override, selected));
+		CHECK_FALSE(selected.base_key.ubershader);
+		CHECK(selected.base_key.shader_specialization.omni_lights == Shader::SHADER_COUNT_NONE);
+
+		// 5. Particle spot lights and particle decals also route intersecting color-pass meshes to ubershader.
+		instance.transformed_aabb = AABB(Vector3(-5.0f, 0.0f, -5.0f), Vector3(10.0f, 2.0f, 10.0f));
+		test_ls->frame_particle_omni_lights.clear();
+		test_ls->frame_particle_spot_lights.push_back({ Vector3(0.0f, 1.0f, 0.0f), 4.0f, 0u });
+		REQUIRE(Renderer::_select_native_surface_pipeline(params, 0, override, selected));
+		CHECK(selected.base_key.ubershader);
+		CHECK(selected.base_key.shader_specialization.spot_lights == Shader::SHADER_COUNT_SINGLE);
+
+		test_ls->frame_particle_spot_lights.clear();
+		test_ts->frame_particle_decals.push_back({ AABB(Vector3(-1.0f, 0.0f, -1.0f), Vector3(2.0f, 2.0f, 2.0f)), 0u });
+		REQUIRE(Renderer::_select_native_surface_pipeline(params, 0, override, selected));
+		CHECK(selected.base_key.ubershader);
+		CHECK(selected.base_key.shader_specialization.decals);
+
+		// If static decals already enable decals statically with no particle lights, specialized path is preserved.
+		instance.decals_count = 1;
+		REQUIRE(Renderer::_select_native_surface_pipeline(params, 0, override, selected));
+		CHECK_FALSE(selected.base_key.ubershader);
+		CHECK(selected.base_key.shader_specialization.decals);
+	}
+
 	static void failure_preserves_output() {
 		using Renderer = RenderForwardMobile;
 		Renderer::NativePassSelection selected;
@@ -754,6 +866,10 @@ TEST_CASE("[B4][MobileNativePassSelection] unsupported selection preserves the p
 
 TEST_CASE("[B4][MobileNativePassSelection][MobileNativeSurfacePipeline] actual surface selector preserves material source cull and specialization") {
 	RendererSceneRenderImplementation::TestMobileNativePassSelection::native_surface_pipeline();
+}
+
+TEST_CASE("[MobileNativePassSelection][BUG-246A] color-pass scene meshes intersecting dynamic GPU particle lights or decals route to ubershader") {
+	RendererSceneRenderImplementation::TestMobileNativePassSelection::bug246a_particle_lighting_ubershader_routing();
 }
 
 TEST_CASE("[ExternalOutput][MobileNativePassSelection] BUG-84 INDEXED_144 preserves hardware face culling on mirrored host scale") {

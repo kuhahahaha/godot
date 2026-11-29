@@ -49,6 +49,15 @@ namespace GDExtensionDeviceExit {
 // Defined beside the original CallableCustomExtension; no extension code runs.
 bool scene_phase_callable_metadata(const Callable &, NormalRelayToken, const CleanupAction *&, const RecordRef *&);
 namespace {
+constexpr uint32_t PRODUCTION_DIRECT_MAX_OPERATIONS = 8192u;
+uint32_t production_frame_append_limit(uint64_t p_scene_registration, uint32_t p_scene_max_operations, uint32_t p_capacity_suboperations) {
+	if (p_scene_registration) {
+		return p_scene_max_operations;
+	}
+	return p_capacity_suboperations > 1024u
+			? MIN(PRODUCTION_DIRECT_MAX_OPERATIONS, p_capacity_suboperations)
+			: SCENE_PHASE_MAX_OPERATIONS;
+}
 GDExtensionDeviceSessionResultV1 window_result(Error error) {
 	return { int32_t(error), 0, 0, 0 };
 }
@@ -805,7 +814,7 @@ Error Registry::production_record_receive_locked(ProductionRequest &request, Ren
 				}
 			}
 			if (error == OK && !request.effects_pending && request.next_action < request.action_count) {
-				const uint32_t append_limit = request.attachment->scene_registration ? request.attachment->scene_config.max_operations : SCENE_PHASE_MAX_OPERATIONS;
+				const uint32_t append_limit = production_frame_append_limit(request.attachment->scene_registration, request.attachment->scene_config.max_operations, request.attachment->quote.capacity.suboperations);
 				request.control.output.record_pause = request.control.output.append.state == GDEXTENSION_PRODUCTION_KNOWN_PREFIX_V1 ? ProductionRecordPause::UPLOAD_PREFIX : frame.append_calls >= append_limit ? ProductionRecordPause::APPEND_LIMIT
 																																																				: ProductionRecordPause::SCOPE_RETURN;
 			}
@@ -883,15 +892,18 @@ Error Registry::scene_phase_register(GDExtensionNormalRelayRefV1 relay_ref, GDEx
 	if (memcmp(&config.device_capability, &expected, sizeof(expected))) {
 		return ERR_INVALID_DATA;
 	}
-	for (auto *existing : production_attachments) {
-		if (!existing || !existing->scene_registration || existing->scene_relay.serial != relay_token.serial || existing->held_device != device || existing->scene_config.phase != config.phase) {
-			continue;
+	if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+		for (uint32_t a_slot : *active_att) {
+			ProductionAttachment *existing = production_attachments[a_slot];
+			if (!existing || !existing->scene_registration || existing->scene_relay.serial != relay_token.serial || existing->held_device != device || existing->scene_config.phase != config.phase) {
+				continue;
+			}
+			if (existing->scene_closed || memcmp(&existing->scene_config, &config, sizeof(config))) {
+				return ERR_ALREADY_IN_USE;
+			}
+			out.token = scene_phase_opaque(instance, existing->scene_registration, SCENE_REGISTRATION_KIND, existing->library_generation);
+			return OK; // Exact same relay/device/phase never installs another sink.
 		}
-		if (existing->scene_closed || memcmp(&existing->scene_config, &config, sizeof(config))) {
-			return ERR_ALREADY_IN_USE;
-		}
-		out.token = scene_phase_opaque(instance, existing->scene_registration, SCENE_REGISTRATION_KIND, existing->library_generation);
-		return OK; // Exact same relay/device/phase never installs another sink.
 	}
 	if (attachment->scene_registration) {
 		if (attachment->scene_closed || attachment->scene_relay.serial != relay_token.serial || memcmp(&attachment->scene_config, &config, sizeof(config))) {
@@ -1258,10 +1270,13 @@ Error Registry::scene_phase_unregister(GDExtensionScenePhaseRegistrationRefV1 re
 			return ERR_INVALID_DATA;
 		}
 		ProductionAttachment *found = nullptr;
-		for (auto *attachment : production_attachments) {
-			if (attachment && attachment->scene_registration == scene_phase_word(ref.token, 1) && attachment->library_generation == scene_phase_word(ref.token, 3)) {
-				found = attachment;
-				break;
+		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+			for (uint32_t a_slot : *active_att) {
+				ProductionAttachment *attachment = production_attachments[a_slot];
+				if (attachment && attachment->scene_registration == scene_phase_word(ref.token, 1) && attachment->library_generation == scene_phase_word(ref.token, 3)) {
+					found = attachment;
+					break;
+				}
 			}
 		}
 		if (!found) {
@@ -1274,7 +1289,7 @@ Error Registry::scene_phase_unregister(GDExtensionScenePhaseRegistrationRefV1 re
 		// Wake waiting original RECORD mailboxes through their existing FIFO.
 		// They return refusal without another draw or a new control serial.
 		auto *server = Object::cast_to<RenderingServerDefault>(RenderingServer::get_singleton());
-		for (uint32_t i = 0; i < found->quote.capacity.requests; ++i) {
+		for (uint32_t i : found->active_request_slots) {
 			auto &request = found->requests[i];
 			if (request.serial && request.control.scene_waiting && request.control.state == ProductionControlState::QUEUED && request.control.input.kind == ProductionControlKind::RECORD) {
 				if (!server || !server->_try_production_control_dispatch(instance, found->serial, request.serial, request.control.serial)) {
@@ -1315,10 +1330,13 @@ Error Registry::scene_phase_unregister(GDExtensionScenePhaseRegistrationRefV1 re
 		return forgotten;
 	}
 	Lock lock(*this);
-	for (auto *attachment : production_attachments) {
-		if (attachment && attachment->scene_registration == scene_phase_word(ref.token, 1) && attachment->library_generation == scene_phase_word(ref.token, 3)) {
-			attachment->scene_relay_closed = true;
-			return OK;
+	if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+		for (uint32_t a_slot : *active_att) {
+			ProductionAttachment *attachment = production_attachments[a_slot];
+			if (attachment && attachment->scene_registration == scene_phase_word(ref.token, 1) && attachment->library_generation == scene_phase_word(ref.token, 3)) {
+				attachment->scene_relay_closed = true;
+				return OK;
+			}
 		}
 	}
 	return ERR_DOES_NOT_EXIST;
@@ -1343,7 +1361,12 @@ bool Registry::has_active_scene_phase_sink(uint32_t p_phase, const RenderingDevi
 		return attachment.camera_ready_viewport;
 	};
 	Lock lock(*this);
-	for (const auto *attachment : production_attachments) {
+	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
+	if (!active_att) {
+		return false;
+	}
+	for (uint32_t a_slot : *active_att) {
+		const ProductionAttachment *attachment = production_attachments[a_slot];
 		if (!attachment || !attachment->scene_registration || attachment->scene_closed || attachment->scene_config.phase != p_phase) {
 			continue;
 		}
@@ -1355,7 +1378,7 @@ bool Registry::has_active_scene_phase_sink(uint32_t p_phase, const RenderingDevi
 		}
 		bool any_waiting = false;
 		bool matching_waiting = false;
-		for (uint32_t i = 0; i < attachment->quote.capacity.requests; ++i) {
+		for (uint32_t i : attachment->active_request_slots) {
 			const auto &req = attachment->requests[i];
 			if (!req.serial || req.native_prepared_executor || !req.control.scene_waiting || req.control.state != ProductionControlState::QUEUED || req.control.input.kind != ProductionControlKind::RECORD) {
 				continue;
@@ -1382,7 +1405,12 @@ bool Registry::has_active_scene_phase_sink(uint32_t p_phase, const RenderingDevi
 
 bool Registry::has_pending_offscreen_production_work(const RenderingDevice *p_device) {
 	Lock lock(*this);
-	for (const auto *attachment : production_attachments) {
+	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
+	if (!active_att) {
+		return false;
+	}
+	for (uint32_t a_slot : *active_att) {
+		const ProductionAttachment *attachment = production_attachments[a_slot];
 		if (!attachment || attachment->closing || (attachment->library < RECORD_CAPACITY && records[attachment->library].natural_close_draining)) {
 			continue;
 		}
@@ -1392,7 +1420,7 @@ bool Registry::has_pending_offscreen_production_work(const RenderingDevice *p_de
 		if (attachment->scene_registration && !attachment->scene_closed && !attachment->scene_occurrence) {
 			return true;
 		}
-		for (uint32_t i = 0; i < attachment->quote.capacity.requests; ++i) {
+		for (uint32_t i : attachment->active_request_slots) {
 			const auto &req = attachment->requests[i];
 			if (!req.serial) {
 				continue;
@@ -1416,11 +1444,16 @@ void Registry::wake_scene_waiting_for_library_locked(uint32_t p_library_slot) {
 	if (!server) {
 		return;
 	}
-	for (auto *attachment : production_attachments) {
+	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
+	if (!active_att) {
+		return;
+	}
+	for (uint32_t a_slot : *active_att) {
+		ProductionAttachment *attachment = production_attachments[a_slot];
 		if (!attachment || attachment->library != p_library_slot) {
 			continue;
 		}
-		for (uint32_t i = 0; i < attachment->quote.capacity.requests; ++i) {
+		for (uint32_t i : attachment->active_request_slots) {
 			auto &request = attachment->requests[i];
 			if (request.serial && request.control.scene_waiting && request.control.state == ProductionControlState::QUEUED && request.control.input.kind == ProductionControlKind::RECORD) {
 				(void)server->_try_production_control_dispatch(instance, attachment->serial, request.serial, request.control.serial);
@@ -1475,10 +1508,13 @@ void Registry::scene_phase_dispatch_for_phase(RenderingDevice &device, uint32_t 
 	} // Exhaustion never wraps.
 	if (p_phase == SCENE_PHASE_LATE_TRANSPARENT_DEPTH) {
 		bool has_matching_sink = false;
-		for (const auto *attachment : production_attachments) {
-			if (attachment && attachment->scene_registration && !attachment->scene_closed && attachment->scene_config.phase == p_phase && attachment->held_device == &device && !attachment->scene_active) {
-				has_matching_sink = true;
-				break;
+		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
+			for (uint32_t a_slot : *active_att) {
+				const ProductionAttachment *attachment = production_attachments[a_slot];
+				if (attachment && attachment->scene_registration && !attachment->scene_closed && attachment->scene_config.phase == p_phase && attachment->held_device == &device && !attachment->scene_active) {
+					has_matching_sink = true;
+					break;
+				}
 			}
 		}
 		if (!has_matching_sink) {
@@ -1488,6 +1524,10 @@ void Registry::scene_phase_dispatch_for_phase(RenderingDevice &device, uint32_t 
 	const uint64_t occurrence = ++phase_counter;
 	if (p_phase == SCENE_PHASE_BEFORE_PARTICLES) {
 		scene_height_publish_recorded_locked(device, occurrence);
+	}
+	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
+	if (!active_att) {
+		return;
 	}
 	auto resolve_vp = [](const ProductionAttachment &attachment, const ProductionRequest &request) -> RID {
 		if (request.scene_target_viewport.is_valid()) {
@@ -1500,13 +1540,48 @@ void Registry::scene_phase_dispatch_for_phase(RenderingDevice &device, uint32_t 
 		}
 		return attachment.camera_ready_viewport;
 	};
-	for (auto *attachment : production_attachments) {
-		if (!attachment || !attachment->scene_registration || attachment->scene_config.phase != p_phase || attachment->held_device != &device || attachment->scene_active) {
+	uint32_t att_stack[16];
+	LocalVector<uint32_t> att_heap;
+	uint32_t *att_slots = att_stack;
+	const uint32_t att_count = active_att->size();
+	if (att_count > 16u) {
+		att_heap.resize(att_count);
+		att_slots = att_heap.ptr();
+	}
+	std::memcpy(att_slots, active_att->ptr(), sizeof(uint32_t) * att_count);
+
+	uint32_t req_stack[64];
+	LocalVector<uint32_t> req_heap;
+	for (uint32_t a_i = 0; a_i < att_count; ++a_i) {
+		const uint32_t a_slot = att_slots[a_i];
+		ProductionAttachment *attachment = production_attachments[a_slot];
+		if (!attachment || !attachment->scene_registration || attachment->scene_config.phase != p_phase || attachment->held_device != &device || attachment->scene_active || attachment->active_request_slots.is_empty()) {
 			continue;
 		}
+		const uint64_t attachment_serial = attachment->serial;
+		const uint32_t req_count = attachment->active_request_slots.size();
+		uint32_t *req_slots = req_stack;
+		if (req_count > 64u) {
+			req_heap.resize(req_count);
+			req_slots = req_heap.ptr();
+		}
+		std::memcpy(req_slots, attachment->active_request_slots.ptr(), sizeof(uint32_t) * req_count);
+		// Preserve ascending request-slot order for bounded max_operations delivery.
+		for (uint32_t s = 1; s < req_count; ++s) {
+			const uint32_t key = req_slots[s];
+			uint32_t p = s;
+			while (p > 0 && req_slots[p - 1] > key) {
+				req_slots[p] = req_slots[p - 1];
+				--p;
+			}
+			req_slots[p] = key;
+		}
 		uint32_t delivered = 0;
-		for (uint32_t i = 0; i < attachment->quote.capacity.requests && delivered < attachment->scene_config.max_operations; ++i) {
-			auto &request = attachment->requests[i];
+		for (uint32_t r_i = 0; r_i < req_count && delivered < attachment->scene_config.max_operations; ++r_i) {
+			if (production_attachments[a_slot] != attachment || attachment->serial != attachment_serial || attachment->scene_active) {
+				break;
+			}
+			auto &request = attachment->requests[req_slots[r_i]];
 			auto &control = request.control;
 			if (!request.serial || request.native_prepared_executor || !control.scene_waiting || control.state != ProductionControlState::QUEUED || control.input.kind != ProductionControlKind::RECORD) {
 				continue;
@@ -1769,7 +1844,7 @@ Error Registry::production_physical_request_locked(ProductionPhysicalContextRef 
 	if (!record.occupied || record.snapshot.library_generation != attachment.library_generation || record.producer_registration_serial != attachment.producer_serial || !attachment.holder || attachment.holder->generation != attachment.library_generation || attachment.holder->handle_serial != record.producer_code_holder || request.control.state != ProductionControlState::EXECUTING || request.control.serial != frame->control || request.control.input.kind != ProductionControlKind::RECORD || native.epoch != attachment.epoch || native.object != frame->device || native.execution_thread != Thread::get_caller_id() || frame->device->render_thread_id != Thread::get_caller_id()) {
 		return ERR_INVALID_DATA;
 	}
-	if (append && (request.control.input.output_cancel || attachment.holder->pending || !record.attached || record.guard_enrollment != GuardEnrollment::QUALIFIED || attachment.closing || record.quiescing || record.close_started || request.cancelled || request.release_started || !native.live || frame->device->production_finalization_started.load(std::memory_order_acquire) || frame->append_calls >= (attachment.scene_registration ? attachment.scene_config.max_operations : SCENE_PHASE_MAX_OPERATIONS))) {
+	if (append && (request.control.input.output_cancel || attachment.holder->pending || !record.attached || record.guard_enrollment != GuardEnrollment::QUALIFIED || attachment.closing || record.quiescing || record.close_started || request.cancelled || request.release_started || !native.live || frame->device->production_finalization_started.load(std::memory_order_acquire) || frame->append_calls >= production_frame_append_limit(attachment.scene_registration, attachment.scene_config.max_operations, attachment.quote.capacity.suboperations))) {
 		return ERR_BUSY;
 	}
 	out = &request;
@@ -1887,14 +1962,19 @@ Error Registry::production_output_selection_request_locked(GDExtensionProduction
 	if (!record.producer_attachment_identity || attachment.held_device != rd || !native.session) { return ERR_INVALID_DATA; }
 	if (!attachment.opened || record.close_error != OK) { return ERR_BUSY; }
 	if (!rd || rd != RenderingDevice::get_singleton() || !rd->is_main_instance || !rd->native_immutable_is_render_thread()) { return ERR_UNAUTHORIZED; }
-	for (uint32_t i = 0; i < attachment.quote.capacity.requests; ++i) {
-		auto &target = attachment.requests[i];
-		if (target.serial != ref.handle_serial) { continue; }
-		if (target.attachment != &attachment) { return ERR_INVALID_DATA; }
-		if (target.cancelled || target.release_started) { return ERR_UNAVAILABLE; }
-		out = &target;
-		device = rd;
-		return OK;
+	uint32_t req_att_slot = UINT32_MAX;
+	uint32_t req_idx = UINT32_MAX;
+	if (production_serial_index_lookup_request(*this, ref.handle_serial, req_att_slot, req_idx) &&
+			req_att_slot < RECORD_CAPACITY && production_attachments[req_att_slot] == &attachment &&
+			attachment.requests && req_idx < attachment.quote.capacity.requests) {
+		auto &target = attachment.requests[req_idx];
+		if (target.serial == ref.handle_serial) {
+			if (target.attachment != &attachment) { return ERR_INVALID_DATA; }
+			if (target.cancelled || target.release_started) { return ERR_UNAVAILABLE; }
+			out = &target;
+			device = rd;
+			return OK;
+		}
 	}
 	return ERR_DOES_NOT_EXIST;
 }
@@ -2121,7 +2201,22 @@ bool Registry::production_metadata_engine_call_allowed(const StringName &class_n
 
 void Registry::production_metadata_pump() {
 	Lock lock(*this);
-	for (uint32_t slot = 0; slot < RECORD_CAPACITY; ++slot) {
+	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
+	if (!active_att) {
+		return;
+	}
+	uint32_t att_stack[16];
+	LocalVector<uint32_t> att_heap;
+	uint32_t *att_slots = att_stack;
+	const uint32_t att_count = active_att->size();
+	if (att_count > 16u) {
+		att_heap.resize(att_count);
+		att_slots = att_heap.ptr();
+	}
+	std::memcpy(att_slots, active_att->ptr(), sizeof(uint32_t) * att_count);
+
+	for (uint32_t a_i = 0; a_i < att_count; ++a_i) {
+		const uint32_t slot = att_slots[a_i];
 		auto *attachment = production_attachments[slot];
 		if (!attachment || !attachment->metadata_receiver || !attachment->metadata_pending || attachment->metadata_active) {
 			continue;
@@ -2159,11 +2254,8 @@ void Registry::production_metadata_pump() {
 		--record.active_callbacks;
 		++record.cleanup_reservations;
 		attachment->metadata_active = false;
-		for (uint32_t i = 0; i < attachment->quote.capacity.requests; ++i) {
-			const auto &request = attachment->requests[i];
-			if (request.serial) { // Accepted metadata/return work stays serviceable, including FIFO Busy retries.
-				attachment->metadata_pending = true;
-			}
+		if (!attachment->active_request_slots.is_empty()) { // Accepted metadata/return work stays serviceable, including FIFO Busy retries.
+			attachment->metadata_pending = true;
 		}
 	}
 }
@@ -2208,7 +2300,7 @@ Error Registry::production_prepared_record_body(ProductionRequest &request, Rend
 				}
 			}
 			if (request.next_action >= request.action_count) { return OK; }
-			const uint32_t limit = request.attachment->scene_registration ? request.attachment->scene_config.max_operations : SCENE_PHASE_MAX_OPERATIONS;
+			const uint32_t limit = production_frame_append_limit(request.attachment->scene_registration, request.attachment->scene_config.max_operations, request.attachment->quote.capacity.suboperations);
 			if (production_physical_frame->append_calls >= limit) { request.native_batch_continue = request.native_batch_enabled; return OK; }
 			if (request.segment.segment != request.acknowledged_segment && !production_native_batch_frame_locked(request)) { return OK; }
 			graph_begin = request.graph_count;

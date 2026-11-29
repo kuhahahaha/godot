@@ -215,11 +215,9 @@ Error Registry::qualification_ticket_locked(QualificationBridge *bridge, GDExten
 	if (ref.registry_instance != instance || !ref.handle_serial) {
 		return ERR_INVALID_DATA;
 	}
-	for (auto *existing : bridge->tickets) {
-		if (existing && !existing->system_scalar && existing->serial == ref.handle_serial && !existing->acknowledged) {
-			ticket = existing;
-			return OK;
-		}
+	if (auto *existing = bridge->find_ticket_by_serial_locked(ref.handle_serial); existing && !existing->system_scalar && !existing->acknowledged) {
+		ticket = existing;
+		return OK;
 	}
 	return ERR_DOES_NOT_EXIST;
 }
@@ -311,20 +309,10 @@ Error Registry::qualification_record_preflight(QualificationBridge *bridge, Rend
 					auto matches = [&](const auto *child) { return child && &child->physical == physical && !child->creating && !child->retiring && !child->acknowledged && child->serial && child->rid == dependency.get_id() && child->object_serial && child->object_serial == child->physical.serial && child->physical.rid == child->rid && child->physical.bridge == bridge->serial && child->physical.child == child->serial; };
 					bool original = false;
 					if (texture) {
-						for (auto *child : bridge->textures) {
-							if (matches(child)) {
-								original = true;
-								break;
-							}
-						}
+						original = bridge->any_texture_locked(matches);
 					}
-					if (sampler) {
-						for (auto *child : bridge->samplers) {
-							if (matches(child)) {
-								original = true;
-								break;
-							}
-						}
+					if (sampler && !original) {
+						original = bridge->any_sampler_locked(matches);
 					}
 					if (!original) {
 						return ERR_UNAUTHORIZED;
@@ -642,21 +630,19 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record(GDExtensionQuali
 		}
 		// Exact replay reads the original ticket, without re-admitting its resources
 		// against a later RD window or appending the same work again.
-		for (auto *existing : bridge->tickets) {
-			if (existing && !existing->system_scalar && existing->origin.record_generation == request->record_generation && existing->origin.request_nonce == request->request_nonce) {
-				if (existing->acknowledged) {
-					return result(ERR_DOES_NOT_EXIST, 17);
-				}
-				if (existing->prepared || memcmp(&existing->origin, request, sizeof(*request))) {
-					return result(ERR_INVALID_DATA, 16);
-				}
-				if (existing->recording) {
-					return result(ERR_BUSY, 19);
-				}
-				*out = { instance, existing->serial };
-				*report = existing->report;
-				return result(OK);
+		if (auto *existing = bridge->find_ticket_by_origin_locked(false, request->record_generation, request->request_nonce)) {
+			if (existing->acknowledged) {
+				return result(ERR_DOES_NOT_EXIST, 17);
 			}
+			if (existing->prepared || memcmp(&existing->origin, request, sizeof(*request))) {
+				return result(ERR_INVALID_DATA, 16);
+			}
+			if (existing->recording) {
+				return result(ERR_BUSY, 19);
+			}
+			*out = { instance, existing->serial };
+			*report = existing->report;
+			return result(OK);
 		}
 		if (!rd->_thread_safe_.try_lock()) {
 			return result(ERR_BUSY, 19);
@@ -667,9 +653,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record(GDExtensionQuali
 			return result(error, error == ERR_UNAVAILABLE ? 18 : (error == ERR_PARAMETER_RANGE_ERROR || error == ERR_BUSY) ? 19
 																														  : 2);
 		}
-		uint32_t slot = 0;
-		for (; slot < QualificationBridge::TICKET_CAPACITY && bridge->tickets[slot]; ++slot) {
-		}
+		const uint32_t slot = bridge->allocate_ticket_slot_locked();
 		const uint32_t refs_needed = bridge->cleanup_refs_reserved ? 1 : 3;
 		if (slot == QualificationBridge::TICKET_CAPACITY || private_limit < refs_needed || records[bridge->library].private_refs > private_limit - refs_needed || !qualification_serial_capacity(2)) {
 			return result(ERR_PARAMETER_RANGE_ERROR, 19);
@@ -964,11 +948,8 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_release(GDExtensionQual
 		if (ticket_ref.registry_instance != instance || !ticket_ref.handle_serial) {
 			return result(ERR_INVALID_DATA, 17);
 		}
-		for (auto *candidate : bridge->tickets) {
-			if (candidate && candidate->system_scalar && candidate->serial == ticket_ref.handle_serial && !candidate->acknowledged) {
-				ticket = candidate;
-				break;
-			}
+		if (auto *candidate = bridge->find_ticket_by_serial_locked(ticket_ref.handle_serial); candidate && candidate->system_scalar && !candidate->acknowledged) {
+			ticket = candidate;
 		}
 		if (!ticket) {
 			return result(ERR_DOES_NOT_EXIST, 17);
@@ -1010,66 +991,23 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_release(GDExtensionQual
 			if (!cell || forward_count(cell) != 1) {
 				return false;
 			}
-			bool original = false;
-			for (auto *child : bridge->storage) {
-				if (child && &child->physical == cell) {
-					original = true;
-				}
-			}
-			for (auto *child : bridge->textures) {
-				if (child && &child->physical == cell) {
-					original = true;
-				}
-			}
-			for (auto *child : bridge->samplers) {
-				if (child && &child->physical == cell) {
-					original = true;
-				}
-			}
-			if (p_system_scalar && &ticket->system_set_physical == cell) {
-				original = true;
-			}
-			for (auto *child : bridge->sets) {
-				if (child && &child->physical == cell) {
-					original = true;
-				}
-			}
-			for (auto *child : bridge->units) {
-				if (child && (&child->shader == cell || &child->pipeline == cell || (child->raster && &child->raster->framebuffer == cell))) {
-					original = true;
-				}
-			}
+			const bool original = (p_system_scalar && &ticket->system_set_physical == cell) ||
+					bridge->any_storage_locked([&](const QualificationBridge::Storage *child) { return &child->physical == cell; }) ||
+					bridge->any_texture_locked([&](const QualificationBridge::Texture *child) { return &child->physical == cell; }) ||
+					bridge->any_sampler_locked([&](const QualificationBridge::Sampler *child) { return &child->physical == cell; }) ||
+					bridge->any_set_locked([&](const QualificationBridge::UniformSet *child) { return &child->physical == cell; }) ||
+					bridge->any_unit_locked([&](const QualificationBridge::NativeUnit *child) { return &child->shader == cell || &child->pipeline == cell || (child->raster && &child->raster->framebuffer == cell); });
 			if (!original) {
 				return false;
 			}
 		}
-		for (auto *child : bridge->storage) {
-			if (child && !check_cell(&child->physical, child->serial)) {
-				return false;
-			}
-		}
-		for (auto *child : bridge->textures) {
-			if (child && !check_cell(&child->physical, child->serial)) {
-				return false;
-			}
-		}
-		for (auto *child : bridge->samplers) {
-			if (child && !check_cell(&child->physical, child->serial)) {
-				return false;
-			}
-		}
-		if (p_system_scalar && !check_cell(&ticket->system_set_physical, ticket->serial)) {
+		if (bridge->any_storage_locked([&](QualificationBridge::Storage *child) { return !check_cell(&child->physical, child->serial); }) ||
+				bridge->any_texture_locked([&](QualificationBridge::Texture *child) { return !check_cell(&child->physical, child->serial); }) ||
+				bridge->any_sampler_locked([&](QualificationBridge::Sampler *child) { return !check_cell(&child->physical, child->serial); }) ||
+				(p_system_scalar && !check_cell(&ticket->system_set_physical, ticket->serial)) ||
+				bridge->any_set_locked([&](QualificationBridge::UniformSet *child) { return !check_cell(&child->physical, child->serial); }) ||
+				bridge->any_unit_locked([&](QualificationBridge::NativeUnit *child) { return !check_cell(&child->shader, child->serial) || !check_cell(&child->pipeline, child->serial) || (child->raster && !check_cell(&child->raster->framebuffer, child->serial)); })) {
 			return false;
-		}
-		for (auto *child : bridge->sets) {
-			if (child && !check_cell(&child->physical, child->serial)) {
-				return false;
-			}
-		}
-		for (auto *child : bridge->units) {
-			if (child && (!check_cell(&child->shader, child->serial) || !check_cell(&child->pipeline, child->serial) || (child->raster && !check_cell(&child->raster->framebuffer, child->serial)))) {
-				return false;
-			}
 		}
 		return true;
 	};
@@ -1167,23 +1105,21 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_prepare_uploads(GDExten
 			return result(ERR_PARAMETER_RANGE_ERROR, 19);
 		}
 	}
-	for (auto *ticket : bridge->tickets) {
-		if (ticket && ticket->origin.record_generation == request->record_generation && ticket->origin.request_nonce == request->request_nonce) {
-			if (ticket->acknowledged) {
-				return result(ERR_DOES_NOT_EXIST, 17);
-			}
-			if (!ticket->prepared || ticket->multi_readback != p_multi_readback || memcmp(&ticket->preparation, request, sizeof(*request))) {
+	if (auto *ticket = bridge->find_ticket_by_origin_locked(false, request->record_generation, request->request_nonce)) {
+		if (ticket->acknowledged) {
+			return result(ERR_DOES_NOT_EXIST, 17);
+		}
+		if (!ticket->prepared || ticket->multi_readback != p_multi_readback || memcmp(&ticket->preparation, request, sizeof(*request))) {
+			return result(ERR_INVALID_DATA, 16);
+		}
+		for (uint32_t i = 0; i < plan_count; ++i) {
+			if (memcmp(&ticket->uploads[i].plan, &plans[indices[i]], sizeof(*plans))) {
 				return result(ERR_INVALID_DATA, 16);
 			}
-			for (uint32_t i = 0; i < plan_count; ++i) {
-				if (memcmp(&ticket->uploads[i].plan, &plans[indices[i]], sizeof(*plans))) {
-					return result(ERR_INVALID_DATA, 16);
-				}
-			}
-			*out = { instance, ticket->serial };
-			*report = ticket->report;
-			return result(OK);
 		}
+		*out = { instance, ticket->serial };
+		*report = ticket->report;
+		return result(OK);
 	}
 	if (!rd->_thread_safe_.try_lock()) {
 		return result(ERR_BUSY, 19);
@@ -1208,9 +1144,7 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_prepare_uploads(GDExten
 	if (error != OK) {
 		return result(error, error == ERR_UNAVAILABLE ? 18 : 19);
 	}
-	uint32_t slot = 0;
-	for (; slot < QualificationBridge::TICKET_CAPACITY && bridge->tickets[slot]; ++slot) {
-	}
+	const uint32_t slot = bridge->allocate_ticket_slot_locked();
 	const uint32_t refs_needed = bridge->cleanup_refs_reserved ? 1 : 3;
 	if (slot == QualificationBridge::TICKET_CAPACITY || private_limit < refs_needed || records[bridge->library].private_refs > private_limit - refs_needed || !qualification_serial_capacity(p_multi_readback ? 7 : 2)) {
 		return result(ERR_PARAMETER_RANGE_ERROR, 19);
@@ -1283,13 +1217,8 @@ Error Registry::qualification_upload_destination(QualificationBridge *bridge, Re
 		if (plan.e05_backing.registry_instance != instance || !plan.e05_backing.handle_serial) {
 			return ERR_INVALID_DATA;
 		}
-		bool found = false;
-		for (auto *child : bridge->storage) {
-			if (child && child->serial == plan.e05_backing.handle_serial && !child->acknowledged && !child->retiring && child->backing.rid == plan.rid && child->backing.backing_serial == plan.backing_serial && buffer->qualification_return == &child->physical) {
-				found = true;
-				break;
-			}
-		}
+		auto *child = bridge->find_storage_by_serial_locked(plan.e05_backing.handle_serial);
+		const bool found = child && !child->acknowledged && !child->retiring && child->backing.rid == plan.rid && child->backing.backing_serial == plan.backing_serial && buffer->qualification_return == &child->physical;
 		if (!found) {
 			return ERR_UNAUTHORIZED;
 		}
@@ -1674,11 +1603,8 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record_prepared_common(
 			if (!operation || !depth_draws || !depth_push || ticket->depth_bound || !valid_abi(depth->depth.abi) || depth->depth.raster.registry_instance != instance || !depth->depth.raster.handle_serial || depth->depth.target.registry_instance != instance || !depth->depth.target.handle_serial) {
 				return result(ERR_INVALID_DATA, 16);
 			}
-			for (auto *unit : bridge->units) {
-				if (unit && unit->serial == depth->depth.raster.handle_serial && unit->raster) {
-					depth_raster = unit;
-					break;
-				}
+			if (auto *unit = bridge->find_unit_by_serial_locked(depth->depth.raster.handle_serial); unit && unit->raster) {
+				depth_raster = unit;
 			}
 			if (!depth_raster || depth_raster->creating || depth_raster->retiring || depth_raster->acknowledged || depth_raster->maintenance_error != OK) {
 				return result(ERR_UNAUTHORIZED, 16);
@@ -1815,13 +1741,8 @@ GDExtensionDeviceSessionResultV1 Registry::qualification_record_prepared_common(
 				return result(ERR_UNAUTHORIZED, 16);
 			}
 			if (buffer->qualification_return) {
-				bool original = false;
-				for (auto *child : bridge->storage) {
-					if (child && &child->physical == buffer->qualification_return && original_plan->e05_backing.registry_instance == instance && original_plan->e05_backing.handle_serial == child->serial && !child->creating && !child->retiring && !child->acknowledged && child->origin.allocation_generation == range.source_allocation_generation && child->backing.rid == range.readback_buffer && child->backing.backing_serial == range.observed_backing_serial && child->physical.bridge == bridge->serial && !child->physical.use_closed.load()) {
-						original = true;
-						break;
-					}
-				}
+				auto *child = original_plan->e05_backing.registry_instance == instance ? bridge->find_storage_by_serial_locked(original_plan->e05_backing.handle_serial) : nullptr;
+				const bool original = child && &child->physical == buffer->qualification_return && !child->creating && !child->retiring && !child->acknowledged && child->origin.allocation_generation == range.source_allocation_generation && child->backing.rid == range.readback_buffer && child->backing.backing_serial == range.observed_backing_serial && child->physical.bridge == bridge->serial && !child->physical.use_closed.load();
 				if (!original) {
 					return result(ERR_UNAUTHORIZED, 16);
 				}

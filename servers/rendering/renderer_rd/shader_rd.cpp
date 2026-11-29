@@ -39,10 +39,9 @@
 #include "core/version.h"
 #include "servers/rendering/shader_include_db.h"
 
-#if defined(__APPLE__)
-#include <malloc/malloc.h>
-#endif
 #if defined(MACOS_ENABLED)
+#include <malloc/malloc.h>
+
 #include <atomic>
 #endif
 
@@ -831,9 +830,6 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 		p_version->variants.clear();
 		p_version->variant_data.clear();
 		p_version->variant_compiled.clear();
-#if defined(__APPLE__)
-		malloc_zone_pressure_relief(nullptr, 0);
-#endif
 		return;
 	}
 #if ENABLE_SHADER_CACHE
@@ -850,9 +846,6 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	}
 
 	p_version->valid = true;
-#if defined(__APPLE__)
-	malloc_zone_pressure_relief(nullptr, 0);
-#endif
 }
 
 void ShaderRD::_compile_ensure_finished(Version *p_version) {
@@ -1162,7 +1155,7 @@ bool ShaderRD::shader_cache_cleanup_on_start = false;
 ShaderRD::ShaderRD() {
 	// Do not feel forced to use this, in most cases it makes little to no difference.
 	bool use_32_threads = false;
-	if (RD::get_singleton()->get_device_vendor_name() == "NVIDIA") {
+	if (RD::get_singleton() && RD::get_singleton()->get_device_vendor_name() == "NVIDIA") {
 		use_32_threads = true;
 	}
 	String base_compute_define_text;

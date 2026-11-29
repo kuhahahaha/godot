@@ -47,6 +47,28 @@ typedef struct {
 	float previous_host_affine[12];
 } GDExtensionFastRefreshBeginInputV1;
 
+typedef enum {
+	GDEXTENSION_FAST_REFRESH_VIEW_SELECT_LEGACY_ANY = 0,
+	GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_ID = 1,
+	GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEWPORT_RID = 2,
+	GDEXTENSION_FAST_REFRESH_VIEW_SELECT_VIEW_INDEX = 3,
+} GDExtensionFastRefreshViewSelectModeV2;
+
+typedef struct {
+	uint32_t abi_version;
+	uint32_t struct_size;
+	uint32_t view_selector_mode;
+	uint32_t target_view_index;
+	uint64_t particles_rid;
+	uint64_t next_present_seq;
+	uint32_t has_host_affine;
+	uint32_t flags;
+	float current_host_affine[12];
+	float previous_host_affine[12];
+	uint64_t target_view_id;
+	uint64_t target_viewport_rid;
+} GDExtensionFastRefreshBeginInputV2;
+
 typedef struct {
 	uint32_t abi_version;
 	uint32_t struct_size;
@@ -91,9 +113,11 @@ enum {
 
 namespace GDExtensionDeviceExit {
 int32_t ange_external_output_begin_fast_refresh_v1(const GDExtensionFastRefreshBeginInputV1 *p_input, GDExtensionFastRefreshTargetsV1 *p_out_targets);
+int32_t ange_external_output_begin_fast_refresh_v2(const GDExtensionFastRefreshBeginInputV2 *p_input, GDExtensionFastRefreshTargetsV1 *p_out_targets);
 int32_t ange_external_output_end_fast_refresh_v1(const GDExtensionFastRefreshEndInputV1 *p_input);
 int32_t ange_external_output_release_fast_refresh_v1(uint64_t p_particles_rid, uint32_t p_slot_index);
 int32_t ange_external_output_begin_fast_refresh_batch_v1(uint32_t p_count, const GDExtensionFastRefreshBeginInputV1 *p_inputs, GDExtensionFastRefreshTargetsV1 *p_out_targets);
+int32_t ange_external_output_begin_fast_refresh_batch_v2(uint32_t p_count, const GDExtensionFastRefreshBeginInputV2 *p_inputs, GDExtensionFastRefreshTargetsV1 *p_out_targets);
 int32_t ange_external_output_end_fast_refresh_batch_v1(uint32_t p_count, const GDExtensionFastRefreshEndInputV1 *p_inputs, uint32_t p_flags, int32_t *p_out_errors);
 GDExtensionDeviceSessionResultV1 device_session_output_selection_facts_v2(GDExtensionProductionAttachmentRefV1, GDExtensionOutputMetadataSelectionRefV2, const GDExtensionOutputSelectionFactsInputV2 *, GDExtensionOutputSelectionFactsV2 *);
 GDExtensionDeviceSessionResultV1 device_session_output_metadata_selection_query_v2(const GDExtensionOutputMetadataSelectionQueryV2*, GDExtensionOutputMetadataSelectionRequirementsV2*);
