@@ -3491,7 +3491,7 @@ Error RenderingDevice::_production_get_or_create_record_ring_scratch_buffers(RID
 	RID payload_buffer;
 	const Error payload_err = _production_get_or_create_zero_scratch_buffer(
 			production_record_ring_payload_scratch_buffer,
-			GDExtensionDeviceExit::RECORD_RING_PAYLOAD_BYTES,
+			GDExtensionDeviceExit::RECORD_RING_PAYLOAD_MAX_BYTES,
 			payload_buffer);
 	if (payload_err != OK) {
 		return payload_err;

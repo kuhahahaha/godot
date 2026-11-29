@@ -39,9 +39,24 @@
 #endif
 
 #ifdef __APPLE__
+#include <mach/kern_return.h>
 #include <malloc/malloc.h>
 
 #include <atomic>
+
+static inline void _apple_malloc_pressure_relief_all_zones() {
+	vm_address_t *zones = nullptr;
+	unsigned int zone_count = 0;
+	if (::malloc_get_all_zones(TASK_NULL, nullptr, &zones, &zone_count) == KERN_SUCCESS && zones != nullptr) {
+		for (unsigned int i = 0; i < zone_count; ++i) {
+			if (zones[i] != 0) {
+				::malloc_zone_pressure_relief(reinterpret_cast<malloc_zone_t *>(zones[i]), 0);
+			}
+		}
+	} else {
+		::malloc_zone_pressure_relief(nullptr, 0);
+	}
+}
 #endif
 
 GODOT_GCC_WARNING_PUSH_AND_IGNORE("-Wshadow")
@@ -56,12 +71,12 @@ GODOT_GCC_WARNING_POP
 Vector<uint8_t> compile_glslang_shader(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source_code, RenderingDeviceCommons::ShaderLanguageVersion p_language_version, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, String *r_error) {
 #ifdef __APPLE__
 	// BUG-230: Declared before local_pool so AST/symbol pages are freed first, then
-	// macOS libmalloc magazines are periodically relieved during bulk cold compiles.
+	// all macOS libmalloc zones are periodically relieved during bulk cold compiles.
 	struct AppleGlslangReliefGuard {
 		~AppleGlslangReliefGuard() {
 			static std::atomic<uint32_t> compile_count{ 0 };
-			if (((compile_count.fetch_add(1u, std::memory_order_relaxed) + 1u) & 15u) == 0u) {
-				::malloc_zone_pressure_relief(nullptr, 0);
+			if (((compile_count.fetch_add(1u, std::memory_order_relaxed) + 1u) & 3u) == 0u) {
+				_apple_malloc_pressure_relief_all_zones();
 			}
 		}
 	} apple_glslang_relief_guard;

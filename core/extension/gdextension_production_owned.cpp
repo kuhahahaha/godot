@@ -725,12 +725,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 				}
 				// Copy the complete finite binding origin before queue publication.
 				// Native shader reflection is checked on RT before the first effect.
-				// Set 1 may combine leading scene-depth sentinel pairs (0xFFFFFFFE),
+				// Set 1 may combine leading scene-depth sentinel pairs (0xFFFFFFFE)
+				// or triples (0xFFFFFFFA: meta + depth + normal_roughness),
 				// curve/gradient LUT sentinels (0xFFFFFFFD), and/or record-ring
 				// sentinels (0xFFFFFFFC / 0xFFFFFFFB) with trailing
 				// GDEXTENSION_PRODUCTION_STORAGE_V1 SSBOs (e.g. PAR / neighbor_grid).
 				const bool special_set1 = (shader_set == 1u &&
-						(bindings[0].resource_slot == SCENE_DEPTH_SNAPSHOT_PAIR_RESOURCE_SLOT ||
+						(is_scene_depth_snapshot_resource_slot(bindings[0].resource_slot) ||
 								bindings[0].resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT ||
 								bindings[0].resource_slot == RECORD_RING_STATS_RESOURCE_SLOT ||
 								bindings[0].resource_slot == RECORD_RING_PAYLOAD_RESOURCE_SLOT));
@@ -738,16 +739,16 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 				bool curve_lut_set1 = false;
 				bool record_ring_set1 = false;
 				if (special_set1) {
-					uint32_t sd_pair_count = 0;
-					while (sd_pair_count < count && bindings[sd_pair_count].resource_slot == SCENE_DEPTH_SNAPSHOT_PAIR_RESOURCE_SLOT) {
-						++sd_pair_count;
+					uint32_t sd_entry_count = 0;
+					while (sd_entry_count < count && is_scene_depth_snapshot_resource_slot(bindings[sd_entry_count].resource_slot)) {
+						++sd_entry_count;
 					}
 					uint32_t curve_lut_count = 0;
-					while (sd_pair_count + curve_lut_count < count &&
-							bindings[sd_pair_count + curve_lut_count].resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT) {
+					while (sd_entry_count + curve_lut_count < count &&
+							bindings[sd_entry_count + curve_lut_count].resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT) {
 						++curve_lut_count;
 					}
-					const uint32_t ring_base = sd_pair_count + curve_lut_count;
+					const uint32_t ring_base = sd_entry_count + curve_lut_count;
 					uint32_t ring_entries = 0;
 					while (ring_base + ring_entries < count &&
 							(bindings[ring_base + ring_entries].resource_slot == RECORD_RING_STATS_RESOURCE_SLOT ||
@@ -758,35 +759,37 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 						return result(ERR_INVALID_DATA);
 					}
 					const uint32_t record_ring_count = ring_entries / 2u;
-					scene_depth_set1 = (sd_pair_count > 0u);
+					scene_depth_set1 = (sd_entry_count > 0u);
 					curve_lut_set1 = (curve_lut_count > 0u);
 					record_ring_set1 = (record_ring_count > 0u);
-					if (sd_pair_count > MAX_SCENE_DEPTH_SET1_PAIRS ||
+					if (sd_entry_count > MAX_SCENE_DEPTH_SET1_PAIRS ||
 							curve_lut_count > MAX_CURVE_LUT_SET1_SLOTS ||
 							record_ring_count > MAX_RECORD_RING_SET1_SLOTS ||
 							(!scene_depth_set1 && !curve_lut_set1 && !record_ring_set1)) {
 						return result(ERR_INVALID_DATA);
 					}
-					for (uint32_t i = 0; i < sd_pair_count; ++i) {
+					uint32_t sd_expanded_bindings = 0u;
+					for (uint32_t i = 0; i < sd_entry_count; ++i) {
 						const auto &binding = bindings[i];
 						float slab_m = 0.0f;
 						float jump_m = 0.0f;
-						if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != 2u * i ||
-								binding.array_element > 1u || binding.resource_slot != SCENE_DEPTH_SNAPSHOT_PAIR_RESOURCE_SLOT ||
+						if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != sd_expanded_bindings ||
+								binding.array_element > 1u || !is_scene_depth_snapshot_resource_slot(binding.resource_slot) ||
 								!decode_scene_depth_pair_params(binding.bytes, slab_m, jump_m)) {
 							return result(ERR_INVALID_DATA);
 						}
+						sd_expanded_bindings += scene_depth_snapshot_slot_binding_stride(binding.resource_slot);
 					}
 					for (uint32_t l = 0; l < curve_lut_count; ++l) {
-						const auto &binding = bindings[sd_pair_count + l];
-						if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != 2u * sd_pair_count + l ||
+						const auto &binding = bindings[sd_entry_count + l];
+						if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != sd_expanded_bindings + l ||
 								binding.array_element != 0u || binding.resource_slot != CURVE_LUT_READONLY_RESOURCE_SLOT ||
 								binding.offset != l || binding.bytes != CURVE_LUT_READONLY_BYTES) {
 							return result(ERR_INVALID_DATA);
 						}
 					}
 					for (uint32_t r = 0; r < record_ring_count; ++r) {
-						const uint32_t stats_binding_idx = 2u * sd_pair_count + curve_lut_count + 2u * r;
+						const uint32_t stats_binding_idx = sd_expanded_bindings + curve_lut_count + 2u * r;
 						const uint32_t payload_binding_idx = stats_binding_idx + 1u;
 						const auto &stats_binding = bindings[ring_base + 2u * r];
 						const auto &payload_binding = bindings[ring_base + 2u * r + 1u];
@@ -795,20 +798,20 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 								stats_binding.offset != r || stats_binding.bytes != RECORD_RING_STATS_BYTES ||
 								!production_dto_valid(payload_binding) || payload_binding.set != 1u || payload_binding.binding != payload_binding_idx ||
 								payload_binding.array_element != 0u || payload_binding.resource_slot != RECORD_RING_PAYLOAD_RESOURCE_SLOT ||
-								payload_binding.offset != r || payload_binding.bytes != RECORD_RING_PAYLOAD_BYTES) {
+								payload_binding.offset != r || !is_valid_record_ring_payload_bytes(payload_binding.bytes)) {
 							return result(ERR_INVALID_DATA);
 						}
 					}
-					const uint32_t trailing_start = sd_pair_count + curve_lut_count + 2u * record_ring_count;
+					const uint32_t trailing_start = sd_entry_count + curve_lut_count + 2u * record_ring_count;
 					for (uint32_t i = trailing_start; i < count; ++i) {
 						const auto &binding = bindings[i];
 						if (!production_dto_valid(binding) || binding.set != 1u || binding.array_element || binding.offset ||
-								binding.resource_slot == SCENE_DEPTH_SNAPSHOT_PAIR_RESOURCE_SLOT ||
+								is_scene_depth_snapshot_resource_slot(binding.resource_slot) ||
 								binding.resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT ||
 								binding.resource_slot == RECORD_RING_STATS_RESOURCE_SLOT ||
 								binding.resource_slot == RECORD_RING_PAYLOAD_RESOURCE_SLOT ||
 								binding.resource_slot >= request->resource_count ||
-								binding.binding < 2u * sd_pair_count + curve_lut_count + 2u * record_ring_count ||
+								binding.binding < sd_expanded_bindings + curve_lut_count + 2u * record_ring_count ||
 								(i > trailing_start && bindings[i - 1].binding >= binding.binding)) {
 							return result(ERR_INVALID_DATA);
 						}
@@ -1275,17 +1278,17 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 		const auto &unit = request.resources[slot.imported_unit_slot];
 		const auto *shader = rd.shader_owner.get_or_null(unit.secondary);
 		if (slot.scene_depth_set1 || slot.curve_lut_set1 || slot.record_ring_set1) {
-			uint32_t pair_count = 0;
-			while (pair_count < slot.binding_count &&
-					request.uses[slot.first_binding + pair_count].binding.resource_slot == SCENE_DEPTH_SNAPSHOT_PAIR_RESOURCE_SLOT) {
-				++pair_count;
+			uint32_t sd_entry_count = 0;
+			while (sd_entry_count < slot.binding_count &&
+					is_scene_depth_snapshot_resource_slot(request.uses[slot.first_binding + sd_entry_count].binding.resource_slot)) {
+				++sd_entry_count;
 			}
 			uint32_t curve_lut_count = 0;
-			while (pair_count + curve_lut_count < slot.binding_count &&
-					request.uses[slot.first_binding + pair_count + curve_lut_count].binding.resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT) {
+			while (sd_entry_count + curve_lut_count < slot.binding_count &&
+					request.uses[slot.first_binding + sd_entry_count + curve_lut_count].binding.resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT) {
 				++curve_lut_count;
 			}
-			const uint32_t ring_base = pair_count + curve_lut_count;
+			const uint32_t ring_base = sd_entry_count + curve_lut_count;
 			uint32_t ring_entries = 0;
 			while (ring_base + ring_entries < slot.binding_count &&
 					(request.uses[slot.first_binding + ring_base + ring_entries].binding.resource_slot == RECORD_RING_STATS_RESOURCE_SLOT ||
@@ -1296,60 +1299,75 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 				return finish(ERR_INVALID_DATA);
 			}
 			const uint32_t record_ring_count = ring_entries / 2u;
-			const uint32_t prefix_count = pair_count + curve_lut_count + 2u * record_ring_count;
+			const uint32_t prefix_count = sd_entry_count + curve_lut_count + 2u * record_ring_count;
 			const uint32_t storage_count = slot.binding_count - prefix_count;
 			if (!unit.imported || unit.use_count != 2 || !shader || slot.shader_set != 1u ||
-					(slot.scene_depth_set1 ? (pair_count < 1u || pair_count > MAX_SCENE_DEPTH_SET1_PAIRS) : (pair_count != 0u)) ||
+					(slot.scene_depth_set1 ? (sd_entry_count < 1u || sd_entry_count > MAX_SCENE_DEPTH_SET1_PAIRS) : (sd_entry_count != 0u)) ||
 					(slot.curve_lut_set1 ? (curve_lut_count < 1u || curve_lut_count > MAX_CURVE_LUT_SET1_SLOTS) : (curve_lut_count != 0u)) ||
 					(slot.record_ring_set1 ? (record_ring_count < 1u || record_ring_count > MAX_RECORD_RING_SET1_SLOTS) : (record_ring_count != 0u)) ||
-					uint32_t(shader->uniform_sets.size()) <= 1u ||
-					uint32_t(shader->uniform_sets[1].size()) != 2u * pair_count + curve_lut_count + 2u * record_ring_count + storage_count) {
+					uint32_t(shader->uniform_sets.size()) <= 1u) {
 				return finish(ERR_INVALID_DATA);
 			}
-			struct SceneDepthPairSpec {
+			struct SceneDepthEntrySpec {
 				uint64_t viewport_rid = 0ull;
 				float slab_m = 0.50f;
 				float jump_m = 0.50f;
+				uint32_t base_binding = 0u;
+				bool want_normal = false;
 			};
-			SceneDepthPairSpec specs[MAX_SCENE_DEPTH_SET1_PAIRS];
-			for (uint32_t d = 0; d < pair_count; ++d) {
+			SceneDepthEntrySpec specs[MAX_SCENE_DEPTH_SET1_PAIRS];
+			uint32_t sd_expanded_bindings = 0u;
+			for (uint32_t d = 0; d < sd_entry_count; ++d) {
 				const auto &binding = request.uses[slot.first_binding + d].binding;
-				if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != 2u * d ||
-						binding.array_element > 1u || binding.resource_slot != SCENE_DEPTH_SNAPSHOT_PAIR_RESOURCE_SLOT ||
+				const bool want_normal = (binding.resource_slot == SCENE_DEPTH_SNAPSHOT_TRIPLE_RESOURCE_SLOT);
+				if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != sd_expanded_bindings ||
+						binding.array_element > 1u || !is_scene_depth_snapshot_resource_slot(binding.resource_slot) ||
 						!decode_scene_depth_pair_params(binding.bytes, specs[d].slab_m, specs[d].jump_m)) {
 					return finish(ERR_INVALID_DATA);
 				}
 				specs[d].viewport_rid = binding.offset;
+				specs[d].base_binding = sd_expanded_bindings;
+				specs[d].want_normal = want_normal;
 				uint32_t meta_matches = 0;
 				uint32_t tex_matches = 0;
+				uint32_t normal_matches = 0;
 				for (const auto &uniform : shader->uniform_sets[1]) {
-					if (uniform.binding == 2u * d + 0u) {
+					if (uniform.binding == sd_expanded_bindings + 0u) {
 						if (uniform.type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER || uniform.writable ||
 								(uniform.length > 0 && uint32_t(uniform.length) != sizeof(RendererRD::SceneDepthSnapshotMeta256))) {
 							return finish(ERR_INVALID_DATA);
 						}
 						++meta_matches;
-					} else if (uniform.binding == 2u * d + 1u) {
+					} else if (uniform.binding == sd_expanded_bindings + 1u) {
 						if (uniform.type != RenderingDevice::UNIFORM_TYPE_TEXTURE || uniform.writable || uniform.length != 1) {
 							return finish(ERR_INVALID_DATA);
 						}
 						++tex_matches;
+					} else if (want_normal && uniform.binding == sd_expanded_bindings + 2u) {
+						if (uniform.type != RenderingDevice::UNIFORM_TYPE_TEXTURE || uniform.writable || uniform.length != 1) {
+							return finish(ERR_INVALID_DATA);
+						}
+						++normal_matches;
 					}
 				}
-				if (meta_matches != 1u || tex_matches != 1u) {
+				if (meta_matches != 1u || tex_matches != 1u || (want_normal && normal_matches != 1u)) {
 					return finish(ERR_INVALID_DATA);
 				}
+				sd_expanded_bindings += want_normal ? 3u : 2u;
+			}
+			if (uint32_t(shader->uniform_sets[1].size()) != sd_expanded_bindings + curve_lut_count + 2u * record_ring_count + storage_count) {
+				return finish(ERR_INVALID_DATA);
 			}
 			for (uint32_t l = 0; l < curve_lut_count; ++l) {
-				const auto &binding = request.uses[slot.first_binding + pair_count + l].binding;
-				if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != 2u * pair_count + l ||
+				const auto &binding = request.uses[slot.first_binding + sd_entry_count + l].binding;
+				if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != sd_expanded_bindings + l ||
 						binding.array_element != 0u || binding.resource_slot != CURVE_LUT_READONLY_RESOURCE_SLOT ||
 						binding.offset != l || binding.bytes != CURVE_LUT_READONLY_BYTES) {
 					return finish(ERR_INVALID_DATA);
 				}
 				uint32_t lut_matches = 0;
 				for (const auto &uniform : shader->uniform_sets[1]) {
-					if (uniform.binding == 2u * pair_count + l) {
+					if (uniform.binding == sd_expanded_bindings + l) {
 						if (uniform.type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER || uniform.writable ||
 								(uniform.length > 0 && uint32_t(uniform.length) != CURVE_LUT_READONLY_BYTES)) {
 							return finish(ERR_INVALID_DATA);
@@ -1362,7 +1380,7 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 				}
 			}
 			for (uint32_t r = 0; r < record_ring_count; ++r) {
-				const uint32_t stats_binding_idx = 2u * pair_count + curve_lut_count + 2u * r;
+				const uint32_t stats_binding_idx = sd_expanded_bindings + curve_lut_count + 2u * r;
 				const uint32_t payload_binding_idx = stats_binding_idx + 1u;
 				const auto &stats_binding = request.uses[slot.first_binding + ring_base + 2u * r].binding;
 				const auto &payload_binding = request.uses[slot.first_binding + ring_base + 2u * r + 1u].binding;
@@ -1371,7 +1389,7 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 						stats_binding.offset != r || stats_binding.bytes != RECORD_RING_STATS_BYTES ||
 						!production_dto_valid(payload_binding) || payload_binding.set != 1u || payload_binding.binding != payload_binding_idx ||
 						payload_binding.array_element != 0u || payload_binding.resource_slot != RECORD_RING_PAYLOAD_RESOURCE_SLOT ||
-						payload_binding.offset != r || payload_binding.bytes != RECORD_RING_PAYLOAD_BYTES) {
+						payload_binding.offset != r || !is_valid_record_ring_payload_bytes(payload_binding.bytes)) {
 					return finish(ERR_INVALID_DATA);
 				}
 				uint32_t stats_matches = 0;
@@ -1387,7 +1405,7 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 					} else if (uniform.binding == payload_binding_idx) {
 						if (uniform.type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER ||
 								uniform.length < 0 ||
-								(uniform.length > 0 && uint32_t(uniform.length) != RECORD_RING_PAYLOAD_BYTES)) {
+								(uniform.length > 0 && uint32_t(uniform.length) != uint32_t(payload_binding.bytes))) {
 							return finish(ERR_INVALID_DATA);
 						}
 						++payload_matches;
@@ -1405,12 +1423,12 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 			for (uint32_t s = 0; s < storage_count; ++s) {
 				const auto &binding = request.uses[slot.first_binding + prefix_count + s].binding;
 				if (!production_dto_valid(binding) || binding.set != 1u || binding.array_element || binding.offset ||
-						binding.resource_slot == SCENE_DEPTH_SNAPSHOT_PAIR_RESOURCE_SLOT ||
+						is_scene_depth_snapshot_resource_slot(binding.resource_slot) ||
 						binding.resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT ||
 						binding.resource_slot == RECORD_RING_STATS_RESOURCE_SLOT ||
 						binding.resource_slot == RECORD_RING_PAYLOAD_RESOURCE_SLOT ||
 						binding.resource_slot >= request.resource_count ||
-						binding.binding < 2u * pair_count + curve_lut_count + 2u * record_ring_count ||
+						binding.binding < sd_expanded_bindings + curve_lut_count + 2u * record_ring_count ||
 						(s > 0 && request.uses[slot.first_binding + prefix_count + s - 1].binding.binding >= binding.binding)) {
 					return finish(ERR_INVALID_DATA);
 				}
@@ -1441,26 +1459,29 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 			const RID unit_shader_rid = unit.secondary;
 
 			Ref<RendererRD::ParticlesCollisionSceneRD::DepthReadLease> acquired_leases[MAX_SCENE_DEPTH_SET1_PAIRS];
+			RID acquired_normal_textures[MAX_SCENE_DEPTH_SET1_PAIRS];
 			Error acq_err = OK;
 			production_native_effect_enter_locked(request);
 			++request.capture_inflight;
 			rd._thread_safe_.unlock();
 			unlock_mutex_for_call();
 			{
-				RendererRD::ParticlesCollisionSceneRD *collision_scene = pair_count > 0u ? RendererRD::ParticlesCollisionSceneRD::get_for_device(&rd) : nullptr;
-				if (pair_count > 0u && (!collision_scene || !collision_scene->is_initialized())) {
+				RendererRD::ParticlesCollisionSceneRD *collision_scene = sd_entry_count > 0u ? RendererRD::ParticlesCollisionSceneRD::get_for_device(&rd) : nullptr;
+				if (sd_entry_count > 0u && (!collision_scene || !collision_scene->is_initialized())) {
 					acq_err = ERR_UNAVAILABLE;
 				} else {
 					LocalVector<RenderingDevice::Uniform> uniforms;
-					uniforms.resize(2u * pair_count + curve_lut_count + 2u * record_ring_count + storage_count);
-					for (uint32_t d = 0; d < pair_count; ++d) {
+					uniforms.resize(sd_expanded_bindings + curve_lut_count + 2u * record_ring_count + storage_count);
+					for (uint32_t d = 0; d < sd_entry_count; ++d) {
 						GDExtensionSceneOpaque32V1 sample_token = {};
 						acq_err = collision_scene->acquire_depth_snapshot_read_lease(
 								RID::from_uint64(specs[d].viewport_rid),
 								specs[d].slab_m,
 								specs[d].jump_m,
 								acquired_leases[d],
-								sample_token);
+								sample_token,
+								nullptr,
+								specs[d].want_normal);
 						if (acq_err != OK || acquired_leases[d].is_null()) {
 							if (acq_err == OK) {
 								acq_err = ERR_CANT_CREATE;
@@ -1472,12 +1493,24 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 							acq_err = ERR_CANT_CREATE;
 							break;
 						}
-						uniforms[2u * d + 0u].uniform_type = RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER;
-						uniforms[2u * d + 0u].binding = 2u * d + 0u;
-						uniforms[2u * d + 0u].append_id(gen->meta_buffer);
-						uniforms[2u * d + 1u].uniform_type = RenderingDevice::UNIFORM_TYPE_TEXTURE;
-						uniforms[2u * d + 1u].binding = 2u * d + 1u;
-						uniforms[2u * d + 1u].append_id(gen->depth_texture);
+						const uint32_t base = specs[d].base_binding;
+						uniforms[base + 0u].uniform_type = RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER;
+						uniforms[base + 0u].binding = base + 0u;
+						uniforms[base + 0u].append_id(gen->meta_buffer);
+						uniforms[base + 1u].uniform_type = RenderingDevice::UNIFORM_TYPE_TEXTURE;
+						uniforms[base + 1u].binding = base + 1u;
+						uniforms[base + 1u].append_id(gen->depth_texture);
+						if (specs[d].want_normal) {
+							const RID normal_tex = collision_scene->get_depth_snapshot_normal_texture(gen);
+							if (normal_tex.is_null()) {
+								acq_err = ERR_CANT_CREATE;
+								break;
+							}
+							acquired_normal_textures[d] = normal_tex;
+							uniforms[base + 2u].uniform_type = RenderingDevice::UNIFORM_TYPE_TEXTURE;
+							uniforms[base + 2u].binding = base + 2u;
+							uniforms[base + 2u].append_id(normal_tex);
+						}
 					}
 					RID curve_lut_zero_buffer;
 					if (acq_err == OK && curve_lut_count > 0u) {
@@ -1496,12 +1529,12 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 					}
 					if (acq_err == OK) {
 						for (uint32_t l = 0; l < curve_lut_count; ++l) {
-							uniforms[2u * pair_count + l].uniform_type = RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER;
-							uniforms[2u * pair_count + l].binding = 2u * pair_count + l;
-							uniforms[2u * pair_count + l].append_id(curve_lut_zero_buffer);
+							uniforms[sd_expanded_bindings + l].uniform_type = RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER;
+							uniforms[sd_expanded_bindings + l].binding = sd_expanded_bindings + l;
+							uniforms[sd_expanded_bindings + l].append_id(curve_lut_zero_buffer);
 						}
 						for (uint32_t r = 0; r < record_ring_count; ++r) {
-							const uint32_t stats_idx = 2u * pair_count + curve_lut_count + 2u * r;
+							const uint32_t stats_idx = sd_expanded_bindings + curve_lut_count + 2u * r;
 							const uint32_t payload_idx = stats_idx + 1u;
 							uniforms[stats_idx].uniform_type = RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER;
 							uniforms[stats_idx].binding = stats_idx;
@@ -1511,7 +1544,7 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 							uniforms[payload_idx].append_id(ring_payload_buffer);
 						}
 						for (uint32_t s = 0; s < storage_count; ++s) {
-							uniforms[2u * pair_count + curve_lut_count + 2u * record_ring_count + s] = trailing_uniforms[s];
+							uniforms[sd_expanded_bindings + curve_lut_count + 2u * record_ring_count + s] = trailing_uniforms[s];
 						}
 						rid = rd._uniform_set_create_qualification(uniforms, unit_shader_rid, 1u, false, &slot.owned_physical, &dependencies, nullptr, &request);
 						if (rid.is_null()) {
@@ -1519,7 +1552,7 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 						}
 					}
 					if (acq_err != OK && collision_scene) {
-						for (uint32_t d = 0; d < pair_count; ++d) {
+						for (uint32_t d = 0; d < sd_entry_count; ++d) {
 							if (acquired_leases[d].is_valid()) {
 								(void)collision_scene->release_depth_snapshot_read_lease(acquired_leases[d]);
 							}
@@ -1537,9 +1570,10 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 				return fail_err == ERR_BUSY ? ERR_BUSY : finish(fail_err);
 			}
 			slot.backing_serial = slot.owned_physical.serial;
-			slot.scene_depth_lease_count = pair_count;
-			for (uint32_t d = 0; d < pair_count; ++d) {
+			slot.scene_depth_lease_count = sd_entry_count;
+			for (uint32_t d = 0; d < sd_entry_count; ++d) {
 				slot.scene_depth_leases[d] = acquired_leases[d];
+				slot.scene_depth_normal_textures[d] = acquired_normal_textures[d];
 			}
 			slot.curve_lut_count = curve_lut_count;
 			slot.record_ring_count = record_ring_count;

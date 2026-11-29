@@ -145,11 +145,11 @@ protected:
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 12;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 32;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 16;
-	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 64ull * 1024ull * 1024ull;
+	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 32ull * 1024ull * 1024ull;
 	static constexpr uint64_t ARCHIVE_MAX_DISK_BYTES = ARCHIVE_MAX_BYTES_DEFAULT;
 	static constexpr uint32_t ARCHIVE_MAX_ENTRIES = 4096;
 	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 32;
-	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 16ull * 1024ull * 1024ull;
+	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 24ull * 1024ull * 1024ull;
 	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 4;
 	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 12;
 
@@ -157,6 +157,9 @@ protected:
 	std::shared_mutex archive_serialize_mutex;
 	NS::SharedPtr<MTL::BinaryArchive> archive;
 	std::atomic<bool> archive_active{ false };
+	std::atomic<bool> archive_disk_enabled{ false };
+	std::atomic<bool> archive_disk_write_disabled{ false };
+	std::atomic<bool> archive_released_after_warmup{ false };
 	std::atomic<bool> archive_tearing_down{ false };
 	uint32_t archive_count = 0;
 	uint32_t archive_added_pipelines = 0;
@@ -178,12 +181,15 @@ protected:
 
 	// Dedicated, lean, bounded compute MTL::BinaryArchive (BUG-189B / BUG-200):
 	// Accelerates warmup compute PSOs and honors PipelineCacheMode::RELEASE_AFTER_WARMUP
-	// by serializing and releasing the in-memory MTL::BinaryArchive after warmup while
-	// keeping compute_pso_cache O(k) eviction (BUG-175B) and zero exit RSS spike (BUG-155B).
+	// by serializing and releasing the in-memory MTL::BinaryArchive after warmup without
+	// lazy-reopening multi-GB archive heaps mid-gameplay, while keeping 256-entry LRU
+	// PSO caches and zero exit RSS spike (BUG-155B).
 	Mutex compute_archive_mutex;
 	std::shared_mutex compute_archive_serialize_mutex;
 	NS::SharedPtr<MTL::BinaryArchive> compute_archive;
 	std::atomic<bool> compute_archive_active{ false };
+	std::atomic<bool> compute_archive_disk_enabled{ false };
+	std::atomic<bool> compute_archive_disk_write_disabled{ false };
 	std::atomic<bool> compute_archive_released_after_warmup{ false };
 	uint32_t compute_archive_added_pipelines = 0;
 	uint32_t compute_archive_idle_frames = 0;
@@ -283,6 +289,7 @@ protected:
 		NS::SharedPtr<MTL::DepthStencilState> depth_stencil;
 		SampleCount sample_count = SampleCount1;
 		MDRenderPipeline::RasterState raster_state;
+		uint64_t last_used_tick = 0;
 	};
 
 	struct ComputePipelineCacheKey {
@@ -305,11 +312,14 @@ protected:
 
 	struct ComputePipelineCacheEntry {
 		NS::SharedPtr<MTL::ComputePipelineState> state;
+		uint64_t last_used_tick = 0;
 	};
 
-	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 1024;
-	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 512;
+	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 256;
+	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 256;
 	mutable Mutex pipeline_state_cache_mutex;
+	uint64_t render_pso_cache_lru_clock = 0;
+	uint64_t compute_pso_cache_lru_clock = 0;
 	HashMap<RenderPipelineCacheKey, RenderPipelineCacheEntry, RenderPipelineCacheKeyHasher> render_pso_cache;
 	HashMap<ComputePipelineCacheKey, ComputePipelineCacheEntry, ComputePipelineCacheKeyHasher> compute_pso_cache;
 	HashMap<SHA256Digest, LocalVector<ComputePipelineCacheKey>> compute_pso_keys_by_library;

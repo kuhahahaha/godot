@@ -157,7 +157,25 @@ inline constexpr uint32_t RECORD_RING_STATS_RESOURCE_SLOT = 0xFFFFFFFCu;
 inline constexpr uint32_t RECORD_RING_STATS_BYTES = 16u;
 inline constexpr uint32_t RECORD_RING_PAYLOAD_RESOURCE_SLOT = 0xFFFFFFFBu;
 inline constexpr uint32_t RECORD_RING_PAYLOAD_BYTES = 262144u;
+inline constexpr uint32_t RECORD_RING_PAYLOAD_MAX_BYTES = 524288u;
+inline constexpr uint32_t RECORD_RING_SPAWN_ACCUM_BYTES = 16384u;
 inline constexpr uint32_t MAX_RECORD_RING_SET1_SLOTS = 8u;
+inline constexpr uint32_t SCENE_DEPTH_SNAPSHOT_TRIPLE_RESOURCE_SLOT = 0xFFFFFFFAu;
+
+inline constexpr bool is_valid_record_ring_payload_bytes(uint64_t p_bytes) {
+	return p_bytes == RECORD_RING_PAYLOAD_BYTES ||
+			p_bytes == RECORD_RING_PAYLOAD_MAX_BYTES ||
+			p_bytes == RECORD_RING_SPAWN_ACCUM_BYTES;
+}
+
+inline bool is_scene_depth_snapshot_resource_slot(uint32_t p_resource_slot) {
+	return p_resource_slot == SCENE_DEPTH_SNAPSHOT_PAIR_RESOURCE_SLOT ||
+			p_resource_slot == SCENE_DEPTH_SNAPSHOT_TRIPLE_RESOURCE_SLOT;
+}
+
+inline uint32_t scene_depth_snapshot_slot_binding_stride(uint32_t p_resource_slot) {
+	return (p_resource_slot == SCENE_DEPTH_SNAPSHOT_TRIPLE_RESOURCE_SLOT) ? 3u : 2u;
+}
 
 inline bool decode_scene_depth_pair_params(uint64_t p_packed_bytes, float &r_slab_thickness_m, float &r_silhouette_jump_m) {
 	const uint32_t slab_bits = uint32_t(p_packed_bytes >> 32u);
@@ -379,6 +397,7 @@ class ProductionResourceSlot {
 	bool scene_depth_set1 = false;
 	uint32_t scene_depth_lease_count = 0;
 	Ref<SceneReadContent> scene_depth_leases[MAX_SCENE_DEPTH_SET1_PAIRS];
+	RID scene_depth_normal_textures[MAX_SCENE_DEPTH_SET1_PAIRS];
 	bool curve_lut_set1 = false;
 	uint32_t curve_lut_count = 0;
 	bool record_ring_set1 = false;

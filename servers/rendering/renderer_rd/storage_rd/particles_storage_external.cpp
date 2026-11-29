@@ -4117,4 +4117,36 @@ int32_t ange_external_output_query_viewport_depth_pair_v1(const GDExtensionViewp
 	return int32_t(err);
 }
 
+int32_t ange_external_output_query_viewport_depth_triple_v1(const GDExtensionViewportDepthTripleQueryInputV1 *p_input, GDExtensionViewportDepthTripleResultV1 *p_out_result) {
+	if (p_out_result) {
+		*p_out_result = {};
+		p_out_result->struct_size = sizeof(GDExtensionViewportDepthTripleResultV1);
+		p_out_result->status = uint32_t(ERR_INVALID_PARAMETER);
+	}
+	auto fail = [&](Error p_err) -> int32_t {
+		if (p_out_result) {
+			p_out_result->status = uint32_t(p_err);
+		}
+		return int32_t(p_err);
+	};
+	if (!p_input || !p_out_result ||
+			p_input->struct_size != sizeof(GDExtensionViewportDepthTripleQueryInputV1) ||
+			(p_input->flags & ~1u) != 0u ||
+			p_input->viewport_rid == 0) {
+		return fail(ERR_INVALID_PARAMETER);
+	}
+	RendererRD::ParticlesStorage *storage = RendererRD::ParticlesStorage::get_singleton();
+	RendererRD::ParticlesCollisionSceneRD *collision_scene = storage ? storage->get_collision_scene_rd() : nullptr;
+	if (!collision_scene) {
+		return fail(ERR_UNAVAILABLE);
+	}
+	const bool want_normal = (p_input->flags & 1u) != 0u;
+	const Error err = collision_scene->query_and_arm_viewport_depth_triple(
+			RID::from_uint64(p_input->viewport_rid),
+			want_normal,
+			*p_out_result);
+	p_out_result->status = uint32_t(err);
+	return int32_t(err);
+}
+
 } // namespace GDExtensionDeviceExit

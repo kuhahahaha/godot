@@ -202,10 +202,10 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 		const auto &slot = request.resources[dispatch.first_set_slot + i];
 		const auto *set = rd.uniform_set_owner.get_or_null(slot.primary);
 		if (slot.scene_depth_set1 || slot.curve_lut_set1 || slot.record_ring_set1) {
-			const uint32_t pair_count = slot.scene_depth_set1 ? slot.scene_depth_lease_count : 0u;
+			const uint32_t sd_entry_count = slot.scene_depth_set1 ? slot.scene_depth_lease_count : 0u;
 			const uint32_t lut_count = slot.curve_lut_set1 ? slot.curve_lut_count : 0u;
 			const uint32_t ring_count = slot.record_ring_set1 ? slot.record_ring_count : 0u;
-			const uint32_t prefix_count = pair_count + lut_count + 2u * ring_count;
+			const uint32_t prefix_count = sd_entry_count + lut_count + 2u * ring_count;
 			const uint32_t storage_count = slot.binding_count >= prefix_count ? (slot.binding_count - prefix_count) : 0u;
 			if (i != 1u || slot.output_set_deferred || !slot.imported || slot.creating || slot.retiring || slot.returned ||
 					!set || !set->driver_id || set->shader_id != pipeline->shader || set->shader_set != 1u ||
@@ -213,11 +213,10 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 					!set->pending_clear_textures.is_empty() ||
 					(storage_count == 0u && ring_count == 0u && !set->writable_resources.is_empty()) ||
 					slot.imported_unit_slot != dispatch.unit_slot || slot.shader_set != 1u ||
-					(slot.scene_depth_set1 ? (pair_count < 1u || pair_count > MAX_SCENE_DEPTH_SET1_PAIRS) : (pair_count != 0u)) ||
+					(slot.scene_depth_set1 ? (sd_entry_count < 1u || sd_entry_count > MAX_SCENE_DEPTH_SET1_PAIRS) : (sd_entry_count != 0u)) ||
 					(slot.curve_lut_set1 ? (lut_count < 1u || lut_count > MAX_CURVE_LUT_SET1_SLOTS) : (lut_count != 0u)) ||
 					(slot.record_ring_set1 ? (ring_count < 1u || ring_count > MAX_RECORD_RING_SET1_SLOTS) : (ring_count != 0u)) ||
 					slot.binding_count < prefix_count ||
-					uint32_t(shader->uniform_sets[1].size()) != 2u * pair_count + lut_count + 2u * ring_count + storage_count ||
 					slot.first_binding > request.capacity.resource_uses ||
 					slot.binding_count > request.capacity.resource_uses - slot.first_binding ||
 					slot.use_count != 1u || !slot.uses[0].linked() || !slot.uses[0].same_physical() ||
@@ -227,32 +226,40 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 					set->qualification_dependencies.size() > 1u + storage_count) {
 				return ERR_INVALID_DATA;
 			}
-			for (uint32_t d = 0; d < pair_count; ++d) {
+			uint32_t sd_expanded_bindings = 0u;
+			for (uint32_t d = 0; d < sd_entry_count; ++d) {
 				const auto &binding = request.uses[slot.first_binding + d].binding;
+				const bool want_normal = (binding.resource_slot == SCENE_DEPTH_SNAPSHOT_TRIPLE_RESOURCE_SLOT);
 				float slab_m = 0.0f;
 				float jump_m = 0.0f;
-				if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != 2u * d ||
-						binding.array_element > 1u || binding.resource_slot != SCENE_DEPTH_SNAPSHOT_PAIR_RESOURCE_SLOT ||
+				if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != sd_expanded_bindings ||
+						binding.array_element > 1u || !is_scene_depth_snapshot_resource_slot(binding.resource_slot) ||
 						!decode_scene_depth_pair_params(binding.bytes, slab_m, jump_m)) {
 					return ERR_INVALID_DATA;
 				}
 				uint32_t meta_matches = 0;
 				uint32_t tex_matches = 0;
+				uint32_t normal_matches = 0;
 				for (const auto &uniform : shader->uniform_sets[1]) {
-					if (uniform.binding == 2u * d + 0u) {
+					if (uniform.binding == sd_expanded_bindings + 0u) {
 						if (uniform.type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER || uniform.writable ||
 								(uniform.length > 0 && uint32_t(uniform.length) != sizeof(RendererRD::SceneDepthSnapshotMeta256))) {
 							return ERR_INVALID_DATA;
 						}
 						++meta_matches;
-					} else if (uniform.binding == 2u * d + 1u) {
+					} else if (uniform.binding == sd_expanded_bindings + 1u) {
 						if (uniform.type != RenderingDevice::UNIFORM_TYPE_TEXTURE || uniform.writable || uniform.length != 1) {
 							return ERR_INVALID_DATA;
 						}
 						++tex_matches;
+					} else if (want_normal && uniform.binding == sd_expanded_bindings + 2u) {
+						if (uniform.type != RenderingDevice::UNIFORM_TYPE_TEXTURE || uniform.writable || uniform.length != 1) {
+							return ERR_INVALID_DATA;
+						}
+						++normal_matches;
 					}
 				}
-				if (meta_matches != 1u || tex_matches != 1u) {
+				if (meta_matches != 1u || tex_matches != 1u || (want_normal && normal_matches != 1u)) {
 					return ERR_INVALID_DATA;
 				}
 				if (slot.scene_depth_leases[d].is_null()) {
@@ -275,6 +282,20 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 						!depth_tex || !depth_tex->driver_id || depth_tex->format != RenderingDevice::DATA_FORMAT_R32_SFLOAT) {
 					return ERR_INVALID_DATA;
 				}
+				if (want_normal) {
+					const RID normal_rid = slot.scene_depth_normal_textures[d];
+					if (normal_rid.is_null() || set->writable_resources.has(normal_rid)) {
+						return ERR_INVALID_DATA;
+					}
+					const auto *normal_tex = rd.texture_owner.get_or_null(normal_rid);
+					if (!normal_tex || !normal_tex->driver_id || normal_tex->format != RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM) {
+						return ERR_INVALID_DATA;
+					}
+				}
+				sd_expanded_bindings += want_normal ? 3u : 2u;
+			}
+			if (uint32_t(shader->uniform_sets[1].size()) != sd_expanded_bindings + lut_count + 2u * ring_count + storage_count) {
+				return ERR_INVALID_DATA;
 			}
 			if (lut_count > 0u) {
 				const RID lut_zero = rd.production_curve_lut_zero_buffer;
@@ -286,15 +307,15 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 					return ERR_INVALID_DATA;
 				}
 				for (uint32_t l = 0; l < lut_count; ++l) {
-					const auto &binding = request.uses[slot.first_binding + pair_count + l].binding;
-					if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != 2u * pair_count + l ||
+					const auto &binding = request.uses[slot.first_binding + sd_entry_count + l].binding;
+					if (!production_dto_valid(binding) || binding.set != 1u || binding.binding != sd_expanded_bindings + l ||
 							binding.array_element != 0u || binding.resource_slot != CURVE_LUT_READONLY_RESOURCE_SLOT ||
 							binding.offset != l || binding.bytes != CURVE_LUT_READONLY_BYTES) {
 						return ERR_INVALID_DATA;
 					}
 					uint32_t lut_matches = 0;
 					for (const auto &uniform : shader->uniform_sets[1]) {
-						if (uniform.binding == 2u * pair_count + l) {
+						if (uniform.binding == sd_expanded_bindings + l) {
 							if (uniform.type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER || uniform.writable ||
 									(uniform.length > 0 && uint32_t(uniform.length) != CURVE_LUT_READONLY_BYTES)) {
 								return ERR_INVALID_DATA;
@@ -316,7 +337,7 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 				const auto *stats_buf = rd.storage_buffer_owner.get_or_null(ring_stats);
 				const auto *payload_buf = rd.storage_buffer_owner.get_or_null(ring_payload);
 				if (!stats_buf || !stats_buf->driver_id || stats_buf->size != RECORD_RING_STATS_BYTES ||
-						!payload_buf || !payload_buf->driver_id || payload_buf->size != RECORD_RING_PAYLOAD_BYTES) {
+						!payload_buf || !payload_buf->driver_id || payload_buf->size < RECORD_RING_PAYLOAD_MAX_BYTES) {
 					return ERR_INVALID_DATA;
 				}
 				if (storage_count == 0u) {
@@ -326,9 +347,9 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 						}
 					}
 				}
-				const uint32_t ring_base = pair_count + lut_count;
+				const uint32_t ring_base = sd_entry_count + lut_count;
 				for (uint32_t r = 0; r < ring_count; ++r) {
-					const uint32_t stats_binding_idx = 2u * pair_count + lut_count + 2u * r;
+					const uint32_t stats_binding_idx = sd_expanded_bindings + lut_count + 2u * r;
 					const uint32_t payload_binding_idx = stats_binding_idx + 1u;
 					const auto &stats_binding = request.uses[slot.first_binding + ring_base + 2u * r].binding;
 					const auto &payload_binding = request.uses[slot.first_binding + ring_base + 2u * r + 1u].binding;
@@ -337,7 +358,7 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 							stats_binding.offset != r || stats_binding.bytes != RECORD_RING_STATS_BYTES ||
 							!production_dto_valid(payload_binding) || payload_binding.set != 1u || payload_binding.binding != payload_binding_idx ||
 							payload_binding.array_element != 0u || payload_binding.resource_slot != RECORD_RING_PAYLOAD_RESOURCE_SLOT ||
-							payload_binding.offset != r || payload_binding.bytes != RECORD_RING_PAYLOAD_BYTES) {
+							payload_binding.offset != r || !is_valid_record_ring_payload_bytes(payload_binding.bytes)) {
 						return ERR_INVALID_DATA;
 					}
 					uint32_t stats_matches = 0;
@@ -353,7 +374,7 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 						} else if (uniform.binding == payload_binding_idx) {
 							if (uniform.type != RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER ||
 									uniform.length < 0 ||
-									(uniform.length > 0 && uint32_t(uniform.length) != RECORD_RING_PAYLOAD_BYTES)) {
+									(uniform.length > 0 && uint32_t(uniform.length) != uint32_t(payload_binding.bytes))) {
 								return ERR_INVALID_DATA;
 							}
 							++payload_matches;
@@ -366,12 +387,12 @@ Error Registry::production_dispatch_closure_locked(const ProductionRequest &requ
 			}
 			for (uint32_t s = 0; s < storage_count; ++s) {
 				const auto &binding = request.uses[slot.first_binding + prefix_count + s].binding;
-				if (binding.resource_slot == SCENE_DEPTH_SNAPSHOT_PAIR_RESOURCE_SLOT ||
+				if (is_scene_depth_snapshot_resource_slot(binding.resource_slot) ||
 						binding.resource_slot == CURVE_LUT_READONLY_RESOURCE_SLOT ||
 						binding.resource_slot == RECORD_RING_STATS_RESOURCE_SLOT ||
 						binding.resource_slot == RECORD_RING_PAYLOAD_RESOURCE_SLOT ||
 						binding.resource_slot >= request.resource_count || binding.set != 1u ||
-						binding.array_element || binding.binding < 2u * pair_count + lut_count + 2u * ring_count ||
+						binding.array_element || binding.binding < sd_expanded_bindings + lut_count + 2u * ring_count ||
 						(s > 0 && request.uses[slot.first_binding + prefix_count + s - 1].binding.binding >= binding.binding)) {
 					return ERR_INVALID_DATA;
 				}

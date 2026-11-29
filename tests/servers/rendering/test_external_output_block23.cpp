@@ -795,17 +795,28 @@ TEST_CASE("[ExternalOutput][Metal][BUG-82][BUG-83][BUG-86] binary archive bounds
 	auto *metal_driver = static_cast<RenderingDeviceDriverMetal *>(driver_base);
 	REQUIRE(metal_driver->initialize(0, 2) == OK);
 
-	// BUG-82 + BUG-86 + BUG-230: Binary archive MUST release under continuous per-frame PSO churn
-	// at ARCHIVE_WARMUP_MAX_FRAMES (12), release after ARCHIVE_WARMUP_IDLE_FRAMES (4)
-	// when idle (with p_frames_drawn >= ARCHIVE_WARMUP_MIN_FRAMES = 4), and cap additions at
-	// ARCHIVE_WARMUP_MAX_PIPELINES (32) / compute (16).
+	// BUG-82 + BUG-86 + BUG-230: Binary archive uses a rolling window that releases under
+	// continuous per-frame PSO churn at ARCHIVE_WARMUP_MAX_FRAMES (60), releases after
+	// ARCHIVE_WARMUP_IDLE_FRAMES (4) when idle (with p_frames_drawn >= ARCHIVE_WARMUP_MIN_FRAMES = 4),
+	// caps per-window additions at ARCHIVE_WARMUP_MAX_PIPELINES (128) / compute (64),
+	// and lazily reopens on subsequent cold misses.
 	REQUIRE(metal_driver->pipeline_cache_create(Vector<uint8_t>()));
 	CHECK(metal_driver->is_pipeline_archive_active());
-	for (uint32_t f = 1; f < 12; ++f) {
+	for (uint32_t f = 1; f < 60; ++f) {
 		metal_driver->test_step_pipeline_archive_frame(f, true);
 		CHECK(metal_driver->is_pipeline_archive_active());
 	}
-	metal_driver->test_step_pipeline_archive_frame(12, true);
+	metal_driver->test_step_pipeline_archive_frame(60, true);
+	CHECK_FALSE(metal_driver->is_pipeline_archive_active());
+
+	// Verify lazy reopen on subsequent activity without requiring pipeline_cache_create().
+	metal_driver->test_step_pipeline_archive_frame(61, true);
+	CHECK(metal_driver->is_pipeline_archive_active());
+	for (uint32_t f = 62; f < 65; ++f) {
+		metal_driver->test_step_pipeline_archive_frame(f, false);
+		CHECK(metal_driver->is_pipeline_archive_active());
+	}
+	metal_driver->test_step_pipeline_archive_frame(65, false);
 	CHECK_FALSE(metal_driver->is_pipeline_archive_active());
 
 	// Reopen and verify idle release after 4 idle frames (with p_frames_drawn >= 4).
@@ -818,15 +829,15 @@ TEST_CASE("[ExternalOutput][Metal][BUG-82][BUG-83][BUG-86] binary archive bounds
 	metal_driver->test_step_pipeline_archive_frame(4, false);
 	CHECK_FALSE(metal_driver->is_pipeline_archive_active());
 
-	// Reopen and verify compute additions cap at 16 and total additions cap at 32,
+	// Reopen and verify compute additions cap at 64 and total additions cap at 128,
 	// triggering immediate archive release on the very next frame!
 	REQUIRE(metal_driver->pipeline_cache_create(Vector<uint8_t>()));
 	CHECK(metal_driver->is_pipeline_archive_active());
-	for (uint32_t i = 0; i < 16; ++i) {
+	for (uint32_t i = 0; i < 64; ++i) {
 		CHECK(metal_driver->test_record_pipeline_archive_addition(true));
 	}
 	CHECK_FALSE(metal_driver->test_record_pipeline_archive_addition(true)); // Compute cap reached!
-	for (uint32_t i = 16; i < 32; ++i) {
+	for (uint32_t i = 64; i < 128; ++i) {
 		CHECK(metal_driver->test_record_pipeline_archive_addition(false));
 	}
 	CHECK_FALSE(metal_driver->test_record_pipeline_archive_addition(false)); // Total cap reached!
@@ -1539,12 +1550,12 @@ TEST_CASE("[ExternalOutput][Metal][BUG-195D-2] PARTICLE_LIGHT_64 single-encoder 
 	rd.free_rid(omni_buf);
 }
 
-TEST_CASE("[ExternalOutput][Metal][BUG-207][BUG-230] compute_archive releases after 4 idle / 12 active frames and compute_pipeline_create does not double-archive into render archive") {
+TEST_CASE("[ExternalOutput][Metal][BUG-207][BUG-230] compute_archive rolling window releases after 4 idle / 60 active frames, lazily reopens, and compute_pipeline_create does not double-archive into render archive") {
 	REQUIRE(RenderingDevice::get_singleton() == nullptr);
 	RenderingContextDriverMetal context;
 	REQUIRE(context.initialize() == OK);
 
-	// Part A: Verify compute_archive idle (4 frames) and active ceiling (12 frames) release.
+	// Part A: Verify compute_archive idle (4 frames), lazy reopen, and active ceiling (60 frames) release.
 	{
 		RenderingDeviceDriver *driver_base = context.driver_create();
 		REQUIRE(driver_base != nullptr);
@@ -1560,10 +1571,8 @@ TEST_CASE("[ExternalOutput][Metal][BUG-207][BUG-230] compute_archive releases af
 		metal_driver->test_step_compute_archive_frame(false);
 		CHECK_FALSE(metal_driver->is_compute_archive_active());
 
-		// Reopen and verify active ceiling releases at 12 frames under continuous compute churn.
-		REQUIRE(metal_driver->pipeline_cache_create(Vector<uint8_t>()));
-		CHECK(metal_driver->is_compute_archive_active());
-		for (uint32_t f = 1; f < 12u; ++f) {
+		// Lazy reopen on subsequent activity without pipeline_cache_create(), then release at 60 active frames.
+		for (uint32_t f = 1; f < 60u; ++f) {
 			metal_driver->test_step_compute_archive_frame(true);
 			CHECK(metal_driver->is_compute_archive_active());
 		}
