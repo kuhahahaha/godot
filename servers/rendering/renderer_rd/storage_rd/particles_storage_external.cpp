@@ -2394,6 +2394,18 @@ uint32_t ParticlesStorage::particles_external_select_fast_refresh_slot(const Ext
 	return best_slot;
 }
 
+static void ensure_fast_refresh_viewport_presentation(RID p_viewport_rid) {
+	if (!p_viewport_rid.is_valid() || !RSG::viewport) {
+		return;
+	}
+	RendererViewport::Viewport *vp = RSG::viewport->viewport_owner.get_or_null(p_viewport_rid);
+	if (!vp || vp->presentation_registered || !vp->camera.is_valid() || vp->use_xr || vp->view_count != 1) {
+		return;
+	}
+	RendererViewport::Viewport::ViewPresentationKey ignored_key;
+	(void)RSG::viewport->viewport_receive_host_view(p_viewport_rid, vp->camera, ignored_key);
+}
+
 Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 		RenderingDevice *p_rd,
 		uint64_t p_particles_rid,
@@ -2512,6 +2524,7 @@ Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 	}
 
 	slot.fast_refresh_active = true;
+	ensure_fast_refresh_viewport_presentation(slot.scene_cull_viewport);
 	r_out_targets.native_error = int32_t(OK);
 	r_out_targets.slot_index = best_slot;
 	r_out_targets.lease_serial = slot.lease_serial;
@@ -2554,6 +2567,9 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_v1(const GDExten
 	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
 		return fail(ERR_BUSY);
 	}
+	if (rd->_ensure_recording_ready() != OK) {
+		return fail(ERR_BUSY);
+	}
 	const FastRefreshViewFilter filter;
 	const Error err = _particles_external_prepare_fast_refresh_slot(
 			rd,
@@ -2591,6 +2607,9 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_v2(const GDExten
 	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
 		return fail(ERR_BUSY);
 	}
+	if (rd->_ensure_recording_ready() != OK) {
+		return fail(ERR_BUSY);
+	}
 	FastRefreshViewFilter filter;
 	filter.mode = p_input->view_selector_mode;
 	filter.view_index = p_input->target_view_index;
@@ -2623,6 +2642,9 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 		return int32_t(ERR_UNAUTHORIZED);
 	}
 	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+		return int32_t(ERR_BUSY);
+	}
+	if (rd->_ensure_recording_ready() != OK) {
 		return int32_t(ERR_BUSY);
 	}
 	const RID particles_rid = RID::from_uint64(p_input->particles_rid);
@@ -3201,6 +3223,9 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_batch_v1(
 	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
 		return fail_all(ERR_BUSY);
 	}
+	if (rd->_ensure_recording_ready() != OK) {
+		return fail_all(ERR_BUSY);
+	}
 
 	rd->production_output_fast_refresh.clear();
 	uint32_t succeeded_count = 0;
@@ -3268,6 +3293,9 @@ int32_t ParticlesStorage::particles_external_begin_fast_refresh_batch_v2(
 		return fail_all(ERR_UNAUTHORIZED);
 	}
 	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+		return fail_all(ERR_BUSY);
+	}
+	if (rd->_ensure_recording_ready() != OK) {
 		return fail_all(ERR_BUSY);
 	}
 
@@ -3342,6 +3370,9 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 		return fail_all(ERR_UNAUTHORIZED);
 	}
 	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+		return fail_all(ERR_BUSY);
+	}
+	if (rd->_ensure_recording_ready() != OK) {
 		return fail_all(ERR_BUSY);
 	}
 

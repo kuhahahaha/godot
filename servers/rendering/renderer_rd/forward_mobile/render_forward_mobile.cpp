@@ -3196,6 +3196,10 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 				continue;
 			}
 		}
+		if (selected.material_uniform_set.is_valid() &&
+				!RD::get_singleton()->settle_material_transfer_worker_uploads(selected.material_uniform_set)) {
+			continue;
+		}
 		RendererRD::ExternalPacketViewLease view;
 		if (particles_storage->particles_external_view_acquire(surface, p_params.external_prepared_render_data, view) != OK) {
 			continue;
