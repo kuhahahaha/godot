@@ -245,6 +245,10 @@ Error Registry::production_unpin_resources_locked(ProductionRequest &p_request) 
 		for (uint32_t d = 0; d < MAX_SCENE_DEPTH_SET1_PAIRS; ++d) {
 			slot.scene_depth_normal_textures[d] = RID();
 		}
+		slot.curve_lut_set1 = false;
+		slot.curve_lut_count = 0;
+		slot.record_ring_set1 = false;
+		slot.record_ring_count = 0;
 		slot.first_binding = UINT32_MAX;
 		slot.binding_count = 0;
 		slot.imported_unit_slot = UINT32_MAX;

@@ -780,7 +780,15 @@ Error ExternalPipelinePreparation::_prospective_admission(RID p_shader, uint64_t
 	};
 #endif
 	Vector<RD::NativeProspectiveKey> geometry_nodes, material_nodes;
-	const auto geometry_mode = source_geometry->is_external() ? RD::NativeClosureMode::DEPENDENCIES : RD::NativeClosureMode::BIDIRECTIONAL;
+	// Generated external geometry shares slot-owned SSBOs, and Instance192 meshes
+	// share MeshStorage's global mesh_default_rd_buffers[] across every mesh in the
+	// scene. Both borrow only their own VA/IA dependency closure; bidirectional
+	// expansion across global fallback vertex buffers would transitively pull every
+	// unrelated scene mesh into one particle system's disposal budget and OOM at
+	// ~30+ concurrent systems.
+	const auto geometry_mode = (source_geometry->is_external() ||
+			owner->config.profile == ExternalOutputConfig::INSTANCE_192) ?
+			RD::NativeClosureMode::DEPENDENCIES : RD::NativeClosureMode::BIDIRECTIONAL;
 	error = rd->_native_prospective_closure_keys_locked(geometry_roots, { symbols, symbol_count }, max_resources, geometry_mode, geometry_nodes);
 	if (error != OK) {
 #ifdef TESTS_ENABLED

@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/extension/gdextension_external_output_interface.h"
 #include "core/extension/gdextension_scene_phase.h"
 #include "core/math/projection.h"
 #include "core/math/transform_3d.h"
@@ -377,6 +378,16 @@ public:
 	RID get_depth_snapshot_normal_texture(RID p_viewport);
 	RID find_viewport_by_render_target(RID p_render_target);
 	bool has_viewport_depth_snapshot(RID p_viewport) const;
+	Error query_and_arm_viewport_depth_pair(
+			RID p_viewport,
+			bool p_arm_capture,
+			float p_slab_thickness_m,
+			float p_silhouette_jump_m,
+			GDExtensionDeviceExit::GDExtensionViewportDepthPairResultV1 &r_out);
+	Error query_and_arm_viewport_depth_triple(
+			RID p_viewport,
+			bool p_want_normal,
+			GDExtensionDeviceExit::GDExtensionViewportDepthTripleResultV1 &r_out);
 	uint32_t get_retired_depth_snapshot_count() const;
 	uint32_t get_fb_first_free_count() const { return fb_first_free_counter.get(); }
 	uint32_t get_normal_fb_first_free_count() const { return normal_fb_first_free_counter.get(); }

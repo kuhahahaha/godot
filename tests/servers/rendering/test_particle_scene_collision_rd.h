@@ -1335,7 +1335,7 @@ TEST_CASE("[particle_scene_k06][GAP-23C] SceneDepthSnapshotMeta256 FLAG_HAS_NORM
 	CHECK_FALSE(hit_rejected.collided);
 }
 
-TEST_CASE("[particle_scene_k06][GAP-23C] DepthSnapshotGeneration normal_texture FB-before-texture teardown and triple dummy fallback") {
+TEST_CASE("[particle_scene_k06][GAP-23C] DepthSnapshotGeneration normal_texture FB-before-texture teardown, Tier-2 triple query, and dummy fallback") {
 #if defined(METAL_ENABLED) && defined(MACOS_ENABLED)
 	using SceneRD = RendererRD::ParticlesCollisionSceneRD;
 	using Meta = RendererRD::SceneDepthSnapshotMeta256;
@@ -1393,7 +1393,12 @@ TEST_CASE("[particle_scene_k06][GAP-23C] DepthSnapshotGeneration normal_texture 
 	// 1. ForwardClustered normal capture path: wants_normal_buffer -> 5 RIDs + FLAG_HAS_NORMAL_BUFFER set.
 	const RID vp_clustered = RID::from_uint64(0x23C01ull);
 	CHECK_FALSE(scene_collision.has_pending_depth_snapshot_normal_request(vp_clustered, 0));
-	REQUIRE(scene_collision.request_viewport_depth_snapshot(vp_clustered, 0.50f, 0.50f, /*p_want_normal=*/true) == OK);
+	// Tier-2 triple query arms both depth and normal capture before first capture.
+	GDExtensionDeviceExit::GDExtensionViewportDepthTripleResultV1 triple_pre = {};
+	REQUIRE(scene_collision.query_and_arm_viewport_depth_triple(vp_clustered, true, triple_pre) == OK);
+	CHECK(triple_pre.struct_size == sizeof(GDExtensionDeviceExit::GDExtensionViewportDepthTripleResultV1));
+	CHECK(triple_pre.status == 0u);
+	CHECK((triple_pre.flags & Meta::FLAG_PRESENT) == 0u);
 	CHECK(scene_collision.has_pending_depth_snapshot_request(vp_clustered, 0));
 	CHECK(scene_collision.has_pending_depth_snapshot_normal_request(vp_clustered, 0));
 
@@ -1401,6 +1406,18 @@ TEST_CASE("[particle_scene_k06][GAP-23C] DepthSnapshotGeneration normal_texture 
 				vp_clustered, src_depth, 8, 8, Transform3D(), rd_proj, 0.1f, 100.0f, 1, RID(), 1u, false, src_normal) == OK);
 	CHECK_FALSE(scene_collision.has_pending_depth_snapshot_normal_request(vp_clustered, 1));
 	CHECK(scene_collision.get_live_rid_count() == 5u);
+
+	// Tier-2 triple query returns live depth + live normal RIDs with FLAG_HAS_NORMAL_BUFFER set.
+	GDExtensionDeviceExit::GDExtensionViewportDepthTripleResultV1 triple_live = {};
+	REQUIRE(scene_collision.query_and_arm_viewport_depth_triple(vp_clustered, true, triple_live) == OK);
+	CHECK(triple_live.status == 0u);
+	CHECK(triple_live.flags == (Meta::FLAG_PRESENT | Meta::FLAG_REVERSE_Z | Meta::FLAG_HAS_NORMAL_BUFFER));
+	CHECK(triple_live.width == 8u);
+	CHECK(triple_live.height == 8u);
+	CHECK(triple_live.meta_ssbo_rid != 0u);
+	CHECK(triple_live.depth_texture_rid != 0u);
+	CHECK(triple_live.normal_texture_rid != 0u);
+	CHECK(triple_live.revision != 0u);
 
 	Ref<SceneRD::DepthReadLease> lease_clustered;
 	GDExtensionSceneOpaque32V1 tok_clustered = {};
@@ -1413,6 +1430,7 @@ TEST_CASE("[particle_scene_k06][GAP-23C] DepthSnapshotGeneration normal_texture 
 	CHECK(gen_clustered->meta.flags == (Meta::FLAG_PRESENT | Meta::FLAG_REVERSE_Z | Meta::FLAG_HAS_NORMAL_BUFFER));
 	REQUIRE(gen_clustered->normal_texture.is_valid());
 	REQUIRE(gen_clustered->normal_framebuffer_rid.is_valid());
+	CHECK(triple_live.normal_texture_rid == gen_clustered->normal_texture.get_id());
 	const RD::TextureFormat captured_n_fmt = rd.texture_get_format(gen_clustered->normal_texture);
 	CHECK(captured_n_fmt.format == RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	CHECK(captured_n_fmt.width == 8u);
@@ -1438,6 +1456,12 @@ TEST_CASE("[particle_scene_k06][GAP-23C] DepthSnapshotGeneration normal_texture 
 	REQUIRE(scene_collision.capture_viewport_depth_snapshot(
 				vp_mobile, src_depth, 8, 8, Transform3D(), rd_proj, 0.1f, 100.0f, 1, RID(), 1u, false, RID()) == OK);
 
+	GDExtensionDeviceExit::GDExtensionViewportDepthTripleResultV1 triple_mobile = {};
+	REQUIRE(scene_collision.query_and_arm_viewport_depth_triple(vp_mobile, true, triple_mobile) == OK);
+	CHECK(triple_mobile.status == 0u);
+	CHECK(triple_mobile.flags == (Meta::FLAG_PRESENT | Meta::FLAG_REVERSE_Z));
+	CHECK(triple_mobile.normal_texture_rid != 0u);
+
 	Ref<SceneRD::DepthReadLease> lease_mobile;
 	GDExtensionSceneOpaque32V1 tok_mobile = {};
 	REQUIRE(scene_collision.acquire_depth_snapshot_read_lease(
@@ -1449,6 +1473,7 @@ TEST_CASE("[particle_scene_k06][GAP-23C] DepthSnapshotGeneration normal_texture 
 	CHECK(gen_mobile->normal_texture.is_null());
 	const RID dummy_normal_rid = scene_collision.get_depth_snapshot_normal_texture(gen_mobile);
 	REQUIRE(dummy_normal_rid.is_valid());
+	CHECK(triple_mobile.normal_texture_rid == dummy_normal_rid.get_id());
 	const RD::TextureFormat dummy_fmt = rd.texture_get_format(dummy_normal_rid);
 	CHECK(dummy_fmt.format == RD::DATA_FORMAT_R8G8B8A8_UNORM);
 	CHECK(dummy_fmt.width == 1u);
