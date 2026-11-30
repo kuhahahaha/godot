@@ -39,6 +39,7 @@
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_collision_scene_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_decal_bridge_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_mesh_light_sort_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_viewport.h"
@@ -336,6 +337,9 @@ void ParticlesStorage::particles_free(RID p_rid) {
 	if (particles->external) {
 		if (mesh_light_sort_rd) {
 			mesh_light_sort_rd->unregister_external_light_owner(p_rid.get_id());
+		}
+		if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
+			decal_bridge->unregister_external_decal_owner(p_rid.get_id());
 		}
 		ExternalOutputOwner *external = particles->external;
 		if (external->state != ExternalOutputOwner::GenerationState::RELEASED) {

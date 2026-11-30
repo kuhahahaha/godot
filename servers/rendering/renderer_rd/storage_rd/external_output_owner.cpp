@@ -49,7 +49,15 @@ Error ExternalOutputOwner::validate_scene_cull(uint32_t p_slot, bool p_allow_sea
 		return ERR_INVALID_PARAMETER;
 	}
 	const auto &slot = slots[p_slot];
-	if (!slot.scene_cull_bound || !slot.scene_cull_version || slot.scene_cull_instance.is_null() || slot.scene_cull_viewport.is_null() || !slot.retained_host_snapshot) {
+	if (slot.bootstrapped_fast_refresh &&
+			(slot.state == LeaseState::ADOPTED || slot.state == LeaseState::SEALED_RECORDED) && slot.fast_refresh_active) {
+		if (!slot.scene_cull_bound) {
+			return OK;
+		}
+		if (!slot.scene_cull_version || slot.scene_cull_instance.is_null() || !slot.retained_host_snapshot) {
+			return ERR_UNCONFIGURED;
+		}
+	} else if (!slot.scene_cull_bound || !slot.scene_cull_version || slot.scene_cull_instance.is_null() || slot.scene_cull_viewport.is_null() || !slot.retained_host_snapshot) {
 		return ERR_UNCONFIGURED;
 	}
 	auto *scene = static_cast<RendererSceneCull *>(RSG::scene);
@@ -162,6 +170,165 @@ void ExternalOutputOwner::Slot::release_fast_refresh_resources(RenderingDevice *
 	clear_cached_transforms_sets();
 }
 
+void ExternalOutputOwner::release_bootstrapped_slot(uint32_t p_slot, RenderingDevice *p_rd) {
+	if (p_slot >= slot_count) {
+		return;
+	}
+	auto &slot = slots[p_slot];
+	if (!slot.bootstrapped_fast_refresh) {
+		return;
+	}
+	if (p_rd) {
+		p_rd->production_output_fast_refresh.remove_owner(this, p_slot);
+	}
+	slot.publication_closed = true;
+	slot.pass_uses_closed = true;
+	if (slot_has_custody(p_slot)) {
+		if (slot.state != LeaseState::EMPTY && slot.state != LeaseState::RELEASED) {
+			slot.state = LeaseState::RETIRING;
+		}
+		return;
+	}
+	// Free in strict reverse dependency order:
+	// 1. Fast-refresh guard uniform sets and slot guard uniform sets
+	if (p_rd) {
+		slot.release_fast_refresh_resources(p_rd);
+	} else {
+		slot.fast_refresh_active = false;
+		slot.clear_cached_transforms_sets();
+	}
+	for (uint32_t m = 0; m < GUARD_MODE_CAPACITY; ++m) {
+		if (slot.guard_uniform_sets[m].is_valid()) {
+			if (p_rd && p_rd->uniform_set_is_valid(slot.guard_uniform_sets[m])) {
+				p_rd->free_rid(slot.guard_uniform_sets[m]);
+			}
+			slot.guard_uniform_sets[m] = RID();
+		}
+		slot.guard_uniform_witnesses[m] = NativeDisposalWitness();
+	}
+	// 2. Bootstrapped preparation bank rows (transforms sets -> material hold -> pipeline -> geometry holds -> return row)
+	if (preparation_rows && preparation_capacity) {
+		for (uint32_t i = 0; i < preparation_capacity; ++i) {
+			auto &row = preparation_rows[i];
+			if (row.owner != this || row.owner_slot != p_slot) {
+				continue;
+			}
+			if (row.transforms_uniform_set.is_valid()) {
+				const RID set_rid = row.transforms_uniform_set;
+				// Clear duplicates on later rows before freeing so shared cached sets are freed once.
+				for (uint32_t j = i; j < preparation_capacity; ++j) {
+					if (preparation_rows[j].owner == this && preparation_rows[j].owner_slot == p_slot &&
+							preparation_rows[j].transforms_uniform_set == set_rid) {
+						preparation_rows[j].transforms_uniform_set = RID();
+					}
+				}
+				if (p_rd && p_rd->uniform_set_is_valid(set_rid)) {
+					p_rd->free_rid(set_rid);
+				}
+			}
+			if (row.material.is_active()) {
+				MaterialStorage::material_native_hold_release(row.material);
+			}
+			if (row.created_pipeline.is_valid()) {
+				if (p_rd && p_rd->render_pipeline_is_valid(row.created_pipeline)) {
+					p_rd->free_rid(row.created_pipeline);
+				}
+				row.created_pipeline = RID();
+			}
+			row.owned_pipeline_root = RID();
+			for (uint32_t g = 0; g < 2; ++g) {
+				if (row.geometry[g].is_active()) {
+					MeshStorage::mesh_surface_hold_release(row.geometry[g]);
+				}
+			}
+			row.source_sealed = true;
+			row.pipeline_pin = nullptr;
+			row.pipeline_original_root = nullptr;
+			row.pipeline_owned_group = 0;
+			row.geometry_reserved_group = 0;
+			row.material_reserved_group = 0;
+			row.transforms_owned_group = 0;
+			row.transforms_source_group = 0;
+			row.bank_groups_reserved = false;
+			row.bootstrapped_fast_refresh = false;
+			const uint32_t owner_surface = row.owner_surface;
+			if (row.tuple_state != ExternalPipelinePreparation::TupleState::UNSELECTED && slot.preparation_selected_count) {
+				--slot.preparation_selected_count;
+			}
+			row.~ExternalPipelinePreparation();
+			new (&row) ExternalPipelinePreparation;
+			if (owner_surface != UINT32_MAX && slot.surfaces && owner_surface < slot.surface_count) {
+				slot.surfaces[owner_surface].preparation = nullptr;
+				slot.surfaces[owner_surface].preparation_row = nullptr;
+				slot.surfaces[owner_surface].preparation_index = UINT32_MAX;
+			}
+			if (slot.preparation_reserved_count) {
+				--slot.preparation_reserved_count;
+			}
+		}
+	}
+	// 3. Slot surfaces and generated INDEXED_144 mesh/index_array
+	if (slot.surfaces) {
+		for (uint32_t s = 0; s < slot.surface_count; ++s) {
+			if (slot.surfaces[s].geometry.is_active()) {
+				MeshStorage::mesh_surface_hold_release(slot.surfaces[s].geometry);
+			}
+		}
+		if (slot.surfaces_placement) {
+			for (uint32_t s = 0; s < slot.surface_count; ++s) {
+				slot.surfaces[s].~SurfaceBinding();
+			}
+		} else {
+			memdelete_arr(slot.surfaces);
+		}
+		slot.surfaces = nullptr;
+		slot.surface_count = 0;
+	}
+	if (slot.generated_indexed_mesh.is_valid()) {
+		if (auto *meshes = MeshStorage::get_singleton()) {
+			meshes->mesh_free(slot.generated_indexed_mesh);
+		}
+		slot.generated_indexed_mesh = RID();
+	}
+	if (slot.generated_index_array.is_valid()) {
+		if (p_rd) {
+			p_rd->free_rid(slot.generated_index_array);
+		}
+		slot.generated_index_array = RID();
+	}
+	// 4. Storage RD buffers (freed after all dependent uniform sets & index arrays)
+	if (slot.storage) {
+		for (uint32_t r = ExternalOutputStorage::RESOURCE_COUNT; r > 0; --r) {
+			auto &res = slot.storage->resources[r - 1];
+			if (res.rid.is_valid()) {
+				if (p_rd) {
+					p_rd->free_rid(res.rid);
+				}
+				res.rid = RID();
+				res.bytes = 0;
+			}
+		}
+		if (slot.storage_placement) {
+			slot.storage->~ExternalOutputStorage();
+		} else {
+			delete slot.storage;
+		}
+		slot.storage = nullptr;
+	}
+	// 5. Reset remaining slot metadata to RELEASED
+	slot.guard_proof_payload = nullptr;
+	slot.guard_proof_bytes = 0;
+	slot.guard_resources_ready = false;
+	slot.retained_host_snapshot = false;
+	slot.scene_cull_bound = false;
+	slot.scene_cull_instance = slot.scene_cull_particles = slot.scene_cull_scenario = slot.scene_cull_viewport = RID();
+	slot.scene_cull_version = 0;
+	slot.scene_cull_local = slot.scene_cull_world = AABB();
+	slot.request = {};
+	slot.bootstrapped_fast_refresh = false;
+	slot.state = LeaseState::RELEASED;
+}
+
 void ExternalOutputOwner::withdraw() {
 	invalidate_generation_demand();
 	RenderingDevice *rd = (device && device == RenderingDevice::get_singleton() && device->native_immutable_is_render_thread()) ? device : nullptr;
@@ -177,6 +344,13 @@ void ExternalOutputOwner::withdraw() {
 		}
 	}
 	if (state == GenerationState::RELEASED || state == GenerationState::FAULTED_RETIRING || state == GenerationState::WITHDRAWING || state == GenerationState::RETIRING) {
+		if (rd) {
+			for (uint32_t i = 0; i < slot_count; ++i) {
+				if (slots[i].bootstrapped_fast_refresh) {
+					release_bootstrapped_slot(i, rd);
+				}
+			}
+		}
 		return;
 	}
 	state = GenerationState::WITHDRAWING;
@@ -186,7 +360,9 @@ void ExternalOutputOwner::withdraw() {
 	for (uint32_t i = 0; i < slot_count; ++i) {
 		slots[i].publication_closed = true;
 		slots[i].pass_uses_closed = true;
-		if (slots[i].state != LeaseState::EMPTY && slots[i].state != LeaseState::RELEASED) {
+		if (slots[i].bootstrapped_fast_refresh && rd) {
+			release_bootstrapped_slot(i, rd);
+		} else if (slots[i].state != LeaseState::EMPTY && slots[i].state != LeaseState::RELEASED) {
 			slots[i].state = LeaseState::RETIRING;
 		}
 	}
@@ -633,15 +809,19 @@ Error ExternalOutputOwner::material_future_pipeline_plan(const ExternalPipelineP
 			break;
 		}
 	}
-	if (!bank_row || !slot.original_registry || !row.pipeline_scope || row.source_sealed || row.pipeline_pin != &slot.original_pin ||
-			row.pipeline_original_root != &row.owned_pipeline_root || !row.max_resources || row.finish_complete || row.pipeline_sealed ||
+	const bool bootstrapped = slot.bootstrapped_fast_refresh && row.bootstrapped_fast_refresh;
+	if (!bank_row || row.source_sealed || !row.max_resources || row.finish_complete || row.pipeline_sealed ||
 			row.geometry_adopted || row.material_adopted || row.native_cache_queried || row.created_pipeline.is_valid() || row.owned_pipeline_root.is_valid() ||
-			row.geometry[0].is_active() || row.geometry[1].is_active() || row.material.is_active()) {
+			row.geometry[0].is_active() || row.geometry[1].is_active() || row.material.is_active() ||
+			(!bootstrapped && (!slot.original_registry || !row.pipeline_scope || row.pipeline_pin != &slot.original_pin || row.pipeline_original_root != &row.owned_pipeline_root))) {
 		return ERR_UNAUTHORIZED;
 	}
 	// Never hold Registry across the material/RD observation. The synchronous
 	// original scope retains the row; NewWork is rechecked before publication.
 	auto authenticate = [&]() -> Error {
+		if (bootstrapped) {
+			return admits_work() && !slot.publication_closed && !slot.pass_uses_closed ? OK : ERR_UNAUTHORIZED;
+		}
 		GDExtensionDeviceExit::Registry::Lock lock(*slot.original_registry);
 		GDExtensionDeviceExit::ProductionRequest *request = nullptr;
 		const Error error = slot.original_registry->production_output_preparation_matches_locked(*row.pipeline_scope, *device, request);
@@ -689,6 +869,12 @@ bool ExternalOutputOwner::preparation_view_matches(const ExternalPacketViewLease
 	}
 	const auto &cell = view_cells[view.view_cell];
 	const auto &slot = slots[p_slot];
+	if (slot.bootstrapped_fast_refresh) {
+		if (cell.consumer != &view || cell.serial != view.serial || cell.slot != p_slot || !cell.pin.is_empty() || !device) {
+			return false;
+		}
+		return cleanup || (admits_work() && !slot.pass_uses_closed && (slot.state == LeaseState::SEALED_RECORDED || slot.state == LeaseState::ADOPTED));
+	}
 	if (cell.consumer != &view || cell.serial != view.serial || cell.slot != p_slot || cell.pin.is_empty() || !slot.original_registry || !device) {
 		return false;
 	}
@@ -711,7 +897,7 @@ Error ExternalOutputOwner::select_preparation_tuple(uint32_t p_slot, uint32_t p_
 		return ERR_UNAVAILABLE;
 	}
 	auto &slot = slots[p_slot];
-	if (slot.original_pin.is_empty() || slot.pass_uses_closed || slot.state == LeaseState::RETIRING || !slot.preparation_reserved_count) {
+	if ((slot.original_pin.is_empty() && !slot.bootstrapped_fast_refresh) || slot.pass_uses_closed || slot.state == LeaseState::RETIRING || !slot.preparation_reserved_count) {
 		return ERR_UNAUTHORIZED;
 	}
 	if (config.profile == ExternalOutputConfig::INSTANCE_192 || config.profile == ExternalOutputConfig::INDEXED_144) {
@@ -862,7 +1048,7 @@ Error ExternalOutputOwner::bind_preparation_rows(uint32_t p_slot, uint32_t p_cou
 	if (slot.preparation_reserved_count) {
 		return ERR_ALREADY_IN_USE;
 	}
-	if (slot.state != LeaseState::RESERVED || slot.original_pin.is_empty() || !slot.lease_serial ||
+	if (slot.state != LeaseState::RESERVED || (slot.original_pin.is_empty() && !slot.bootstrapped_fast_refresh) || !slot.lease_serial ||
 			!slot.surfaces || !slot.surfaces_placement || !slot.surface_count || slot.publication_closed) {
 		return ERR_UNAUTHORIZED;
 	}
@@ -1270,6 +1456,10 @@ Error ExternalOutputOwner::cancel_slot(uint32_t p_slot) {
 	}
 	cell.publication_closed = true;
 	cell.pass_uses_closed = true;
+	if (cell.bootstrapped_fast_refresh && rd) {
+		release_bootstrapped_slot(p_slot, rd);
+		return OK;
+	}
 	cell.state = LeaseState::RETIRING;
 	return OK;
 }
@@ -1399,8 +1589,9 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 	}
 	const auto &surface_cell = surface_cells[p_surface.cell];
 	const auto &original_source = generation_materials[p_surface.flattened_surface];
+	const bool indexed_surface_bootstrapped = is_indexed144 && surface_cell.slot < slot_count && slots[surface_cell.slot].bootstrapped_fast_refresh;
 	if (surface_cell.consumer != &p_surface || !p_surface.serial || surface_cell.serial != p_surface.serial ||
-			surface_cell.surface != p_surface.flattened_surface || surface_cell.pin.is_empty() ||
+			surface_cell.surface != p_surface.flattened_surface || (!indexed_surface_bootstrapped && surface_cell.pin.is_empty()) ||
 			p_surface.material_selection != original_source.material ||
 			p_surface.material_generation != original_source.generation) {
 		return ERR_UNAUTHORIZED;
@@ -1421,8 +1612,8 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 				slot_owner.publication_closed || slot_owner.pass_uses_closed ||
 				!slot_owner.surfaces || p_surface.flattened_surface >= slot_owner.surface_count ||
 				p_surface.geometry_source != &slot_owner.surfaces[p_surface.flattened_surface].geometry ||
-				!slot_owner.original_registry || slot_owner.original_pin.is_empty() ||
-				!slot_owner.original_registry->production_output_pin_matches(surface_cell.pin, slot_owner.original_request, *rd)) {
+				(!slot_owner.bootstrapped_fast_refresh && (!slot_owner.original_registry || slot_owner.original_pin.is_empty() ||
+						!slot_owner.original_registry->production_output_pin_matches(surface_cell.pin, slot_owner.original_request, *rd)))) {
 			return ERR_UNAUTHORIZED;
 		}
 	}
@@ -1493,6 +1684,16 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 			}
 			const uint32_t view_idx = s / config.max_inflight;
 			if (view_idx >= config.max_views || !views[view_idx].occupied || views[view_idx].closed) {
+				continue;
+			}
+			if (slot.bootstrapped_fast_refresh) {
+				if (slot.request.common.generation != generation || !slot.storage || !slot.guard_resources_ready) {
+					continue;
+				}
+				if (matched_slot == UINT32_MAX || slot.request.common.present_seq >= best_present_seq) {
+					matched_slot = s;
+					best_present_seq = slot.request.common.present_seq;
+				}
 				continue;
 			}
 			if (slot.request.common.generation != generation || views[view_idx].epoch != slot.request.view_epoch ||
@@ -1586,16 +1787,20 @@ Error ExternalOutputOwner::acquire_camera_view(const ExternalSurfaceSelection &p
 		proof.retained_host_snapshot = true;
 	}
 	auto &cell = view_cells[selected_cell];
-	const Error error = slot.original_registry->production_output_pin_borrow(slot.original_pin, *rd, cell.pin);
-	if (error != OK) {
-		return error;
+	if (!slot.bootstrapped_fast_refresh) {
+		const Error error = slot.original_registry->production_output_pin_borrow(slot.original_pin, *rd, cell.pin);
+		if (error != OK) {
+			return error;
+		}
 	}
 	const uint64_t serial = next_view_serial;
 	next_view_serial = serial == UINT64_MAX ? 0 : serial + 1;
 	if (slot.state == LeaseState::SEALED_RECORDED) {
 		slot.state = LeaseState::ADOPTED;
 	}
-	if (slot.native_camera_source.is_valid()) {
+	if (slot.bootstrapped_fast_refresh) {
+		cell.camera_source = camera_source;
+	} else if (slot.native_camera_source.is_valid()) {
 		cell.camera_source = slot.native_camera_source;
 	}
 	cell.consumer = &r_view;
@@ -1808,12 +2013,18 @@ Error ExternalOutputOwner::view_return(ExternalPacketViewLease &p_view) {
 		return ERR_INVALID_DATA;
 	}
 	auto &slot = slots[cell.slot];
-	if (!slot.original_registry || cell.pin.is_empty()) {
-		return ERR_INVALID_DATA;
-	}
-	const Error error = slot.original_registry->production_output_unpin(cell.pin);
-	if (error != OK) {
-		return error;
+	if (slot.bootstrapped_fast_refresh) {
+		if (!cell.pin.is_empty()) {
+			return ERR_INVALID_DATA;
+		}
+	} else {
+		if (!slot.original_registry || cell.pin.is_empty()) {
+			return ERR_INVALID_DATA;
+		}
+		const Error error = slot.original_registry->production_output_unpin(cell.pin);
+		if (error != OK) {
+			return error;
+		}
 	}
 	cell.camera_source.unref();
 	cell.consumer = nullptr;
@@ -1876,9 +2087,11 @@ Error ExternalOutputOwner::read_reserve_from_view(const ExternalPacketViewLease 
 	auto &slot = slots[p_view.slot];
 	// Borrow only the original view pin. Registry independently rechecks live
 	// original request/code/device and quoted unused cells before publishing.
-	const Error borrowed = slot.original_registry->production_output_pin_borrow(view_cell.pin, *device, cell.pin);
-	if (borrowed != OK) {
-		return borrowed;
+	if (!slot.bootstrapped_fast_refresh) {
+		const Error borrowed = slot.original_registry->production_output_pin_borrow(view_cell.pin, *device, cell.pin);
+		if (borrowed != OK) {
+			return borrowed;
+		}
 	}
 	const uint64_t serial = next_read_serial;
 	next_read_serial = serial == UINT64_MAX ? 0 : serial + 1;
@@ -2089,33 +2302,35 @@ Error ExternalOutputOwner::read_return(ExternalPacketBinding &p_read, bool p_may
 	}
 	auto &cell = read_cells[p_read.read_cell];
 	if (cell.consumer != &p_read || !p_read.serial || cell.serial != p_read.serial ||
-			cell.slot != p_read.slot || cell.slot >= slot_count || cell.pin.is_empty()) {
+			cell.slot != p_read.slot || cell.slot >= slot_count) {
 		return ERR_INVALID_DATA;
 	}
 	auto &slot = slots[cell.slot];
-	if (!slot.original_registry) {
+	if (!slot.bootstrapped_fast_refresh && (!slot.original_registry || cell.pin.is_empty())) {
 		return ERR_INVALID_DATA;
 	}
 	if (cell.state != ReadCell::State::RESERVED && cell.state != ReadCell::State::RECORDED && cell.state != ReadCell::State::UNKNOWN) {
 		return ERR_INVALID_DATA;
 	}
-	if (p_may_have_recorded_prefix) {
+	if (p_may_have_recorded_prefix && !slot.bootstrapped_fast_refresh) {
 		// A bool is not a recorded/completed receipt. Keep the original pin and
 		// finite cell until actual native settlement can resolve the prefix.
 		cell.state = ReadCell::State::UNKNOWN;
 	} else {
-		if (cell.state != ReadCell::State::RESERVED || cell.graph_count || cell.uncaptured_effect) {
+		if (!slot.bootstrapped_fast_refresh && (cell.state != ReadCell::State::RESERVED || cell.graph_count || cell.uncaptured_effect)) {
 			return ERR_BUSY;
 		}
-		if (!cell.previous_pin.is_empty()) {
-			const Error previous_error = slot.original_registry->production_output_unpin(cell.previous_pin);
-			if (previous_error != OK) {
-				return previous_error;
+		if (!slot.bootstrapped_fast_refresh) {
+			if (!cell.previous_pin.is_empty()) {
+				const Error previous_error = slot.original_registry->production_output_unpin(cell.previous_pin);
+				if (previous_error != OK) {
+					return previous_error;
+				}
 			}
-		}
-		const Error error = slot.original_registry->production_output_unpin(cell.pin);
-		if (error != OK) {
-			return error;
+			const Error error = slot.original_registry->production_output_unpin(cell.pin);
+			if (error != OK) {
+				return error;
+			}
 		}
 		read_clear_returned(cell);
 	}
@@ -2243,15 +2458,20 @@ Error ExternalOutputOwner::surface_acquire(uint32_t p_surface, ExternalSurfaceSe
 
 Error ExternalOutputOwner::find_generated_slot_for_capture(const Ref<RendererViewport::Viewport::CameraCapture> &p_capture, uint32_t &r_slot) const {
 	if (!admits_work() || config.profile != ExternalOutputConfig::INDEXED_144 ||
-			config.motion != ExternalOutputConfig::DISABLED || !config.capacity || p_capture.is_null()) {
+			!config.capacity || p_capture.is_null()) {
 		return ERR_UNAVAILABLE;
 	}
+	const bool motion_disabled = config.motion == ExternalOutputConfig::DISABLED;
 	uint32_t matched = UINT32_MAX;
 	for (uint32_t i = 0; i < slot_count; ++i) {
 		const auto &slot = slots[i];
+		if (!motion_disabled && !slot.bootstrapped_fast_refresh) {
+			continue;
+		}
 		if ((slot.state != LeaseState::SEALED_RECORDED && slot.state != LeaseState::ADOPTED) ||
 				slot.publication_closed || slot.pass_uses_closed || slot.generated_indexed_mesh.is_null() ||
-				!slot.scene_cull_bound || !slot.guard_resources_ready || slot.native_camera_source != p_capture) {
+				!slot.guard_resources_ready ||
+				(!slot.bootstrapped_fast_refresh && (!slot.scene_cull_bound || slot.native_camera_source != p_capture))) {
 			continue;
 		}
 		if (matched != UINT32_MAX) {
@@ -2287,8 +2507,8 @@ Error ExternalOutputOwner::slot_surface_acquire(uint32_t p_slot, uint32_t p_surf
 	auto &slot = slots[p_slot];
 	if ((slot.state != LeaseState::SEALED_RECORDED && slot.state != LeaseState::ADOPTED) ||
 			slot.publication_closed || slot.pass_uses_closed || !slot.surfaces || p_surface >= slot.surface_count ||
-			!slot.original_registry || slot.original_pin.is_empty() ||
-			!slot.original_registry->production_output_pin_matches(slot.original_pin, slot.original_request, *rd)) {
+			(!slot.bootstrapped_fast_refresh && (!slot.original_registry || slot.original_pin.is_empty() ||
+					!slot.original_registry->production_output_pin_matches(slot.original_pin, slot.original_request, *rd)))) {
 		return ERR_UNAUTHORIZED;
 	}
 	const auto &source = generation_materials[p_surface];
@@ -2317,9 +2537,11 @@ Error ExternalOutputOwner::slot_surface_acquire(uint32_t p_slot, uint32_t p_surf
 		return ERR_OUT_OF_MEMORY;
 	}
 	auto &cell = surface_cells[selected];
-	const Error error = slot.original_registry->production_output_pin_borrow(slot.original_pin, *device, cell.pin);
-	if (error != OK) {
-		return error;
+	if (!slot.bootstrapped_fast_refresh) {
+		const Error error = slot.original_registry->production_output_pin_borrow(slot.original_pin, *device, cell.pin);
+		if (error != OK) {
+			return error;
+		}
 	}
 	const uint64_t serial = next_surface_serial;
 	next_surface_serial = serial == UINT64_MAX ? 0 : serial + 1;
@@ -2357,7 +2579,9 @@ Error ExternalOutputOwner::surface_return(ExternalSurfaceSelection &p_surface) {
 		return ERR_INVALID_PARAMETER;
 	}
 	auto &cell = surface_cells[p_surface.cell];
-	if (cell.consumer != &p_surface || !p_surface.serial || cell.serial != p_surface.serial || p_surface.generation != generation || cell.pin.is_empty()) {
+	const bool slot_bootstrapped = cell.slot < slot_count && slots[cell.slot].bootstrapped_fast_refresh;
+	if (cell.consumer != &p_surface || !p_surface.serial || cell.serial != p_surface.serial || p_surface.generation != generation ||
+			(!slot_bootstrapped && cell.pin.is_empty())) {
 		return ERR_INVALID_DATA;
 	}
 	GDExtensionDeviceExit::Registry *registry = nullptr;
@@ -2386,14 +2610,16 @@ Error ExternalOutputOwner::surface_return(ExternalSurfaceSelection &p_surface) {
 			source = &generation_materials[cell.surface].geometry_source;
 		}
 		if (p_surface.generation != generation || !slot.surfaces || p_surface.geometry_source != source ||
-				!slot.original_registry || cell.pin.is_empty()) {
+				(!slot.bootstrapped_fast_refresh && (!slot.original_registry || cell.pin.is_empty()))) {
 			return ERR_INVALID_DATA;
 		}
-		registry = slot.original_registry;
+		registry = slot.bootstrapped_fast_refresh ? nullptr : slot.original_registry;
 	}
-	const Error error = registry->production_output_unpin(cell.pin);
-	if (error != OK) {
-		return error;
+	if (registry) {
+		const Error error = registry->production_output_unpin(cell.pin);
+		if (error != OK) {
+			return error;
+		}
 	}
 	cell.consumer = nullptr;
 	cell.serial = 0;

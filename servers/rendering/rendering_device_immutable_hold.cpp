@@ -419,10 +419,20 @@ Error RenderingDevice::_native_immutable_resource_eligibility_locked(RID rid, ui
 	if (const auto *buffer = _native_immutable_buffer(rid); buffer && buffer->qualification_return && buffer->qualification_return->use_closed.load()) {
 		return ERR_BUSY;
 	}
-	if (const auto *buffer = _native_immutable_buffer(rid); buffer && (buffer->transfer_worker_index >= 0 || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT))) {
-		return ERR_UNAVAILABLE;
+	if (auto *buffer = const_cast<Buffer *>(_native_immutable_buffer(rid))) {
+		if (buffer->transfer_worker_index >= 0 &&
+				_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
+			buffer->transfer_worker_index = -1;
+		}
+		if (buffer->transfer_worker_index >= 0 || buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) || buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT)) {
+			return ERR_UNAVAILABLE;
+		}
 	}
-	if (const auto *texture = texture_owner.owns(rid) ? texture_owner.get_or_null(rid) : nullptr) {
+	if (auto *texture = texture_owner.owns(rid) ? texture_owner.get_or_null(rid) : nullptr) {
+		if (texture->transfer_worker_index >= 0 &&
+				_transfer_worker_operation_completed_locked(uint32_t(texture->transfer_worker_index), texture->transfer_worker_operation)) {
+			texture->transfer_worker_index = -1;
+		}
 		auto *ts = RendererRD::TextureStorage::get_singleton();
 		const bool immutable_default_depth = ts && this == RenderingDevice::get_singleton() &&
 				(rid == ts->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH) ||

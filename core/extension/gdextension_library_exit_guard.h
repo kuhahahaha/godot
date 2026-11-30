@@ -1011,7 +1011,7 @@ private:
 
 	void production_metadata_pump();
 	void scene_phase_dispatch(RenderingDevice &);
-	void try_complete_pending_production_frame_maintenance(RenderingDevice &);
+	void try_complete_pending_production_frame_maintenance(RenderingDevice &, bool p_try_lock = false);
 	void scene_height_publish_recorded_locked(RenderingDevice &, uint64_t, Error = OK);
 	bool scene_phase_holder_matches_locked(const CleanupAction &, const RecordRef &, NormalRelayToken, bool);
 	uint64_t scene_phase_occurrence = 0;

@@ -612,6 +612,17 @@ Error ParticlesStorage::_production_output_service(GDExtensionDeviceExit::Produc
 		if (error != OK) {
 			return error;
 		}
+		for (uint32_t s = 0; s < owner.slot_count; ++s) {
+			if (owner.slots[s].bootstrapped_fast_refresh) {
+				if (storage->mesh_light_sort_rd) {
+					storage->mesh_light_sort_rd->unregister_external_light_slot(p_particles.get_id(), p_generation, s);
+				}
+				if (ParticlesDecalBridgeRD *decal_bridge = storage->get_decal_bridge_rd()) {
+					decal_bridge->unregister_external_decal_slot(p_particles.get_id(), p_generation, s);
+				}
+				owner.release_bootstrapped_slot(s, owner.device);
+			}
+		}
 		uint32_t unused = 0, returned = 0;
 		error = owner.generation_returnable(unused, returned);
 		if (error != OK) {

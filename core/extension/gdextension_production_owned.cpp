@@ -33,6 +33,7 @@
 #include "core/os/os.h"
 #include "core/os/thread.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_collision_scene_rd.h"
+#include <optional>
 #include "servers/rendering/rendering_device.h"
 
 #include <cstring>
@@ -2503,7 +2504,7 @@ Error Registry::production_maintenance_locked(ProductionRequest &request, Render
 	return drain_trace.result(error, "native_step_returned");
 }
 
-void Registry::try_complete_pending_production_frame_maintenance(RenderingDevice &rd) {
+void Registry::try_complete_pending_production_frame_maintenance(RenderingDevice &rd, bool p_try_lock) {
 	if (!rd.is_main_instance || rd.render_thread_id != Thread::get_caller_id() || !rd.driver || rd.native_finalization_returned ||
 			rd.frames.is_empty() || rd.draw_list.active || rd.compute_list.active || rd.raytracing_list.active ||
 			rd.frame_wait_draining.load(std::memory_order_acquire) || rd.production_recording_request ||
@@ -2530,7 +2531,35 @@ void Registry::try_complete_pending_production_frame_maintenance(RenderingDevice
 	if (!eligible || !owner_ptr || !expected_serial) {
 		return;
 	}
-	Lock lock(*this);
+	// When invoked from RenderingDevice::_ensure_recording_ready() (which may hold
+	// rd._thread_safe_), avoid blocking or borrowing an already-held Registry lock
+	// so lock ordering with unlock_mutex_for_call() remains strictly deadlock-free.
+	if (p_try_lock && Lock::owns(*this)) {
+		return;
+	}
+	std::optional<Lock> lock_opt;
+	if (p_try_lock) {
+		const uint64_t lock_deadline = OS::get_singleton()->get_ticks_usec() + 500000ull;
+		for (uint32_t lock_try = 0;; ++lock_try) {
+			lock_opt.emplace(*this, Lock::TRY_OR_BORROW);
+			if (lock_opt->is_locked()) {
+				break;
+			}
+			lock_opt.reset();
+			if (OS::get_singleton()->get_ticks_usec() >= lock_deadline) {
+				break;
+			}
+			OS::get_singleton()->delay_usec(lock_try < 40u ? 50u : 250u);
+		}
+		if (!lock_opt.has_value() || !lock_opt->is_locked()) {
+			return;
+		}
+	} else {
+		lock_opt.emplace(*this, Lock::BLOCK);
+		if (!lock_opt->is_locked()) {
+			return;
+		}
+	}
 	ProductionRequest *owner = nullptr;
 	for (auto *attachment : production_attachments) {
 		if (!attachment || attachment->held_device != &rd || !attachment->requests) {
@@ -2557,9 +2586,28 @@ void Registry::try_complete_pending_production_frame_maintenance(RenderingDevice
 	RenderingDevice::NativeDisposalBudget service;
 	service.passes = 256u;
 	service.receipts = 512u;
-	service.deadline_usec = OS::get_singleton()->get_ticks_usec() + 2000ull;
+	service.deadline_usec = p_try_lock ? UINT64_MAX : (OS::get_singleton()->get_ticks_usec() + 2000ull);
 	RenderingDevice::NativeDisposalUsage usage;
-	const Error step_err = rd._native_disposal_maintenance_step(service, usage, owner, nullptr, Ref<NativeHeightRange>(), in_place);
+	Error step_err = rd._native_disposal_maintenance_step(service, usage, owner, nullptr, Ref<NativeHeightRange>(), in_place);
+	if (p_try_lock) {
+		const uint64_t wait_deadline = OS::get_singleton()->get_ticks_usec() + 2000000ull;
+		for (uint32_t retry = 0; step_err == ERR_BUSY && rd.native_disposal_active.load(std::memory_order_acquire); ++retry) {
+			const uint32_t prev_work = usage.passes + usage.polls + usage.frees + usage.issues + usage.retains + usage.releases + usage.recycles;
+			if (prev_work == 0u) {
+				// No maintenance progress or fence poll occurred (e.g. pending qualification ticket or non-fence blocker);
+				// stop immediately instead of stalling the render thread.
+				break;
+			}
+			if (OS::get_singleton()->get_ticks_usec() >= wait_deadline) {
+				break;
+			}
+			if (usage.polls > 0u && usage.passes == 0u && usage.frees == 0u && usage.issues == 0u && usage.recycles == 0u) {
+				OS::get_singleton()->delay_usec(retry < 40u ? 50u : (retry < 120u ? 250u : 1000u));
+			}
+			usage = {};
+			step_err = rd._native_disposal_maintenance_step(service, usage, owner, nullptr, Ref<NativeHeightRange>(), in_place);
+		}
+	}
 	relock_mutex_after_call();
 	CRASH_COND(owner->serial != owner_serial || !owner->capture_inflight);
 	--owner->capture_inflight;

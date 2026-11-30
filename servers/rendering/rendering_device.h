@@ -1056,6 +1056,7 @@ public:
 	uint32_t _texture_alignment(Texture *p_texture) const;
 	static uint32_t _normalize_staging_region_size(int64_t p_size);
 	Error _texture_initialize(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, RDD::TextureLayout p_dst_layout, bool p_immediate_flush);
+	Error _texture_update_internal(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, bool p_skip_usage_check = false);
 	void _texture_check_shared_fallback(Texture *p_texture);
 	void _texture_update_shared_fallback(RID p_texture_rid, Texture *p_texture, bool p_for_writing);
 	void _texture_free_shared_fallback(Texture *p_texture);
@@ -2816,6 +2817,14 @@ private:
 	Error _check_transfer_worker_buffer(Buffer *p_buffer);
 	bool _transfer_worker_operation_completed_locked(uint32_t p_index, uint64_t p_operation);
 	void _settle_completed_mesh_buffer_upload_locked(RID p_buffer);
+
+public:
+	// Settle or mark pending TransferWorker uploads referenced by an external
+	// particle material uniform set so _submit_transfer_workers submits them and
+	// clears transfer_worker_index before native_immutable_hold_acquire runs.
+	bool settle_material_transfer_worker_uploads(RID p_uniform_set);
+
+private:
 	Error _check_transfer_worker_texture(Texture *p_texture);
 	Error _check_transfer_worker_vertex_array(VertexArray *p_vertex_array);
 	Error _check_transfer_worker_index_array(IndexArray *p_index_array);
@@ -3004,6 +3013,7 @@ private:
 	std::atomic<Error> frame_issue_error = OK;
 	int failed_wait_frame = -1;
 	std::atomic<bool> frame_wait_draining = false;
+	bool ensuring_production_maintenance = false;
 	Error _recording_fatal_error() const {
 		const Error issue_error = frame_issue_error.load();
 		if (issue_error != OK) {

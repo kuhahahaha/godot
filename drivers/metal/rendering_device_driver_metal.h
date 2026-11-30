@@ -140,18 +140,19 @@ protected:
 		RELEASE_AFTER_WARMUP,
 		PERSIST,
 	};
-	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES = 2;
-	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 2;
-	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 6;
-	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 8;
-	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 4;
+	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES = 10;
+	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 10;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 90;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 32;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 8;
 	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 32ull * 1024ull * 1024ull;
 	static constexpr uint64_t ARCHIVE_MAX_DISK_BYTES = ARCHIVE_MAX_BYTES_DEFAULT;
 	static constexpr uint32_t ARCHIVE_MAX_ENTRIES = 4096;
-	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 8;
+	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 24;
 	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 16ull * 1024ull * 1024ull;
-	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 2;
-	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 6;
+	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 6;
+	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 60;
+	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_SESSION_WINDOWS = 12;
 
 	Mutex archive_mutex;
 	// Serializes disk serializeToURL() flushes across both render and compute archives
@@ -198,6 +199,7 @@ protected:
 	uint32_t compute_archive_added_pipelines = 0;
 	uint32_t compute_archive_idle_frames = 0;
 	uint32_t compute_archive_open_frames = 0;
+	uint32_t compute_archive_session_windows = 0;
 	bool compute_archive_activity_this_frame = false;
 	bool compute_archive_dirty = false;
 	bool compute_archive_loaded_from_disk = false;
@@ -319,8 +321,8 @@ protected:
 		uint64_t last_used_tick = 0;
 	};
 
-	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 256;
-	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 256;
+	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 192;
+	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 128;
 	mutable Mutex pipeline_state_cache_mutex;
 	uint64_t render_pso_cache_lru_clock = 0;
 	uint64_t compute_pso_cache_lru_clock = 0;

@@ -2439,6 +2439,9 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_acquire_pipeline_
 }
 
 bool RenderingDeviceDriverMetal::_can_add_to_pipeline_archive(MTL::BinaryArchive *p_archive, bool p_is_compute) {
+	if (archive_disk_write_disabled.load(std::memory_order_acquire)) {
+		return false;
+	}
 	MutexLock lock(archive_mutex);
 	if (archive.get() != p_archive) {
 		return false;
@@ -2534,7 +2537,7 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 		if (p_archive->serializeToURL(target, &error)) {
 			const int64_t serialized_size = FileAccess::get_size(tmp_path);
 			if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > COMPUTE_ARCHIVE_MAX_DISK_BYTES) {
-				WARN_PRINT(vformat("Metal compute binary archive serialize skipped ('%s' is %.1f MiB, exceeds %s MiB cap); disabling further disk writes for this session.",
+				print_verbose(vformat("Metal compute binary archive serialize skipped ('%s' is %.1f MiB, exceeds %s MiB cap); disabling further disk writes for this session.",
 						p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(COMPUTE_ARCHIVE_MAX_DISK_BYTES / (1024ull * 1024ull))));
 				compute_archive_disk_write_disabled.store(true, std::memory_order_release);
 				DirAccess::remove_absolute(tmp_path);
@@ -2624,11 +2627,14 @@ void RenderingDeviceDriverMetal::_dispatch_compute_archive_release(NS::SharedPtr
 }
 
 void RenderingDeviceDriverMetal::_release_compute_archive_if_capped() {
-	if (pipeline_cache_mode != PipelineCacheMode::RELEASE_AFTER_WARMUP ||
+	if (pipeline_cache_mode == PipelineCacheMode::DISABLED ||
 			archive_tearing_down.load(std::memory_order_acquire) ||
 			!compute_archive_active.load(std::memory_order_acquire)) {
 		return;
 	}
+	// Release the in-memory MTL::BinaryArchive once the pipeline cap is reached so
+	// Apple Metal reclaims its uncompressed LLVM/AIR heap immediately; flush dirty
+	// additions to disk asynchronously and allow lazy rolling reopen on future bursts.
 	NS::SharedPtr<MTL::BinaryArchive> to_release;
 	bool need_serialize = false;
 	{
@@ -2637,7 +2643,8 @@ void RenderingDeviceDriverMetal::_release_compute_archive_if_capped() {
 			return;
 		}
 		to_release = std::move(compute_archive);
-		need_serialize = compute_archive_disk_backed && compute_archive_dirty;
+		need_serialize = compute_archive_disk_backed && compute_archive_dirty &&
+				!compute_archive_disk_write_disabled.load(std::memory_order_acquire);
 		compute_archive_known_keys.clear();
 		compute_archive_added_pipelines = 0;
 		compute_archive_idle_frames = 0;
@@ -2646,13 +2653,17 @@ void RenderingDeviceDriverMetal::_release_compute_archive_if_capped() {
 		compute_archive_dirty = false;
 		compute_archive_loaded_from_disk = false;
 		compute_archive_disk_backed = false;
-		compute_archive_released_after_warmup.store(true, std::memory_order_release);
+		++compute_archive_session_windows;
+		if (pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP &&
+				compute_archive_session_windows >= COMPUTE_ARCHIVE_MAX_SESSION_WINDOWS) {
+			compute_archive_released_after_warmup.store(true, std::memory_order_release);
+		}
 		compute_archive_active.store(false, std::memory_order_release);
 	}
 	if (!to_release) {
 		return;
 	}
-	print_verbose("Metal: releasing compute binary pipeline archive upon hitting warmup cap.");
+	print_verbose("Metal: releasing compute binary pipeline archive upon hitting pipeline cap to reclaim host memory.");
 	_dispatch_compute_archive_release(std::move(to_release), need_serialize);
 }
 
@@ -2670,7 +2681,9 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_ensure_compute_ar
 	{
 		MutexLock lock(compute_archive_mutex);
 		if (pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP && !p_enable_disk &&
-				compute_archive_released_after_warmup.load(std::memory_order_acquire)) {
+				(compute_archive_released_after_warmup.load(std::memory_order_acquire) ||
+						compute_archive_session_windows >= COMPUTE_ARCHIVE_MAX_SESSION_WINDOWS)) {
+			compute_archive_released_after_warmup.store(true, std::memory_order_release);
 			return nullptr;
 		}
 		if (compute_archive && (!p_enable_disk || compute_archive_disk_backed)) {
@@ -2678,13 +2691,24 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_ensure_compute_ar
 			return compute_archive;
 		}
 	}
-	if (pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP && !p_enable_disk) {
+	if (pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP && !p_enable_disk &&
+			(!compute_archive_disk_enabled.load(std::memory_order_acquire) ||
+					compute_archive_disk_write_disabled.load(std::memory_order_acquire))) {
 		return nullptr;
 	}
 
-	// Wait for any in-flight flush/release task so the on-disk compute archive is
-	// fully committed before lazily reopening a new rolling window.
-	_wait_compute_archive_flush_task();
+	// Never block the render thread waiting on an in-flight background flush/release;
+	// if one is still running, fall back to direct compile without archive for this call.
+	if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
+		MutexLock task_lock(archive_task_mutex);
+		if (compute_archive_flush_task != WorkerThreadPool::INVALID_TASK_ID) {
+			if (!p_enable_disk && !wtp->is_task_completed(compute_archive_flush_task)) {
+				return nullptr;
+			}
+			wtp->wait_for_task_completion(compute_archive_flush_task);
+			compute_archive_flush_task = WorkerThreadPool::INVALID_TASK_ID;
+		}
+	}
 	if (archive_tearing_down.load(std::memory_order_acquire)) {
 		return nullptr;
 	}
@@ -2745,6 +2769,12 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_ensure_compute_ar
 		if (archive_tearing_down.load(std::memory_order_acquire)) {
 			return nullptr;
 		}
+		if (pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP && !p_enable_disk &&
+				(compute_archive_released_after_warmup.load(std::memory_order_acquire) ||
+						compute_archive_session_windows >= COMPUTE_ARCHIVE_MAX_SESSION_WINDOWS)) {
+			compute_archive_released_after_warmup.store(true, std::memory_order_release);
+			return nullptr;
+		}
 		if (compute_archive && (!p_enable_disk || compute_archive_disk_backed)) {
 			compute_archive_activity_this_frame = true;
 			return compute_archive;
@@ -2766,95 +2796,61 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_ensure_compute_ar
 }
 
 void RenderingDeviceDriverMetal::_maybe_flush_compute_archive() {
-	if (pipeline_cache_mode == PipelineCacheMode::DISABLED || archive_tearing_down.load(std::memory_order_acquire)) {
+	if (pipeline_cache_mode == PipelineCacheMode::DISABLED ||
+			archive_tearing_down.load(std::memory_order_acquire) ||
+			!compute_archive_active.load(std::memory_order_acquire)) {
 		return;
 	}
-	if (pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP) {
-		if (!compute_archive_active.load(std::memory_order_acquire)) {
-			return;
-		}
-		NS::SharedPtr<MTL::BinaryArchive> to_release;
-		bool need_serialize = false;
-		{
-			MutexLock lock(compute_archive_mutex);
-			if (!compute_archive) {
-				compute_archive_active.store(false, std::memory_order_release);
-				return;
-			}
-			++compute_archive_open_frames;
-			if (compute_archive_activity_this_frame) {
-				compute_archive_activity_this_frame = false;
-				compute_archive_idle_frames = 0;
-			} else {
-				++compute_archive_idle_frames;
-			}
-			const bool idle_ready = compute_archive_idle_frames >= COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES;
-			const bool ceiling_reached = compute_archive_open_frames >= COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES;
-			const bool pipeline_cap_reached = compute_archive_added_pipelines >= COMPUTE_ARCHIVE_MAX_PIPELINES;
-			if (!idle_ready && !ceiling_reached && !pipeline_cap_reached) {
-				return;
-			}
-			to_release = std::move(compute_archive);
-			need_serialize = compute_archive_disk_backed && compute_archive_dirty;
-			compute_archive_known_keys.clear();
-			compute_archive_added_pipelines = 0;
-			compute_archive_idle_frames = 0;
-			compute_archive_open_frames = 0;
-			compute_archive_activity_this_frame = false;
-			compute_archive_dirty = false;
-			compute_archive_loaded_from_disk = false;
-			compute_archive_disk_backed = false;
-			compute_archive_released_after_warmup.store(true, std::memory_order_release);
-			compute_archive_active.store(false, std::memory_order_release);
-		}
-		if (!to_release) {
-			return;
-		}
-		print_verbose("Metal: releasing compute binary pipeline archive after warmup to reclaim host memory.");
-		_dispatch_compute_archive_release(std::move(to_release), need_serialize);
-		return;
-	}
-	NS::SharedPtr<MTL::BinaryArchive> to_flush;
+	// Release the in-memory MTL::BinaryArchive after idle frames (or cap/ceiling)
+	// so Apple Metal reclaims its ~500-900 MiB LLVM/AIR heap in steady state while
+	// persisting dirty entries to disk and allowing lazy rolling reopen on new bursts.
+	NS::SharedPtr<MTL::BinaryArchive> to_release;
+	bool need_serialize = false;
 	{
 		MutexLock lock(compute_archive_mutex);
-		if (!compute_archive || !compute_archive_disk_backed || !compute_archive_dirty) {
+		if (!compute_archive) {
+			compute_archive_active.store(false, std::memory_order_release);
 			return;
 		}
-		++compute_archive_idle_frames;
-		if (compute_archive_idle_frames < COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES) {
+		++compute_archive_open_frames;
+		if (compute_archive_activity_this_frame) {
+			compute_archive_activity_this_frame = false;
+			compute_archive_idle_frames = 0;
+		} else {
+			++compute_archive_idle_frames;
+		}
+		const bool idle_ready = compute_archive_idle_frames >= COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES;
+		const bool ceiling_reached = compute_archive_open_frames >= COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES;
+		const bool pipeline_cap_reached = compute_archive_added_pipelines >= COMPUTE_ARCHIVE_MAX_PIPELINES;
+		if (!idle_ready && !ceiling_reached && !pipeline_cap_reached) {
 			return;
 		}
-		to_flush = compute_archive;
-		compute_archive_dirty = false;
+		to_release = std::move(compute_archive);
+		need_serialize = compute_archive_disk_backed && compute_archive_dirty &&
+				!compute_archive_disk_write_disabled.load(std::memory_order_acquire);
+		const bool had_window_activity = (compute_archive_added_pipelines > 0) || !compute_archive_known_keys.is_empty();
+		compute_archive_known_keys.clear();
+		compute_archive_added_pipelines = 0;
 		compute_archive_idle_frames = 0;
-	}
-	if (!to_flush) {
-		return;
-	}
-	String cache_path = _pipeline_get_compute_cache_path();
-	if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
-		MutexLock task_lock(archive_task_mutex);
-		if (archive_tearing_down.load(std::memory_order_acquire)) {
-			return;
-		}
-		if (compute_archive_flush_task != WorkerThreadPool::INVALID_TASK_ID) {
-			if (!wtp->is_task_completed(compute_archive_flush_task)) {
-				MutexLock lock(compute_archive_mutex);
-				compute_archive_dirty = true;
-				return;
+		compute_archive_open_frames = 0;
+		compute_archive_activity_this_frame = false;
+		compute_archive_dirty = false;
+		compute_archive_loaded_from_disk = false;
+		compute_archive_disk_backed = false;
+		if (had_window_activity) {
+			++compute_archive_session_windows;
+			if (pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP &&
+					compute_archive_session_windows >= COMPUTE_ARCHIVE_MAX_SESSION_WINDOWS) {
+				compute_archive_released_after_warmup.store(true, std::memory_order_release);
 			}
-			wtp->wait_for_task_completion(compute_archive_flush_task);
-			compute_archive_flush_task = WorkerThreadPool::INVALID_TASK_ID;
 		}
-		MetalArchiveReleaseJob *job = memnew(MetalArchiveReleaseJob);
-		job->driver = this;
-		job->archive = std::move(to_flush);
-		job->cache_path = cache_path;
-		job->serialize = true;
-		compute_archive_flush_task = wtp->add_native_task(&_flush_compute_archive_task_func, job, false, "MetalComputeArchiveFlush");
+		compute_archive_active.store(false, std::memory_order_release);
+	}
+	if (!to_release) {
 		return;
 	}
-	_serialize_compute_archive_to_path(to_flush.get(), cache_path);
+	print_verbose("Metal: releasing idle compute binary pipeline archive to reclaim host memory.");
+	_dispatch_compute_archive_release(std::move(to_release), need_serialize);
 }
 
 void RenderingDeviceDriverMetal::_release_archive_task_func(void *p_userdata) {
@@ -3021,6 +3017,10 @@ bool RenderingDeviceDriverMetal::pipeline_cache_create(const Vector<uint8_t> &p_
 	compute_archive_disk_enabled.store(true, std::memory_order_release);
 	compute_archive_disk_write_disabled.store(false, std::memory_order_release);
 	compute_archive_released_after_warmup.store(false, std::memory_order_release);
+	{
+		MutexLock compute_lock(compute_archive_mutex);
+		compute_archive_session_windows = 0;
+	}
 
 	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	String cache_path = _pipeline_get_cache_path();
@@ -3109,6 +3109,7 @@ void RenderingDeviceDriverMetal::pipeline_cache_free() {
 		compute_archive_added_pipelines = 0;
 		compute_archive_idle_frames = 0;
 		compute_archive_open_frames = 0;
+		compute_archive_session_windows = 0;
 		compute_archive_activity_this_frame = false;
 		compute_archive_dirty = false;
 		compute_archive_loaded_from_disk = false;
@@ -4055,27 +4056,32 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		if (archive_fail_on_miss) {
 			options |= MTL::PipelineOptionFailOnBinaryArchiveMiss;
 		}
-		// Shared lock allows concurrent newRenderPipelineState reads across threads;
-		// exclusive lock guards addRenderPipelineFunctions & serializeToURL (BUG-189B).
-		// Strict lock order: archive_serialize_mutex -> archive_mutex.
+		// Non-blocking try_lock on archive_serialize_mutex so background serializeToURL()
+		// never stalls the render thread during Render PSO creation.
 		{
-			std::shared_lock<std::shared_mutex> read_lock(archive_serialize_mutex);
-			if (arc_loaded_from_disk && !archive_fail_on_miss) {
-				NS::Error *probe_err = nullptr;
-				pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &probe_err));
-				if (probe_err == nullptr && pipeline->state) {
-					arc_probed_hit = true;
-				} else {
-					pipeline->state.reset();
-				}
-			}
-			if (!pipeline->state) {
+			std::shared_lock<std::shared_mutex> read_lock(archive_serialize_mutex, std::try_to_lock);
+			if (!read_lock.owns_lock()) {
+				desc->setBinaryArchives(nullptr);
+				options &= ~MTL::PipelineOptionFailOnBinaryArchiveMiss;
 				pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
+			} else {
+				if (arc_loaded_from_disk && !archive_fail_on_miss) {
+					NS::Error *probe_err = nullptr;
+					pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &probe_err));
+					if (probe_err == nullptr && pipeline->state) {
+						arc_probed_hit = true;
+					} else {
+						pipeline->state.reset();
+					}
+				}
+				if (!pipeline->state) {
+					pipeline->state = NS::TransferPtr(device->newRenderPipelineState(desc.get(), options, nullptr, &error));
+				}
 			}
 		}
 		if (error == nullptr && pipeline->state && !arc_probed_hit && _can_add_to_pipeline_archive(arc, false)) {
-			std::unique_lock<std::shared_mutex> write_lock(archive_serialize_mutex);
-			if (_can_add_to_pipeline_archive(arc, false)) {
+			std::unique_lock<std::shared_mutex> write_lock(archive_serialize_mutex, std::try_to_lock);
+			if (write_lock.owns_lock() && _can_add_to_pipeline_archive(arc, false)) {
 				NS::Error *arc_err = nullptr;
 				if (arc->addRenderPipelineFunctions(desc.get(), &arc_err)) {
 					_record_pipeline_archive_addition(arc, false);
@@ -4337,28 +4343,30 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 		if (archive_fail_on_miss) {
 			options |= MTL::PipelineOptionFailOnBinaryArchiveMiss;
 		}
-		// Shared locks allow concurrent multi-threaded Metal PSO compilation;
-		// strict lock order: archive_serialize_mutex -> compute_archive_serialize_mutex -> *_mutex.
+		// Non-blocking try_lock on serialize mutexes so a background serializeToURL()
+		// flush NEVER stalls the render thread for seconds during PSO creation!
 		{
 			std::shared_lock<std::shared_mutex> main_read_lock(archive_serialize_mutex, std::defer_lock);
 			std::shared_lock<std::shared_mutex> compute_read_lock(compute_archive_serialize_mutex, std::defer_lock);
-			if (arc) {
-				main_read_lock.lock();
-			}
-			if (compute_arc) {
-				compute_read_lock.lock();
-			}
-			if (compute_arc && !already_in_compute_archive && compute_arc_loaded_from_disk && !archive_fail_on_miss) {
-				NS::Error *probe_err = nullptr;
-				state = NS::TransferPtr(device->newComputePipelineState(desc.get(), MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &probe_err));
-				if (probe_err == nullptr && state) {
-					compute_arc_probed_hit = true;
-				} else {
-					state.reset();
-				}
-			}
-			if (!state) {
+			const bool got_main = !arc || main_read_lock.try_lock();
+			const bool got_compute = !compute_arc || compute_read_lock.try_lock();
+			if (!got_main || !got_compute) {
+				desc->setBinaryArchives(nullptr);
+				options &= ~MTL::PipelineOptionFailOnBinaryArchiveMiss;
 				state = NS::TransferPtr(device->newComputePipelineState(desc.get(), options, nullptr, &error));
+			} else {
+				if (compute_arc && !already_in_compute_archive && compute_arc_loaded_from_disk && !archive_fail_on_miss) {
+					NS::Error *probe_err = nullptr;
+					state = NS::TransferPtr(device->newComputePipelineState(desc.get(), MTL::PipelineOptionFailOnBinaryArchiveMiss, nullptr, &probe_err));
+					if (probe_err == nullptr && state) {
+						compute_arc_probed_hit = true;
+					} else {
+						state.reset();
+					}
+				}
+				if (!state) {
+					state = NS::TransferPtr(device->newComputePipelineState(desc.get(), options, nullptr, &error));
+				}
 			}
 		}
 
@@ -4372,36 +4380,38 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 					}
 				}
 			} else if (compute_arc && can_cache) {
-				std::unique_lock<std::shared_mutex> write_lock(compute_archive_serialize_mutex);
-				bool can_add_compute = false;
-				{
-					MutexLock lock(compute_archive_mutex);
-					can_add_compute = (compute_archive.get() == compute_arc) &&
-							!compute_archive_known_keys.has(cache_key) &&
-							compute_archive_added_pipelines < COMPUTE_ARCHIVE_MAX_PIPELINES;
-				}
-				if (can_add_compute) {
-					NS::Error *arc_err = nullptr;
-					if (compute_arc->addComputePipelineFunctions(desc.get(), &arc_err)) {
+				std::unique_lock<std::shared_mutex> write_lock(compute_archive_serialize_mutex, std::try_to_lock);
+				if (write_lock.owns_lock()) {
+					bool can_add_compute = false;
+					{
 						MutexLock lock(compute_archive_mutex);
-						if (compute_archive.get() == compute_arc) {
-							compute_archive_known_keys.insert(cache_key);
-							++compute_archive_added_pipelines;
-							compute_archive_dirty = true;
-							compute_archive_idle_frames = 0;
-							compute_archive_activity_this_frame = true;
-							total_compute_archive_additions.fetch_add(1, std::memory_order_relaxed);
-							compute_archive_reached_cap = (pipeline_cache_mode == PipelineCacheMode::RELEASE_AFTER_WARMUP) &&
-									(compute_archive_added_pipelines >= COMPUTE_ARCHIVE_MAX_PIPELINES);
+						can_add_compute = (compute_archive.get() == compute_arc) &&
+								!compute_archive_disk_write_disabled.load(std::memory_order_acquire) &&
+								!compute_archive_known_keys.has(cache_key) &&
+								compute_archive_added_pipelines < COMPUTE_ARCHIVE_MAX_PIPELINES;
+					}
+					if (can_add_compute) {
+						NS::Error *arc_err = nullptr;
+						if (compute_arc->addComputePipelineFunctions(desc.get(), &arc_err)) {
+							MutexLock lock(compute_archive_mutex);
+							if (compute_archive.get() == compute_arc) {
+								compute_archive_known_keys.insert(cache_key);
+								++compute_archive_added_pipelines;
+								compute_archive_dirty = true;
+								compute_archive_idle_frames = 0;
+								compute_archive_activity_this_frame = true;
+								total_compute_archive_additions.fetch_add(1, std::memory_order_relaxed);
+								compute_archive_reached_cap = (compute_archive_added_pipelines >= COMPUTE_ARCHIVE_MAX_PIPELINES);
+							}
+						} else if (arc_err != nullptr) {
+							print_verbose(String("Metal compute binary archive addComputePipelineFunctions skipped: ") + arc_err->localizedDescription()->utf8String());
 						}
-					} else if (arc_err != nullptr) {
-						print_verbose(String("Metal compute binary archive addComputePipelineFunctions skipped: ") + arc_err->localizedDescription()->utf8String());
 					}
 				}
 			}
 			if (arc && !managed_by_compute_archive && _can_add_to_pipeline_archive(arc, true)) {
-				std::unique_lock<std::shared_mutex> write_lock(archive_serialize_mutex);
-				if (_can_add_to_pipeline_archive(arc, true)) {
+				std::unique_lock<std::shared_mutex> write_lock(archive_serialize_mutex, std::try_to_lock);
+				if (write_lock.owns_lock() && _can_add_to_pipeline_archive(arc, true)) {
 					NS::Error *arc_err = nullptr;
 					if (arc->addComputePipelineFunctions(desc.get(), &arc_err)) {
 						_record_pipeline_archive_addition(arc, true);

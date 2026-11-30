@@ -1111,14 +1111,52 @@ RenderingDevice::Buffer *RenderingDevice::_production_output_storage_buffer(RID 
 		return nullptr;
 	}
 	auto *buffer = _native_immutable_buffer(p_buffer);
-	if (!buffer || !buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT) ||
-			buffer->native_disposal.cell.is_null() || !buffer->native_disposal.cell->production_request) {
+	if (!buffer || !buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT)) {
+		return nullptr;
+	}
+	if (production_output_fast_refresh.active && render_thread_id == Thread::get_caller_id() && buffer->native_disposal.cell.is_null()) {
+		return buffer;
+	}
+	if (buffer->native_disposal.cell.is_null() || !buffer->native_disposal.cell->production_request) {
 		return nullptr;
 	}
 	return buffer;
 }
 
 Error RenderingDevice::_buffer_initialize(Buffer *p_buffer, Span<uint8_t> p_data, uint32_t p_required_align) {
+	// G3: When a particle qualification ticket is active on the current frame,
+	// route unrelated render-thread buffer creation uploads (e.g. RmlUi / PerfHud /
+	// scene meshes) through the render-thread staging pool instead of a shared
+	// TransferWorker. Otherwise drawing those unrelated buffers seals the shared
+	// TransferWorker (qualification_batch_sealed) and burns ticket->worker_credits.
+	if (p_data.size() > 0 && p_required_align <= 32 &&
+			render_thread_id == Thread::get_caller_id() &&
+			!frames.is_empty() && uint32_t(frame) < frames.size() &&
+			!frames[frame].qualification_tickets.is_empty() &&
+			!qualification_recording && !production_recording_request &&
+			!draw_list.active && !compute_list.active && !raytracing_list.active &&
+			p_buffer->usage.has_flag(RDD::BUFFER_USAGE_TRANSFER_TO_BIT) &&
+			!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) &&
+			!p_buffer->usage.has_flag(RDD::BUFFER_USAGE_SHADER_BINDING_TABLE_BIT) &&
+			p_buffer->native_disposal.cell.is_null() && !p_buffer->qualification_return &&
+			_recording_error() == OK) {
+		bool created_tracker = false;
+		if (p_buffer->draw_tracker == nullptr) {
+			p_buffer->draw_tracker = RDG::resource_tracker_create();
+			p_buffer->draw_tracker->buffer_driver_id = p_buffer->driver_id;
+			created_tracker = true;
+		}
+		const Error update_error = _buffer_update(p_buffer, RID(), 0, p_data.size(), p_data.ptr());
+		if (update_error != OK) {
+			if (created_tracker) {
+				RDG::resource_tracker_free(p_buffer->draw_tracker);
+				p_buffer->draw_tracker = nullptr;
+			}
+			return update_error;
+		}
+		return OK;
+	}
+
 	uint32_t transfer_worker_offset;
 	TransferWorker *transfer_worker = _acquire_transfer_worker(p_data.size(), p_required_align, transfer_worker_offset);
 	ERR_FAIL_NULL_V(transfer_worker, ERR_BUSY);
@@ -1198,8 +1236,8 @@ void RenderingDevice::_trim_idle_staging_buffers() {
 		return;
 	}
 	constexpr uint64_t STAGING_IDLE_FRAMES = 4;
-	constexpr uint64_t STAGING_FLOOR_BYTES = 8u * 1024u * 1024u;
-	constexpr uint32_t TRANSFER_WORKER_TRIM_BYTES = 4u * 1024u * 1024u;
+	constexpr uint64_t STAGING_FLOOR_BYTES = 2u * 1024u * 1024u;
+	constexpr uint32_t TRANSFER_WORKER_TRIM_BYTES = 1u * 1024u * 1024u;
 	uint32_t freed_buffers = 0;
 
 	auto trim_pool = [&](StagingBuffers &p_staging) {
@@ -1522,8 +1560,9 @@ Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_
 	if (native_immutable_resource_is_retiring(p_buffer_id) || (native_immutable_resource_is_held(p_buffer_id) && !_production_output_fast_refresh_buffer_permitted(p_buffer_id))) {
 		return ERR_BUSY;
 	}
-	if (_recording_error() != OK) {
-		return _recording_error();
+	const Error rec_error = (!p_progress && !p_source && !qualification_recording && !production_recording_request) ? _ensure_recording_ready() : _recording_error();
+	if (rec_error != OK) {
+		return rec_error;
 	}
 	if (p_source) {
 		if (p_progress || !p_source->segments || p_source->segment_stride < sizeof(GDExtensionDeviceExit::BufferUploadSourceSegment) || p_source->segment_stride % alignof(GDExtensionDeviceExit::BufferUploadSourceSegment) || !p_source->capacity || p_source->count >= p_source->capacity || p_source->consumed > p_size || p_buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
@@ -1959,6 +1998,19 @@ Error RenderingDevice::_ensure_recording_ready() {
 			driver != nullptr && !frames.is_empty() && uint32_t(frame) < frames.size();
 
 	if (can_resume_frame) {
+		// Finish pending production-owned frame maintenance on the render thread so
+		// unrelated RD callers (e.g. StyleBoxFlat / PerfHud / RmlUi) between frames
+		// don't fail with ERR_BUSY while a production_owner continuation is idle.
+		if (has_pending_production_frame_maintenance() &&
+				!ensuring_production_maintenance &&
+				!native_disposal_budget &&
+				native_disposal_continuation.scene_selection.cell.is_null() &&
+				native_disposal_continuation.height_selection.is_null()) {
+			ensuring_production_maintenance = true;
+			GDExtensionDeviceExit::Registry::get_singleton().try_complete_pending_production_frame_maintenance(*this, true);
+			ensuring_production_maintenance = false;
+		}
+
 		// Finish ordinary (non-production, non-selected) disposal continuation without theft.
 		if (native_disposal_active.load(std::memory_order_acquire) &&
 				!native_disposal_continuation.production_owner &&
@@ -2759,8 +2811,17 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 			frames[frame].textures_to_dispose_of.push_back(*failed_texture);
 			texture_owner.free(id);
 		};
+		const bool use_direct_staging_upload = !p_cell && !p_native_disposal && !immediate_flush &&
+				render_thread_id == Thread::get_caller_id() &&
+				!frames.is_empty() && uint32_t(frame) < frames.size() &&
+				!frames[frame].qualification_tickets.is_empty() &&
+				!qualification_recording && !production_recording_request &&
+				!draw_list.active && !compute_list.active && !raytracing_list.active &&
+				_recording_error() == OK;
 		for (uint32_t i = 0; i < format.array_layers; i++) {
-			const Error initialize_error = _texture_initialize(id, i, data[i], dst_layout, immediate_flush);
+			const Error initialize_error = use_direct_staging_upload
+					? _texture_update_internal(id, i, data[i], true)
+					: _texture_initialize(id, i, data[i], dst_layout, immediate_flush);
 			if (initialize_error != OK) {
 				// ERR_BUSY can mean an issued transfer is still unresolved. Keep
 				// that owner for the existing shutdown/fence recovery path; freeing
@@ -2772,7 +2833,7 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 			}
 		}
 
-		if (texture.draw_tracker != nullptr) {
+		if (!use_direct_staging_upload && texture.draw_tracker != nullptr) {
 			texture.draw_tracker->usage = use_general_in_copy_queues ? RDG::RESOURCE_USAGE_GENERAL : RDG::RESOURCE_USAGE_COPY_TO;
 		}
 	}
@@ -3332,12 +3393,17 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 }
 
 Error RenderingDevice::texture_update(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data) {
+	return _texture_update_internal(p_texture, p_layer, p_data, false);
+}
+
+Error RenderingDevice::_texture_update_internal(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, bool p_skip_usage_check) {
 	if (native_immutable_resource_is_held(p_texture) || native_immutable_resource_is_retiring(p_texture)) {
 		return ERR_BUSY;
 	}
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
-	if (_recording_error() != OK) {
-		return _recording_error();
+	const Error rec_error = (!qualification_recording && !production_recording_request) ? _ensure_recording_ready() : _recording_error();
+	if (rec_error != OK) {
+		return rec_error;
 	}
 
 	ERR_FAIL_COND_V_MSG(draw_list.active, ERR_INVALID_PARAMETER, "Updating textures is forbidden during creation of a draw list.");
@@ -3358,7 +3424,7 @@ Error RenderingDevice::texture_update(RID p_texture, uint32_t p_layer, const Vec
 	ERR_FAIL_COND_V_MSG(texture->bound, ERR_CANT_ACQUIRE_RESOURCE,
 			"Texture can't be updated while a draw list that uses it as part of a framebuffer is being created. Ensure the draw list is finalized (and that the color/depth texture using it is not set to `RenderingDevice.FINAL_ACTION_CONTINUE`) to update this texture.");
 
-	ERR_FAIL_COND_V_MSG(!(texture->usage_flags & TEXTURE_USAGE_CAN_UPDATE_BIT), ERR_INVALID_PARAMETER, "Texture requires the `RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT` to be set to be updatable.");
+	ERR_FAIL_COND_V_MSG(!p_skip_usage_check && !(texture->usage_flags & TEXTURE_USAGE_CAN_UPDATE_BIT), ERR_INVALID_PARAMETER, "Texture requires the `RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT` to be set to be updatable.");
 
 	uint32_t layer_count = _texture_layer_count(texture);
 	ERR_FAIL_COND_V(p_layer >= layer_count, ERR_INVALID_PARAMETER);
@@ -6680,7 +6746,9 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 					buffer = vertex_buffer_owner.get_or_null(buffer_id);
 
 					ERR_FAIL_COND_V_MSG(!(buffer->usage.has_flag(RDD::BUFFER_USAGE_STORAGE_BIT)), RID(), "Vertex buffer supplied (binding: " + itos(uniform.binding) + ") was not created with storage flag.");
-				} else if ((p_production || _production_output_fast_refresh_buffer_permitted(buffer_id)) && index_buffer_owner.owns(buffer_id)) {
+				} else if ((p_production || _production_output_fast_refresh_buffer_permitted(buffer_id) ||
+								   (production_output_fast_refresh.active && render_thread_id == Thread::get_caller_id())) &&
+						index_buffer_owner.owns(buffer_id)) {
 					buffer = _production_output_storage_buffer(buffer_id);
 				}
 				ERR_FAIL_NULL_V_MSG(buffer, RID(), "Storage buffer supplied (binding: " + itos(uniform.binding) + ") is invalid.");
@@ -10906,6 +10974,43 @@ void RenderingDevice::_settle_completed_mesh_buffer_upload_locked(RID rid) {
 	if (_transfer_worker_operation_completed_locked(uint32_t(buffer->transfer_worker_index), buffer->transfer_worker_operation)) {
 		buffer->transfer_worker_index = -1;
 	}
+}
+
+bool RenderingDevice::settle_material_transfer_worker_uploads(RID p_uniform_set) {
+	if (!p_uniform_set.is_valid() || render_thread_id != Thread::get_caller_id()) {
+		return true;
+	}
+	_THREAD_SAFE_METHOD_
+	if (!uniform_set_owner.owns(p_uniform_set)) {
+		return true;
+	}
+	const HashSet<RID> *deps = reverse_dependency_map.getptr(p_uniform_set);
+	if (!deps || deps->is_empty()) {
+		return true;
+	}
+	bool all_ready = true;
+	for (const RID &dep : *deps) {
+		if (Buffer *buffer = const_cast<Buffer *>(_native_immutable_buffer(dep))) {
+			if (buffer->transfer_worker_index >= 0) {
+				(void)_check_transfer_worker_buffer(buffer);
+				if (buffer->transfer_worker_index >= 0) {
+					all_ready = false;
+				}
+			}
+		} else if (Texture *tex = texture_owner.owns(dep) ? texture_owner.get_or_null(dep) : nullptr) {
+			Texture *cur = tex;
+			while (cur) {
+				if (cur->transfer_worker_index >= 0) {
+					(void)_check_transfer_worker_texture(cur);
+					if (cur->transfer_worker_index >= 0) {
+						all_ready = false;
+					}
+				}
+				cur = cur->owner.is_valid() ? texture_owner.get_or_null(cur->owner) : nullptr;
+			}
+		}
+	}
+	return all_ready;
 }
 
 Error RenderingDevice::_check_transfer_worker_texture(Texture *texture) {
@@ -19085,31 +19190,8 @@ bool RenderingDevice::_production_resource_slot_permitted(const GDExtensionDevic
 	return _production_resource_permitted(rid);
 }
 
-bool RenderingDevice::_production_output_fast_refresh_buffer_permitted(RID p_rid) const {
-	if (!production_output_fast_refresh.active || production_output_fast_refresh.count == 0 || render_thread_id != Thread::get_caller_id() || p_rid.is_null()) {
-		return false;
-	}
-	auto *self = const_cast<RenderingDevice *>(this);
-	const Buffer *buffer = self->_production_output_storage_buffer(p_rid);
-	if (!buffer || buffer->native_disposal.cell.is_null()) {
-		return false;
-	}
-	const auto &physical = **buffer->native_disposal.cell;
-	if (physical.state != NativeDisposalWitness::State::LIVE) {
-		return false;
-	}
-	const uint32_t count = production_output_fast_refresh.count;
-	for (uint32_t i = 0; i < count; ++i) {
-		const ProductionOutputFastRefreshEntry &entry = production_output_fast_refresh.entry_at(i);
-		if (physical.production_request == entry.request &&
-				physical.production_request_serial == entry.request_serial &&
-				physical.production_pin_serial == entry.pin_serial &&
-				physical.production_group_serial == entry.owned_group) {
-			return true;
-		}
-	}
-	return false;
-}
+// _production_output_fast_refresh_buffer_permitted is defined in rendering_device_output_read.cpp
+// where ExternalOutputOwner / ExternalOutputStorage are complete types.
 
 // An existing request's exact reverse pins permit these mechanical resources
 // only during its core-owned record borrow. This is not an admission issuer.

@@ -336,6 +336,7 @@ class ExternalPipelinePreparation {
 	uint32_t transforms_source_count = 0;
 	uint64_t geometry_reserved_group = 0, material_reserved_group = 0;
 	bool bank_groups_reserved = false;
+	bool bootstrapped_fast_refresh = false;
 	RID *pipeline_original_root = nullptr;
 	// Scratch observation only. Original owner keeps its retained lease private.
 	Error _transforms_sources(RD::ProductionOutputUniformSource (&)[3], uint32_t &, RID p_shader = RID()) const;

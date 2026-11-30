@@ -48,7 +48,7 @@
 namespace RendererRD {
 Error ExternalPipelinePreparation::_transforms_sources(RD::ProductionOutputUniformSource (&sources)[3], uint32_t &count, RID p_shader) const {
 	const auto &slot = owner->slots[owner_slot];
-	if (!slot.storage || !slot.owned_group) {
+	if (!slot.storage || (!slot.owned_group && !slot.bootstrapped_fast_refresh)) {
 		return ERR_UNAUTHORIZED;
 	}
 	auto source_for_role = [&](uint32_t role) {
@@ -113,14 +113,77 @@ Error ExternalPipelinePreparation::_transforms_sources(RD::ProductionOutputUnifo
 }
 
 Error ParticlesStorage::_external_transforms_prepare_owned_prefix(ExternalPipelinePreparation &row) {
-	if (!row.owner || !row.pipeline_scope || !row.pipeline_pin || !row.transforms_owned_group || row.backend_error != OK ||
+	if (!row.owner || row.backend_error != OK ||
 			row.finish_complete || row.transforms_uniform_set.is_valid() || !row.material.is_valid() || row.owner_slot >= row.owner->slot_count) {
 		return ERR_UNAUTHORIZED;
 	}
 	auto &owner = *row.owner;
 	auto &slot = owner.slots[row.owner_slot];
 	if (!owner.device || owner.device != RD::get_singleton() || !owner.device->native_immutable_is_render_thread() ||
-			row.pipeline_pin != &slot.original_pin || slot.publication_closed || slot.pass_uses_closed) {
+			slot.publication_closed || slot.pass_uses_closed) {
+		return ERR_UNAUTHORIZED;
+	}
+	if (row.bootstrapped_fast_refresh && slot.bootstrapped_fast_refresh) {
+		RD::ProductionOutputUniformSource sources[3];
+		uint32_t count = 0;
+		const RID shader_rid = row.material.get_snapshot().shader;
+		const Error planned = row._transforms_sources(sources, count, shader_rid);
+		if (planned != OK) {
+			return planned;
+		}
+		const uint32_t set_format = owner.device->_shader_get_uniform_set_format(shader_rid, 2);
+		if (set_format != 0) {
+			for (uint32_t c = 0; c < slot.cached_transforms_count; ++c) {
+				const auto &cached = slot.cached_transforms_sets[c];
+				if (cached.set_format == set_format && cached.buffer_count == count &&
+						cached.uniform_set.is_valid() && owner.device->uniform_set_is_valid(cached.uniform_set)) {
+					bool match = true;
+					for (uint32_t i = 0; i < count; ++i) {
+						if (cached.buffers[i] != sources[i].buffer) {
+							match = false;
+							break;
+						}
+					}
+					if (match) {
+						row.transforms_uniform_set = cached.uniform_set;
+						row.transforms_set_format = set_format;
+						row.transforms_source_count = count;
+						for (uint32_t i = 0; i < count; ++i) {
+							row.transforms_source_buffers[i] = sources[i].buffer;
+						}
+						return OK;
+					}
+				}
+			}
+		}
+		Vector<RD::Uniform> uniforms;
+		uniforms.resize(count);
+		for (uint32_t i = 0; i < count; ++i) {
+			uniforms.write[i] = RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, i, sources[i].buffer);
+		}
+		const RID created = owner.device->uniform_set_create(uniforms, shader_rid, 2);
+		if (created.is_null()) {
+			return owner.device->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
+		}
+		row.transforms_uniform_set = created;
+		row.transforms_set_format = set_format;
+		row.transforms_source_count = count;
+		for (uint32_t i = 0; i < count; ++i) {
+			row.transforms_source_buffers[i] = sources[i].buffer;
+		}
+		if (set_format != 0 && slot.cached_transforms_count < ExternalOutputOwner::Slot::CACHED_TRANSFORMS_CAPACITY) {
+			auto &entry = slot.cached_transforms_sets[slot.cached_transforms_count++];
+			entry.uniform_set = created;
+			entry.owned_group = 0;
+			entry.set_format = set_format;
+			entry.buffer_count = count;
+			for (uint32_t i = 0; i < count; ++i) {
+				entry.buffers[i] = sources[i].buffer;
+			}
+		}
+		return OK;
+	}
+	if (!row.pipeline_scope || !row.pipeline_pin || !row.transforms_owned_group || row.pipeline_pin != &slot.original_pin) {
 		return ERR_UNAUTHORIZED;
 	}
 	RD::ProductionOutputUniformSource sources[3];
@@ -280,7 +343,9 @@ Error ParticlesStorage::particles_external_view_acquire(const ExternalSurfaceSel
 		return error;
 	};
 	const auto &surface_cell = owner.surface_cells[surface.cell];
-	if (surface_cell.consumer != &surface || surface_cell.serial != surface.serial || surface_cell.pin.is_empty()) {
+	const bool indexed_bootstrapped = owner.config.profile == ExternalOutputConfig::INDEXED_144 &&
+			surface_cell.slot < owner.slot_count && owner.slots[surface_cell.slot].bootstrapped_fast_refresh;
+	if (surface_cell.consumer != &surface || surface_cell.serial != surface.serial || (!indexed_bootstrapped && surface_cell.pin.is_empty())) {
 		return trace_failure(ERR_UNAUTHORIZED, 1);
 	}
 	if (!::RenderDataRD::admission_succeeded(render_data->admit_camera_status()) ||
@@ -598,6 +663,10 @@ Error ExternalPipelinePreparation::_prospective_admission(RID p_shader, uint64_t
 			material_plan.pipeline.dependencies[0] != p_shader || material_plan.pipeline.kind != RD::NativeProspectiveSymbol::FUTURE_RENDER_PIPELINE) {
 		return traced("material_plan_identity", ERR_INVALID_DATA);
 	}
+	if (bootstrapped_fast_refresh && owner->slots[owner_slot].bootstrapped_fast_refresh) {
+		r_material_plan = std::move(material_plan);
+		return traced("complete", OK);
+	}
 	MeshStorage::NativeProspectiveGeometryPlan geometry_plan;
 	error = MeshStorage::_native_hold_prospective_geometry(*source_geometry, p_input_mask, p_geometry, max_resources, geometry_plan);
 	if (error != OK) {
@@ -900,6 +969,13 @@ Error ExternalPipelinePreparation::_pipeline_preflight() {
 		return ERR_ALREADY_IN_USE;
 	}
 	auto *rd = RenderingDevice::get_singleton();
+	if (bootstrapped_fast_refresh) {
+		if (!rd || !rd->native_immutable_is_render_thread() || !owner || owner_slot >= owner->slot_count ||
+				!owner->slots[owner_slot].bootstrapped_fast_refresh || source_sealed) {
+			return ERR_UNAUTHORIZED;
+		}
+		return created_pipeline.is_valid() ? ERR_ALREADY_IN_USE : OK;
+	}
 	if (!rd || !pipeline_pin || !pipeline_owned_group || !pipeline_original_root) {
 		return ERR_UNCONFIGURED;
 	}
@@ -924,6 +1000,26 @@ Error ExternalPipelinePreparation::_cleanup_preflight() {
 	return registry.production_output_preparation_cleanup_matches_locked(*pipeline_scope, *rd, request);
 }
 RID ExternalPipelinePreparation::_create_pipeline(RID p_shader, RenderingDevice::FramebufferFormatID p_framebuffer_format, RenderingDevice::VertexFormatID p_vertex_format, RenderingDevice::RenderPrimitive p_render_primitive, const RenderingDevice::PipelineRasterizationState &p_rasterization_state, const RenderingDevice::PipelineMultisampleState &p_multisample_state, const RenderingDevice::PipelineDepthStencilState &p_depth_stencil_state, const RenderingDevice::PipelineColorBlendState &p_blend_state, BitField<RenderingDevice::PipelineDynamicStateFlags> p_dynamic_state_flags, uint32_t p_for_render_pass, const Vector<RenderingDevice::PipelineSpecializationConstant> &p_specialization_constants) {
+	if (bootstrapped_fast_refresh) {
+		auto *rd = RenderingDevice::get_singleton();
+		if (finish_complete || source_sealed || !rd || !rd->native_immutable_is_render_thread() ||
+				!owner || owner_slot >= owner->slot_count || !owner->slots[owner_slot].bootstrapped_fast_refresh ||
+				created_pipeline.is_valid() || owned_pipeline_root.is_valid()) {
+			last_error = ERR_UNCONFIGURED;
+			return RID();
+		}
+		const RID created = rd->render_pipeline_create(p_shader, p_framebuffer_format, p_vertex_format, p_render_primitive,
+				p_rasterization_state, p_multisample_state, p_depth_stencil_state, p_blend_state, p_dynamic_state_flags,
+				p_for_render_pass, p_specialization_constants);
+		if (created.is_null()) {
+			last_error = ERR_CANT_CREATE;
+			return RID();
+		}
+		last_error = OK;
+		owned_pipeline_root = created;
+		created_pipeline = created;
+		return created_pipeline;
+	}
 	if (finish_complete || !pipeline_pin || !pipeline_owned_group || !pipeline_original_root || pipeline_original_root->is_valid()) {
 		last_error = ERR_UNCONFIGURED;
 		return RID();

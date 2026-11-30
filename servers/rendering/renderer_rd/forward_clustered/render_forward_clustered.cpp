@@ -446,6 +446,10 @@ void RenderForwardClustered::_prepare_external_color(const RenderListParameters 
 		// does not fold these surfaces into an ordinary instance repeat.
 		const auto selected = _select_native_surface_pipeline<PASS_MODE_COLOR>(p_params, element, p_params.element_info[i]);
 		const auto request = _external_pipeline_request(p_params, element, selected);
+		if (element.material && element.material->uniform_set.is_valid() &&
+				!RD::get_singleton()->settle_material_transfer_worker_uploads(element.material->uniform_set)) {
+			continue;
+		}
 		RendererRD::ExternalPacketViewLease view;
 		if (particles_storage->particles_external_view_acquire(surface, p_params.external_prepared_render_data, view) != OK) {
 			continue;
@@ -6204,7 +6208,7 @@ Error RenderForwardClustered::external_pipeline_prepare(const RendererRD::Extern
 	// charge and preparation opportunity. This method never creates that grant.
 	if (!r_preparation.owner || r_preparation.owner != p_surface.owner || r_preparation.source_sealed ||
 			!r_preparation.serial || r_preparation.generation != p_surface.generation || !r_preparation.max_resources ||
-			!r_preparation.pipeline_pin || !r_preparation.pipeline_owned_group || !r_preparation.pipeline_original_root ||
+			(!r_preparation.bootstrapped_fast_refresh && (!r_preparation.pipeline_pin || !r_preparation.pipeline_owned_group || !r_preparation.pipeline_original_root)) ||
 			!p_surface.geometry_source || !p_surface.geometry_source->is_valid()) {
 		return fail(ERR_UNCONFIGURED);
 	}

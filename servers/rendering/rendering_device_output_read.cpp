@@ -166,6 +166,37 @@ Error RenderingDevice::_production_output_replay_adopted_record(RendererRD::Exte
 		return ERR_UNAVAILABLE;
 	}
 	const auto &slot = owner.slots[slot_index];
+	if (slot.bootstrapped_fast_refresh) {
+		if ((slot.state != RendererRD::ExternalOutputOwner::LeaseState::ADOPTED &&
+					slot.state != RendererRD::ExternalOutputOwner::LeaseState::SEALED_RECORDED) ||
+				!slot.storage || slot.publication_closed || slot.pass_uses_closed) {
+			return ERR_UNAVAILABLE;
+		}
+		const auto &geometry = row.geometry[row.selected_geometry];
+		const auto &material = row.material.get_snapshot();
+		const RID commands = slot.storage->resources[RendererRD::ExternalOutputStorage::PROTECTED_COMMANDS].rid;
+		const uint64_t command_offset = uint64_t(surface_index) * 20;
+		const RID vertex_array = geometry.get_vertex_array();
+		const RID index_array = geometry.get_index_array();
+		if (!row.created_pipeline.is_valid() || !row.transforms_uniform_set.is_valid() || !commands.is_valid() ||
+				!vertex_array.is_valid() || command_offset > UINT32_MAX) {
+			return ERR_INVALID_DATA;
+		}
+		draw_list_bind_render_pipeline(list, row.created_pipeline);
+		draw_list_bind_vertex_array(list, vertex_array);
+		if (index_array.is_valid()) {
+			draw_list_bind_index_array(list, index_array);
+		}
+		if (material.uniform_set.is_valid()) {
+			draw_list_bind_uniform_set(list, material.uniform_set, material.uniform_set_index);
+		}
+		draw_list_bind_uniform_set(list, row.transforms_uniform_set, 2);
+		if (push && push_bytes) {
+			draw_list_set_push_constant(list, push, push_bytes);
+		}
+		draw_list_draw_indirect(list, index_array.is_valid(), commands, uint32_t(command_offset), 1, 20);
+		return OK;
+	}
 	if (slot.state != RendererRD::ExternalOutputOwner::LeaseState::ADOPTED || !slot.storage ||
 			slot.publication_closed || slot.pass_uses_closed || slot.original_pin.is_empty() || !slot.original_pin.request) {
 		return ERR_UNAVAILABLE;
@@ -765,4 +796,44 @@ Error RenderingDevice::_production_output_reads_close(bool p_blocking) {
 		index = next_read;
 	}
 	return owner ? ERR_INVALID_DATA : result;
+}
+
+bool RenderingDevice::_production_output_fast_refresh_buffer_permitted(RID p_rid) const {
+	if (!production_output_fast_refresh.active || production_output_fast_refresh.count == 0 || render_thread_id != Thread::get_caller_id() || p_rid.is_null()) {
+		return false;
+	}
+	const uint32_t count = production_output_fast_refresh.count;
+	for (uint32_t i = 0; i < count; ++i) {
+		const ProductionOutputFastRefreshEntry &entry = production_output_fast_refresh.entry_at(i);
+		if (entry.owner && entry.slot_index < entry.owner->slot_count) {
+			const auto &slot = entry.owner->slots[entry.slot_index];
+			if (slot.bootstrapped_fast_refresh && slot.storage) {
+				for (uint32_t r = 0; r < ::RendererRD::ExternalOutputStorage::RESOURCE_COUNT; ++r) {
+					if (slot.storage->resources[r].rid == p_rid) {
+						return true;
+					}
+				}
+			}
+		}
+	}
+	auto *self = const_cast<RenderingDevice *>(this);
+	const Buffer *buffer = self->_production_output_storage_buffer(p_rid);
+	if (!buffer || buffer->native_disposal.cell.is_null()) {
+		return false;
+	}
+	const auto &physical = **buffer->native_disposal.cell;
+	if (physical.state != NativeDisposalWitness::State::LIVE) {
+		return false;
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		const ProductionOutputFastRefreshEntry &entry = production_output_fast_refresh.entry_at(i);
+		if (entry.request &&
+				physical.production_request == entry.request &&
+				physical.production_request_serial == entry.request_serial &&
+				physical.production_pin_serial == entry.pin_serial &&
+				physical.production_group_serial == entry.owned_group) {
+			return true;
+		}
+	}
+	return false;
 }

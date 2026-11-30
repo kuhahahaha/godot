@@ -89,6 +89,28 @@ enum {
 	GDEXTENSION_FAST_REFRESH_END_FLAG_TRUSTED_TIER2 = 0x1u,
 };
 
+enum {
+	GDEXTENSION_FAST_REFRESH_BOOTSTRAP_FLAG_AUX_PARAMS = 0x1u,
+};
+
+typedef struct {
+	uint32_t abi_version;
+	uint32_t struct_size;
+	uint32_t flags;
+	uint32_t reserved;
+	uint64_t particles_rid;
+	uint64_t instance_rid;
+	uint64_t scenario_rid;
+	uint64_t viewport_rid;
+	uint64_t initial_present_seq;
+	uint32_t has_host_affine;
+	uint32_t source_space;
+	float current_host_affine[12];
+	float previous_host_affine[12];
+	float world_bounds_min[3];
+	float world_bounds_max[3];
+} GDExtensionFastRefreshBootstrapInputV1;
+
 namespace GDExtensionDeviceExit {
 typedef struct {
 	uint32_t abi_version; // 1
@@ -132,6 +154,7 @@ typedef struct GDExtensionViewportDepthTripleResultV1 {
 	uint64_t revision;
 } GDExtensionViewportDepthTripleResultV1;
 
+int32_t ange_external_output_bootstrap_fast_refresh_v1(const GDExtensionFastRefreshBootstrapInputV1 *p_input, GDExtensionFastRefreshTargetsV1 *p_out_targets);
 int32_t ange_external_output_begin_fast_refresh_v1(const GDExtensionFastRefreshBeginInputV1 *p_input, GDExtensionFastRefreshTargetsV1 *p_out_targets);
 int32_t ange_external_output_end_fast_refresh_v1(const GDExtensionFastRefreshEndInputV1 *p_input);
 int32_t ange_external_output_release_fast_refresh_v1(uint64_t p_particles_rid, uint32_t p_slot_index);

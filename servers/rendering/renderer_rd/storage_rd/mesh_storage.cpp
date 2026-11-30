@@ -888,7 +888,9 @@ Error MeshStorage::_mesh_surface_source_hold_acquire(RID mesh_rid, uint32_t inde
 	if (out.device || surface->immutable_retired || surface->immutable_holds == UINT32_MAX) {
 		return ERR_INVALID_PARAMETER;
 	}
-	if (surface->external != p_no_motion || (p_no_motion && (surface->previous_vertex_buffer.is_valid() || surface->index_array.is_null())) ||
+	const bool external_with_motion = surface->external && !p_no_motion && surface->previous_vertex_buffer.is_valid() && surface->index_array.is_valid();
+	if ((!external_with_motion && surface->external != p_no_motion) ||
+			(p_no_motion && (surface->previous_vertex_buffer.is_valid() || surface->index_array.is_null())) ||
 			mesh->blend_shape_count || !mesh->instances.is_empty() || surface->skin_buffer.is_valid()) {
 		return ERR_UNAVAILABLE;
 	}
@@ -897,11 +899,19 @@ Error MeshStorage::_mesh_surface_source_hold_acquire(RID mesh_rid, uint32_t inde
 	}
 	// Source retention must not create a shader input-mask Version. Later exact
 	// native preparation derives that Version from this same retained Surface.
-	RID roots[3];
+	RID roots[4];
 	uint32_t root_count = 0;
-	for (RID root : { surface->vertex_buffer, p_no_motion ? surface->index_array : surface->attribute_buffer, surface->index_buffer }) {
-		if (root.is_valid()) {
-			roots[root_count++] = root;
+	if (external_with_motion) {
+		for (RID root : { surface->vertex_buffer, surface->previous_vertex_buffer, surface->index_array, surface->index_buffer }) {
+			if (root.is_valid()) {
+				roots[root_count++] = root;
+			}
+		}
+	} else {
+		for (RID root : { surface->vertex_buffer, p_no_motion ? surface->index_array : surface->attribute_buffer, surface->index_buffer }) {
+			if (root.is_valid()) {
+				roots[root_count++] = root;
+			}
 		}
 	}
 	// Initial uploads can be complete while the original buffers still name
@@ -936,7 +946,7 @@ Error MeshStorage::_mesh_surface_source_hold_acquire(RID mesh_rid, uint32_t inde
 bool MeshStorage::_mesh_generated_source_matches(RID p_mesh, uint32_t p_surface, const NativeSurfaceHold &p_hold) const {
 	const Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	return mesh && p_surface < mesh->surface_count && p_hold.is_external() && !p_hold.physical_transferred &&
-			p_hold.surface == mesh->surfaces[p_surface] && p_hold.surface->previous_vertex_buffer.is_null();
+			p_hold.surface == mesh->surfaces[p_surface];
 }
 
 Error MeshStorage::mesh_surface_hold_acquire(RID mesh_rid, uint32_t index, uint64_t mask, bool motion, bool point_size, uint32_t lod, NativeSurfaceHold &out) {

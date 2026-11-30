@@ -161,6 +161,7 @@ class ExternalOutputOwner {
 		AABB scene_cull_local, scene_cull_world;
 		bool scene_cull_bound = false;
 		bool fast_refresh_active = false;
+		bool bootstrapped_fast_refresh = false;
 		RID fast_refresh_guard_sets[2][GUARD_MODE_CAPACITY];
 		uint64_t fast_refresh_source_count_rid[2] = {};
 		uint64_t fast_refresh_source_gate_rids[2][4] = {};
@@ -472,6 +473,7 @@ private:
 	// A real existing pin is mandatory even for metadata-only reservation.
 	Error reserve_slot(const ExternalOutputRequest &, GDExtensionDeviceExit::Registry &, GDExtensionProductionRequestRefV1, const GDExtensionDeviceExit::ProductionOutputPin &, RenderingDevice &, uint32_t &);
 	Error cancel_slot(uint32_t);
+	void release_bootstrapped_slot(uint32_t p_slot, RenderingDevice *p_rd);
 	bool slot_has_custody(uint32_t) const;
 	Error return_slot_pin(uint32_t);
 	// Correlation check on retained original slot facts only. Caller still owes
