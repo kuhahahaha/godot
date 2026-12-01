@@ -543,3 +543,75 @@ TEST_CASE("[B4][OutputMetadataWire] renderer absence wrong thread and absent ori
 	}
 	CHECK(RendererRD::ParticlesStorage::get_singleton() == nullptr);
 }
+
+TEST_CASE("[V55-A][ExternalOutputWarm] GDExtension proc lookup and parameter bounds contract") {
+	using WarmFn = int32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t);
+	static_assert(std::is_same_v<WarmFn, decltype(&GDExtensionDeviceExit::ange_external_output_warm_render_pipeline_v1)>);
+
+	const GDExtensionInterfaceFunctionPtr proc = gdextension_get_proc_address("ange_external_output_warm_render_pipeline_v1");
+	REQUIRE(proc != nullptr);
+	CHECK(proc == gdextension_get_guarded_proc_address("ange_external_output_warm_render_pipeline_v1"));
+	const WarmFn warm = reinterpret_cast<WarmFn>(proc);
+	CHECK(warm == &GDExtensionDeviceExit::ange_external_output_warm_render_pipeline_v1);
+
+	constexpr uint32_t kInstance192 = uint32_t(RendererRD::ExternalOutputConfig::INSTANCE_192);
+	constexpr uint32_t kIndexed144 = uint32_t(RendererRD::ExternalOutputConfig::INDEXED_144);
+	constexpr uint32_t kPassOpaque = uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE);
+	constexpr uint32_t kPassTransparent = uint32_t(RendererRD::ExternalOutputConfig::PASS_TRANSPARENT);
+	constexpr uint32_t kPassKnown = uint32_t(RendererRD::ExternalOutputConfig::PASS_KNOWN_MASK);
+
+	// Invalid material RID.
+	CHECK(warm(0, 1, 0, kInstance192, kPassOpaque) == int32_t(ERR_INVALID_PARAMETER));
+	CHECK(warm(0, 0, 0, kIndexed144, kPassTransparent) == int32_t(ERR_INVALID_PARAMETER));
+
+	// Unsupported profiles.
+	for (uint32_t bad_profile : { 0u, uint32_t(RendererRD::ExternalOutputConfig::SCENE_ONLY),
+				 uint32_t(RendererRD::ExternalOutputConfig::PARTICLE_LIGHT_64),
+				 uint32_t(RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128), 99u }) {
+		CHECK(warm(1, 2, 0, bad_profile, kPassOpaque) == int32_t(ERR_INVALID_PARAMETER));
+	}
+
+	// Zero or unknown pass mask bits.
+	CHECK(warm(1, 2, 0, kInstance192, 0) == int32_t(ERR_INVALID_PARAMETER));
+	CHECK(warm(1, 0, 0, kIndexed144, 0) == int32_t(ERR_INVALID_PARAMETER));
+	CHECK(warm(1, 2, 0, kInstance192, kPassKnown + 1u) == int32_t(ERR_INVALID_PARAMETER));
+	CHECK(warm(1, 0, 0, kIndexed144, 0x80000000u) == int32_t(ERR_INVALID_PARAMETER));
+
+	// INSTANCE_192 requires a non-zero mesh RID.
+	CHECK(warm(1, 0, 0, kInstance192, kPassOpaque) == int32_t(ERR_INVALID_PARAMETER));
+
+	// Valid parameter shapes fail cleanly when no live RT/scene renderer is bound.
+	const int32_t idx_res = warm(1, 0, 0, kIndexed144, kPassOpaque | kPassTransparent);
+	const int32_t inst_res = warm(1, 2, 0, kInstance192, kPassOpaque | kPassTransparent);
+	auto *server = RenderingServer::get_singleton();
+	auto *rd = RenderingDevice::get_singleton();
+	if (!server || !rd) {
+		CHECK(idx_res == int32_t(ERR_UNAVAILABLE));
+		CHECK(inst_res == int32_t(ERR_UNAVAILABLE));
+	} else if (!server->is_on_render_thread() || server->get_rendering_device() != rd) {
+		CHECK(idx_res == int32_t(ERR_UNAUTHORIZED));
+		CHECK(inst_res == int32_t(ERR_UNAUTHORIZED));
+	} else {
+		CHECK((idx_res == int32_t(ERR_INVALID_PARAMETER) || idx_res == int32_t(ERR_UNAVAILABLE) || idx_res == int32_t(OK)));
+		CHECK((inst_res == int32_t(ERR_INVALID_PARAMETER) || inst_res == int32_t(ERR_UNAVAILABLE) || inst_res == int32_t(OK)));
+	}
+#ifdef THREADS_ENABLED
+	struct WorkerWarmProbe {
+		WarmFn warm;
+		int32_t result = int32_t(OK);
+		static void run(void *p_data) {
+			auto &probe = *static_cast<WorkerWarmProbe *>(p_data);
+			probe.result = probe.warm(1, 0, 0, uint32_t(RendererRD::ExternalOutputConfig::INDEXED_144),
+					uint32_t(RendererRD::ExternalOutputConfig::PASS_TRANSPARENT));
+		}
+	} probe{ warm };
+	Thread worker;
+	worker.start(&WorkerWarmProbe::run, &probe);
+	worker.wait_to_finish();
+	if (!server || !rd) {
+		CHECK(probe.result == int32_t(ERR_UNAVAILABLE));
+	} else {
+		CHECK(probe.result == int32_t(ERR_UNAUTHORIZED));
+	}
+#endif
+}

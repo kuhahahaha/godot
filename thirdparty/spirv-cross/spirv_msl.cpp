@@ -11758,9 +11758,60 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 
 	processing_entry_point = func.self == ir.default_entry_point;
 
-	// Metal helper functions must be static force-inline otherwise they will cause problems when linked together in a single Metallib.
+	// Metal helper functions must be static to avoid duplicate symbol links in a single Metallib.
+	// Only force-inline small helpers or helpers touching opaque resources / threadgroup / barriers /
+	// discard / derivatives / subgroups; large pure compute helpers use plain `static inline` so
+	// Apple LLVM runs cost-based inlining instead of O(N^2) call-tree expansion.
 	if (!processing_entry_point)
-		statement(force_inline);
+	{
+		bool need_force_inline = false;
+		size_t total_ops = 0;
+		for (auto block_id : func.blocks)
+		{
+			const auto &blk = get<SPIRBlock>(block_id);
+			total_ops += blk.ops.size();
+			if (blk.terminator == SPIRBlock::Kill)
+			{
+				need_force_inline = true;
+				break;
+			}
+			for (const auto &i : blk.ops)
+			{
+				auto op = static_cast<spv::Op>(i.op);
+				if (op == spv::OpControlBarrier || op == spv::OpMemoryBarrier ||
+				    op == spv::OpKill || op == spv::OpDemoteToHelperInvocation ||
+				    op == spv::OpDPdx || op == spv::OpDPdy || op == spv::OpFwidth ||
+				    op == spv::OpDPdxFine || op == spv::OpDPdyFine || op == spv::OpFwidthFine ||
+				    op == spv::OpDPdxCoarse || op == spv::OpDPdyCoarse || op == spv::OpFwidthCoarse ||
+				    (op >= spv::OpGroupNonUniformElect && op <= spv::OpGroupNonUniformQuadSwap))
+				{
+					need_force_inline = true;
+					break;
+				}
+			}
+			if (need_force_inline)
+				break;
+		}
+		if (!need_force_inline && total_ops <= 128)
+			need_force_inline = true;
+		if (!need_force_inline)
+		{
+			for (const auto &arg : func.arguments)
+			{
+				const auto &arg_type = get<SPIRType>(arg.type);
+				if (arg_type.basetype == SPIRType::Image ||
+				    arg_type.basetype == SPIRType::SampledImage ||
+				    arg_type.basetype == SPIRType::Sampler ||
+				    arg_type.basetype == SPIRType::AccelerationStructure ||
+				    arg_type.storage == spv::StorageClassWorkgroup)
+				{
+					need_force_inline = true;
+					break;
+				}
+			}
+		}
+		statement(need_force_inline ? force_inline : "static inline");
+	}
 
 	auto &type = get<SPIRType>(func.return_type);
 

@@ -30,6 +30,7 @@
 
 #include "core/extension/gdextension_library_exit_guard.h"
 #include "core/math/affine_f32.h"
+#include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_owner.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_collision_scene_rd.h"
@@ -1521,6 +1522,19 @@ void ParticlesStorage::_external_create_received(GDExtensionProductionPhysicalCo
 			owner->state = ExternalOutputOwner::GenerationState::FAULTED_RETIRING;
 			r_result.status = output_status(selected, "native_generation_selection_required");
 			return;
+		}
+		if (p_config.profile == ExternalOutputConfig::INSTANCE_192 || p_config.profile == ExternalOutputConfig::INDEXED_144) {
+			if (RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton()) {
+				for (uint32_t i = 0; i < owner->generation_material_count; ++i) {
+					const auto &selection = owner->generation_materials[i];
+					(void)scene_render->warm_external_particle_render_pipeline(
+							selection.material,
+							selection.mesh,
+							selection.native_surface,
+							p_config.profile,
+							p_config.pass_mask);
+				}
+			}
 		}
 	}
 	r_result.particles = rid.get_id();
@@ -4451,6 +4465,37 @@ int32_t ange_external_output_query_viewport_depth_triple_v1(const GDExtensionVie
 			*p_out_result);
 	p_out_result->status = uint32_t(err);
 	return int32_t(err);
+}
+
+int32_t ange_external_output_warm_render_pipeline_v1(uint64_t p_material_rid, uint64_t p_mesh_rid, uint32_t p_surface_index, uint32_t p_profile, uint32_t p_pass_mask) {
+	if (p_material_rid == 0 ||
+			(p_profile != uint32_t(RendererRD::ExternalOutputConfig::INSTANCE_192) &&
+					p_profile != uint32_t(RendererRD::ExternalOutputConfig::INDEXED_144)) ||
+			p_pass_mask == 0 ||
+			(p_pass_mask & ~uint32_t(RendererRD::ExternalOutputConfig::PASS_KNOWN_MASK)) != 0) {
+		return int32_t(ERR_INVALID_PARAMETER);
+	}
+	if (p_profile == uint32_t(RendererRD::ExternalOutputConfig::INSTANCE_192) && p_mesh_rid == 0) {
+		return int32_t(ERR_INVALID_PARAMETER);
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (!rs || !rd) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	if (!rs->is_on_render_thread() || rs->get_rendering_device() != rd) {
+		return int32_t(ERR_UNAUTHORIZED);
+	}
+	RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+	if (!scene_render) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	return int32_t(scene_render->warm_external_particle_render_pipeline(
+			RID::from_uint64(p_material_rid),
+			RID::from_uint64(p_mesh_rid),
+			p_surface_index,
+			static_cast<RendererRD::ExternalOutputConfig::Profile>(p_profile),
+			p_pass_mask));
 }
 
 } // namespace GDExtensionDeviceExit

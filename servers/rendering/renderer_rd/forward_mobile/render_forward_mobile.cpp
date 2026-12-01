@@ -43,6 +43,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_collision_scene_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_mesh_light_sort_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -1184,7 +1185,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			}
 		}
 
-		if (scene_state.used_screen_texture || scene_state.used_depth_texture) {
+		const bool warm_ext_screen_tex = !is_reflection_probe && global_surface_data.screen_texture_used && !external_screen_texture_warmed;
+		const bool warm_ext_depth_tex = !is_reflection_probe && global_surface_data.depth_texture_used && !external_depth_texture_warmed;
+
+		if (scene_state.used_screen_texture || scene_state.used_depth_texture || warm_ext_screen_tex || warm_ext_depth_tex) {
 			// can't use our last two subpasses because we're reading from screen texture or depth texture
 			merge_transparent_pass = false;
 			using_subpass_post_process = false;
@@ -1468,6 +1472,14 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		RD::FramebufferFormatID fb_format = RD::get_singleton()->framebuffer_get_format(opaque_framebuffer);
 		NativePassSelection opaque_pass;
 		ERR_FAIL_COND_MSG(!_select_native_pass(PASS_MODE_COLOR, p_render_data->scene_data->view_count, defer_fog, fb_format, 0, opaque_pass), "Invalid native pass selection");
+		if (!is_reflection_probe && p_render_data->scene_data->view_count == 1) {
+			last_external_opaque_fb_format = fb_format;
+			last_external_opaque_defer_fog = defer_fog;
+			if (merge_transparent_pass) {
+				last_external_transparent_fb_format = fb_format;
+				last_external_transparent_subpass = defer_fog ? 1u : 0u;
+			}
+		}
 		const bool has_merged_alpha = merge_transparent_pass && render_list[RENDER_LIST_ALPHA].element_info.size() > 0;
 		RenderListParameters merged_alpha_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), reverse_cull, PASS_MODE_COLOR_TRANSPARENT, RID(), base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
 		if (has_merged_alpha) {
@@ -1563,11 +1575,16 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				mobile_fog.finish(rb);
 			}
 			fb_format = RD::get_singleton()->framebuffer_get_format(framebuffer);
+			if (!is_reflection_probe && p_render_data->scene_data->view_count == 1) {
+				last_external_transparent_fb_format = fb_format;
+				last_external_transparent_subpass = 0;
+			}
 
 			if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
 				_render_buffers_ensure_screen_texture(p_render_data);
 
-				if (scene_state.used_screen_texture) {
+				if (scene_state.used_screen_texture || (!is_reflection_probe && !external_screen_texture_warmed)) {
+					external_screen_texture_warmed = true;
 					// Copy screen texture to backbuffer so we can read from it
 					_render_buffers_copy_screen_texture(p_render_data);
 				}
@@ -1581,7 +1598,8 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
 				_render_buffers_ensure_depth_texture(p_render_data);
 
-				if (scene_state.used_depth_texture) {
+				if (scene_state.used_depth_texture || (!is_reflection_probe && !external_depth_texture_warmed)) {
+					external_depth_texture_warmed = true;
 					// Copy depth texture to backbuffer so we can read from it.
 					aerial_perspective.record_scene_depth_copy(use_msaa && !supports_depth_resolve);
 					_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve); // Note, once fallback for has_depth_texture_override works, we also don't need to do our resolve here.
@@ -1931,6 +1949,9 @@ void RenderForwardMobile::_render_shadow_end() {
 	RD::get_singleton()->draw_command_begin_label("Shadow Render");
 
 	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {
+		if (shadow_pass.pass_mode == PASS_MODE_SHADOW && shadow_pass.framebuffer.is_valid()) {
+			last_external_shadow_fb_format = RD::get_singleton()->framebuffer_get_format(shadow_pass.framebuffer);
+		}
 		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, shadow_pass.rp_uniform_set, scene_shader.default_specialization, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
 	}
@@ -4668,6 +4689,7 @@ RenderForwardMobile::RenderForwardMobile() {
 }
 
 RenderForwardMobile::~RenderForwardMobile() {
+	warmed_external_pipelines.clear();
 	RSG::light_storage->directional_shadow_atlas_set_size(0);
 
 	if (ltc.lut1_texture.is_valid()) {
@@ -5130,6 +5152,250 @@ Error RenderForwardMobile::warm_native_material_instance192_shader(RID p_materia
 
 Error RenderForwardMobile::plan_native_material_recipe(RID p_material, RID p_mesh, uint32_t p_surface, RD::FramebufferFormatID p_actual_format, RendererRD::NativeMaterialRecipeRoster &r_plan, uint32_t p_limit, uint32_t p_allowed_rejections) {
 	return _plan_native_material_recipe(p_material, p_mesh, p_surface, p_actual_format, r_plan, p_limit, p_allowed_rejections);
+}
+
+Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material, RID p_mesh, uint32_t p_surface, RendererRD::ExternalOutputConfig::Profile p_profile, uint32_t p_pass_mask) {
+	auto *rd = RD::get_singleton();
+	auto *material_storage = RendererRD::MaterialStorage::get_singleton();
+	auto *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	if (!rd || !rd->native_immutable_is_render_thread() || !material_storage || !mesh_storage || get_singleton() != this) {
+		return ERR_UNAUTHORIZED;
+	}
+	if (rd->draw_list.active || rd->compute_list.active || rd->raytracing_list.active) {
+		return ERR_BUSY;
+	}
+	const bool instance192 = p_profile == RendererRD::ExternalOutputConfig::INSTANCE_192;
+	const bool indexed144 = p_profile == RendererRD::ExternalOutputConfig::INDEXED_144;
+	if ((!instance192 && !indexed144) || p_material.is_null() || p_pass_mask == 0 ||
+			(p_pass_mask & ~uint32_t(RendererRD::ExternalOutputConfig::PASS_KNOWN_MASK)) != 0) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (!material_storage->owns_material(p_material)) {
+		return ERR_INVALID_PARAMETER;
+	}
+	RendererRD::MaterialStorage::MaterialData *raw = material_storage->material_get_data(p_material, RendererRD::MaterialStorage::SHADER_TYPE_3D);
+	if (!raw || raw->get_native_recipe_backend() != 1) {
+		return ERR_UNAVAILABLE;
+	}
+	auto *material = static_cast<SceneShaderForwardMobile::MaterialData *>(raw);
+	SceneShaderForwardMobile::ShaderData *shader_data = material->shader_data;
+	if (!shader_data || !shader_data->version.is_valid() || shader_data->uses_point_size || shader_data->uses_particle_trails) {
+		return ERR_UNAVAILABLE;
+	}
+	if (instance192 && !shader_data->instance192_shader_supported()) {
+		return ERR_UNAVAILABLE;
+	}
+
+	void *mesh_surface = nullptr;
+	RSE::PrimitiveType primitive = RSE::PRIMITIVE_TRIANGLES;
+	if (instance192) {
+		if (p_mesh.is_null() || !mesh_storage->owns_mesh(p_mesh)) {
+			return ERR_INVALID_PARAMETER;
+		}
+		const int surface_count = mesh_storage->mesh_get_surface_count(p_mesh);
+		if (surface_count <= 0 || p_surface >= uint32_t(surface_count)) {
+			return ERR_INVALID_PARAMETER;
+		}
+		mesh_surface = mesh_storage->mesh_get_surface(p_mesh, p_surface);
+		if (!mesh_surface) {
+			return ERR_INVALID_PARAMETER;
+		}
+		primitive = mesh_storage->mesh_surface_get_primitive(mesh_surface);
+		if (primitive >= RSE::PRIMITIVE_MAX) {
+			return ERR_INVALID_PARAMETER;
+		}
+	}
+
+	const bool transparent = shader_data->uses_alpha_pass();
+	auto warm_single_pass = [&](SceneShaderForwardMobile::ShaderVersion p_version, RendererRD::ExternalPacketPass p_pass, RD::FramebufferFormatID p_fb_format, uint32_t p_subpass, bool p_reverse_cull) -> Error {
+		if (p_fb_format == RD::INVALID_FORMAT_ID) {
+			return ERR_UNAVAILABLE;
+		}
+		RID native_shader;
+		uint64_t input_mask = 0;
+		Error ready = shader_data->get_native_shader_if_ready(p_version, true, indexed144, instance192, native_shader, input_mask);
+		if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
+			const RID variant = shader_data->get_shader_variant(p_version, true, indexed144, instance192);
+			if (variant.is_valid()) {
+				ready = shader_data->get_native_shader_if_ready(p_version, true, indexed144, instance192, native_shader, input_mask);
+				if (ready == ERR_BUSY) {
+					shader_data->is_valid();
+					ready = shader_data->get_native_shader_if_ready(p_version, true, indexed144, instance192, native_shader, input_mask);
+				}
+			}
+		}
+		if (ready != OK || native_shader.is_null()) {
+			return ready == OK ? ERR_UNAVAILABLE : ready;
+		}
+
+		RD::VertexFormatID vertex_format_id = 0;
+		if (instance192) {
+			vertex_format_id = mesh_storage->mesh_surface_get_vertex_format(mesh_surface, input_mask, false, false, false);
+		} else {
+			vertex_format_id = RendererRD::MeshStorage::mesh_surface_get_external_vertex_format(input_mask, false);
+		}
+		if (vertex_format_id == 0 || vertex_format_id == RD::INVALID_FORMAT_ID) {
+			return ERR_UNAVAILABLE;
+		}
+
+		RendererRD::ExternalPacketPipelineRequest request;
+		request.backend = RendererRD::ExternalPacketPipelineRequest::Backend::MOBILE;
+		request.pass = p_pass;
+		request.framebuffer_format = p_fb_format;
+		request.subpass = p_subpass;
+		request.version = uint32_t(p_version);
+		request.color_flags = SceneShaderForwardMobile::EXTERNAL_COLOR_FLAG_UBERSHADER;
+		request.view_count = 1;
+		request.wireframe = false;
+		request.reverse_cull = p_reverse_cull;
+		request.double_sided_shadow = false;
+		request.specialization[0] = 0;
+		request.specialization[1] = 0;
+		request.specialization[2] = 0;
+
+		SceneShaderForwardMobile::ShaderData::PipelineKey key = {};
+		const Error keyed = shader_data->get_external_pipeline_key(request, primitive, instance192, indexed144, transparent, key);
+		if (keyed != OK) {
+			return keyed;
+		}
+		if (key.instance192 && key.cull_mode > RD::POLYGON_CULL_BACK) {
+			return ERR_INVALID_PARAMETER;
+		}
+		key.vertex_format_id = vertex_format_id;
+
+		ExternalPipelineWarmKey warm_key;
+		warm_key.shader_rid = native_shader;
+		warm_key.vertex_format_id = key.vertex_format_id;
+		warm_key.fb_format = key.framebuffer_format_id;
+		warm_key.subpass = key.render_pass;
+		warm_key.cull_mode = key.cull_mode;
+		warm_key.primitive = key.primitive_type;
+		warm_key.pass = request.pass;
+		if (warmed_external_pipelines.has(warm_key)) {
+			return OK;
+		}
+
+		const RD::TextureSamples samples = rd->framebuffer_format_get_texture_samples(key.framebuffer_format_id, 0);
+		const SceneShaderForwardMobile::ShaderData::NativePipelineValueState state =
+				shader_data->_build_native_pipeline_value_state(key, samples, scene_shader.emulate_point_size, false);
+		const RID tmp_pipeline = rd->render_pipeline_create(
+				native_shader,
+				key.framebuffer_format_id,
+				key.vertex_format_id,
+				state.primitive,
+				state.raster,
+				state.multisample,
+				state.depth_stencil,
+				state.blend,
+				0,
+				key.render_pass,
+				state.specialization);
+		if (tmp_pipeline.is_null()) {
+			return ERR_CANT_CREATE;
+		}
+		rd->free_rid(tmp_pipeline);
+		if (warmed_external_pipelines.size() >= MAX_EXTERNAL_PIPELINE_WARM_CACHE) {
+			warmed_external_pipelines.clear();
+		}
+		warmed_external_pipelines.insert(warm_key);
+		return OK;
+	};
+
+	if (RendererRD::ParticlesMeshLightSortRD *mls = get_particles_mesh_light_sort_rd()) {
+		(void)mls->ensure_light_gpu_bridge(rd);
+	}
+	if (shader_data->uses_screen_texture) {
+		global_surface_data.screen_texture_used = true;
+		global_pipeline_data_required.use_separate_post_pass = true;
+	}
+	if (shader_data->uses_depth_texture) {
+		global_surface_data.depth_texture_used = true;
+		global_pipeline_data_required.use_separate_post_pass = true;
+	}
+
+	const uint32_t color_pass_bit = transparent
+			? uint32_t(RendererRD::ExternalOutputConfig::PASS_TRANSPARENT)
+			: uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE);
+	Error first_error = OK;
+	if (p_pass_mask & color_pass_bit) {
+		RD::FramebufferFormatID color_fb_format = transparent ? last_external_transparent_fb_format : last_external_opaque_fb_format;
+		uint32_t color_subpass = transparent ? last_external_transparent_subpass : 0u;
+		SceneShaderForwardMobile::ShaderVersion color_version = SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS;
+		if (color_fb_format == RD::INVALID_FORMAT_ID) {
+			const bool buffers_can_be_storage = _render_buffers_can_be_storage();
+			const bool use_vrs = global_pipeline_data_required.use_vrs;
+			const bool use_post_pass = !global_pipeline_data_required.use_separate_post_pass;
+			const bool use_hdr = global_pipeline_data_required.use_hdr_render_target;
+			const RD::DataFormat buffers_color_format = use_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : _render_buffers_get_preferred_color_format();
+			color_fb_format = _get_color_framebuffer_format_for_pipeline(
+					buffers_color_format,
+					buffers_can_be_storage,
+					RD::TextureSamples(global_pipeline_data_required.texture_samples),
+					RD::TextureSamples(global_pipeline_data_required.target_samples),
+					use_vrs,
+					use_post_pass,
+					use_hdr,
+					1);
+			color_subpass = 0u;
+		} else if (!transparent && last_external_opaque_defer_fog) {
+			color_version = SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK;
+		}
+		const RendererRD::ExternalPacketPass color_pass = transparent
+				? RendererRD::ExternalPacketPass::TRANSPARENT
+				: RendererRD::ExternalPacketPass::OPAQUE;
+		first_error = warm_single_pass(color_version, color_pass, color_fb_format, color_subpass, false);
+		if (transparent) {
+			// Also warm the non-merged transparent framebuffer format (use_post_pass=false, subpass=0)
+			// used when refraction/screen_texture or depth_texture disables merge_transparent_pass.
+			const bool buffers_can_be_storage = _render_buffers_can_be_storage();
+			const bool use_vrs = global_pipeline_data_required.use_vrs;
+			const bool use_hdr = global_pipeline_data_required.use_hdr_render_target;
+			const RD::DataFormat buffers_color_format = use_hdr ? RD::DATA_FORMAT_R16G16B16A16_SFLOAT : _render_buffers_get_preferred_color_format();
+			const RD::FramebufferFormatID unmerged_fb_format = _get_color_framebuffer_format_for_pipeline(
+					buffers_color_format,
+					buffers_can_be_storage,
+					RD::TextureSamples(global_pipeline_data_required.texture_samples),
+					RD::TextureSamples(global_pipeline_data_required.target_samples),
+					use_vrs,
+					false,
+					use_hdr,
+					1);
+			if (unmerged_fb_format != RD::INVALID_FORMAT_ID &&
+					(unmerged_fb_format != color_fb_format || color_subpass != 0u)) {
+				(void)warm_single_pass(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS, color_pass, unmerged_fb_format, 0u, false);
+			}
+		}
+	}
+
+	if (!transparent && (p_pass_mask & uint32_t(RendererRD::ExternalOutputConfig::PASS_SHADOW))) {
+		RD::FramebufferFormatID shadow_fb_format = last_external_shadow_fb_format;
+		if (shadow_fb_format == RD::INVALID_FORMAT_ID) {
+			if (RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton()) {
+				const RID dir_fb = ls->direction_shadow_get_fb();
+				if (dir_fb.is_valid()) {
+					shadow_fb_format = rd->framebuffer_get_format(dir_fb);
+				}
+			}
+		}
+		if (shadow_fb_format == RD::INVALID_FORMAT_ID &&
+				(global_pipeline_data_required.use_16_bit_shadows || global_pipeline_data_required.use_32_bit_shadows)) {
+			const bool use_16_bits = global_pipeline_data_required.use_16_bit_shadows && !global_pipeline_data_required.use_32_bit_shadows;
+			shadow_fb_format = _get_shadow_atlas_framebuffer_format_for_pipeline(use_16_bits);
+		}
+		if (shadow_fb_format != RD::INVALID_FORMAT_ID) {
+			const Error shadow_err = warm_single_pass(
+					SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS,
+					RendererRD::ExternalPacketPass::SHADOW,
+					shadow_fb_format,
+					0u,
+					true);
+			if (first_error == OK && shadow_err != OK) {
+				first_error = shadow_err;
+			}
+		}
+	}
+
+	return first_error;
 }
 
 RendererRD::ParticlesMeshLightSortRD *RenderForwardMobile::get_particles_mesh_light_sort_rd() const {

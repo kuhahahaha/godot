@@ -467,7 +467,11 @@ protected:
 	 * To prevent unbounded growth of the cache, cache entries are automatically freed when
 	 * there are no more references to the MDLibrary associated with the cache entry.
 	 */
+	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 64u;
 	HashMap<SHA256Digest, ShaderCacheEntry *> _shader_cache;
+	HashMap<SHA256Digest, std::shared_ptr<MDLibrary>> _prewarmed_libraries;
+	LocalVector<SHA256Digest> _prewarmed_order;
+	dispatch_group_t _async_prewarm_group = nullptr;
 	Mutex _shader_cache_lock;
 	void shader_cache_free_entry(ShaderCacheEntry *p_entry);
 	std::optional<std::shared_ptr<MDLibrary>> shader_cache_get_library(const SHA256Digest &key);
@@ -645,6 +649,8 @@ private:
 
 public:
 	virtual ShaderID shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) override final;
+	virtual void shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready = false) override final;
+	virtual bool shader_prewarm_libraries_async(ShaderID p_shader) override final;
 	bool shader_retire_ready_nonblocking(ShaderID p_shader) const override;
 	virtual void shader_free(ShaderID p_shader) override final;
 	virtual void shader_destroy_modules(ShaderID p_shader) override final;

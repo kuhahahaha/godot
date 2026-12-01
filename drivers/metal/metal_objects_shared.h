@@ -894,6 +894,7 @@ public:
 #endif
 
 	virtual bool retire_ready_nonblocking() const { return true; }
+	virtual void start_async_compile(dispatch_group_t p_group = nullptr) {}
 	const SHA256Digest *get_cache_key() const;
 	virtual MTL::Library *get_library() = 0;
 	virtual NS::SharedPtr<MTL::Library> acquire_library();
@@ -971,6 +972,10 @@ public:
 	MDShader(CharString p_name, Vector<UniformSet> p_sets, bool p_uses_argument_buffers) :
 			name(p_name), sets(p_sets), uses_argument_buffers(p_uses_argument_buffers) {}
 	virtual ~MDShader() = default;
+	virtual void collect_libraries(std::shared_ptr<MDLibrary> &r_a, std::shared_ptr<MDLibrary> &r_b) const {
+		r_a.reset();
+		r_b.reset();
+	}
 };
 
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) MDComputeShader final : public MDShader {
@@ -984,6 +989,10 @@ public:
 	NS::SharedPtr<MTL::ComputePipelineState> cached_unspecialized_pso;
 
 	MDComputeShader(CharString p_name, Vector<UniformSet> p_sets, bool p_uses_argument_buffers, std::shared_ptr<MDLibrary> p_kernel);
+	void collect_libraries(std::shared_ptr<MDLibrary> &r_a, std::shared_ptr<MDLibrary> &r_b) const override {
+		r_a = kernel;
+		r_b.reset();
+	}
 };
 
 class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) MDRenderShader final : public MDShader {
@@ -999,6 +1008,15 @@ public:
 			bool p_needs_view_mask_buffer,
 			bool p_uses_argument_buffers,
 			std::shared_ptr<MDLibrary> p_vert, std::shared_ptr<MDLibrary> p_frag);
+	void collect_libraries(std::shared_ptr<MDLibrary> &r_a, std::shared_ptr<MDLibrary> &r_b) const override {
+		if (!modules_destroyed) {
+			r_a = vert;
+			r_b = frag;
+		} else {
+			r_a.reset();
+			r_b.reset();
+		}
+	}
 };
 
 #pragma mark - Uniform Set

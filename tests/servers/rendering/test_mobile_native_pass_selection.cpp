@@ -118,6 +118,55 @@ public:
 		}
 	}
 
+	static void external_pipeline_warm_key_dedup() {
+		using Key = RenderForwardMobile::ExternalPipelineWarmKey;
+		using Hasher = RenderForwardMobile::ExternalPipelineWarmKeyHasher;
+		Key a;
+		a.shader_rid = RID::from_uint64(0x101);
+		a.vertex_format_id = 17;
+		a.fb_format = 42;
+		a.subpass = 0;
+		a.cull_mode = RD::POLYGON_CULL_BACK;
+		a.primitive = RSE::PRIMITIVE_TRIANGLES;
+		a.pass = RendererRD::ExternalPacketPass::TRANSPARENT;
+
+		Key same = a;
+		CHECK(a == same);
+		CHECK(Hasher::hash(a) == Hasher::hash(same));
+
+		HashSet<Key, Hasher> cache;
+		cache.insert(a);
+		CHECK(cache.has(same));
+
+		Key diff_shader = a;
+		diff_shader.shader_rid = RID::from_uint64(0x102);
+		CHECK_FALSE(cache.has(diff_shader));
+
+		Key diff_vf = a;
+		diff_vf.vertex_format_id = 18;
+		CHECK_FALSE(cache.has(diff_vf));
+
+		Key diff_fb = a;
+		diff_fb.fb_format = 43;
+		CHECK_FALSE(cache.has(diff_fb));
+
+		Key diff_subpass = a;
+		diff_subpass.subpass = 1;
+		CHECK_FALSE(cache.has(diff_subpass));
+
+		Key diff_cull = a;
+		diff_cull.cull_mode = RD::POLYGON_CULL_FRONT;
+		CHECK_FALSE(cache.has(diff_cull));
+
+		Key diff_prim = a;
+		diff_prim.primitive = RSE::PRIMITIVE_TRIANGLE_STRIP;
+		CHECK_FALSE(cache.has(diff_prim));
+
+		Key diff_pass = a;
+		diff_pass.pass = RendererRD::ExternalPacketPass::OPAQUE;
+		CHECK_FALSE(cache.has(diff_pass));
+	}
+
 	static void native_subpass_inputs() {
 		using Renderer = RenderForwardMobile;
 		using Shader = SceneShaderForwardMobile;
@@ -874,6 +923,10 @@ TEST_CASE("[MobileNativePassSelection][BUG-246A] color-pass scene meshes interse
 
 TEST_CASE("[ExternalOutput][MobileNativePassSelection] BUG-84 INDEXED_144 preserves hardware face culling on mirrored host scale") {
 	RendererSceneRenderImplementation::TestMobileNativePassSelection::external_indexed144_mirror_reverse_cull();
+}
+
+TEST_CASE("[V55-A][MobileNativePassSelection] external pipeline warm key deduplicates across all 7 dimensions") {
+	RendererSceneRenderImplementation::TestMobileNativePassSelection::external_pipeline_warm_key_dedup();
 }
 
 #if defined(MACOS_ENABLED) && defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED)

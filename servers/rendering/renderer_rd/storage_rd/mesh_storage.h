@@ -1054,6 +1054,10 @@ public:
 		return _mesh_surface_generate_vertex_format(s->format, p_input_mask, p_instanced_surface, p_input_motion_vectors, p_point_size_emulated, position_stride);
 	}
 
+	_FORCE_INLINE_ static RD::VertexFormatID mesh_surface_get_external_vertex_format(uint64_t p_input_mask, bool p_input_motion_vectors = false) {
+		return _mesh_surface_generate_external_vertex_format(p_input_mask, p_input_motion_vectors);
+	}
+
 	Dependency *mesh_get_dependency(RID p_mesh) const;
 
 	/* MESH INSTANCE API */

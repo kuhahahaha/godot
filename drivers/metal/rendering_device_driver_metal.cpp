@@ -1568,10 +1568,12 @@ std::optional<std::shared_ptr<MDLibrary>> RenderingDeviceDriverMetal::shader_cac
 
 	if (ShaderCacheEntry **p = _shader_cache.getptr(key); p != nullptr) {
 		if (std::shared_ptr<MDLibrary> lib = (*p)->library.lock()) {
+			_prewarmed_libraries.erase(key);
 			return lib;
 		}
 		// Library was released; remove stale cache entry and recreate.
 		_shader_cache.erase(key);
+		_prewarmed_libraries.erase(key);
 	}
 
 	return std::nullopt;
@@ -1603,6 +1605,159 @@ static void update_uniform_info(const RenderingShaderContainerMetal::UniformData
 	r_ui.imageFormat = p_data.image_format;
 	r_ui.arrayLength = p_data.array_length;
 	r_ui.isMultisampled = p_data.is_multisampled;
+}
+
+void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<RenderingShaderContainer> &p_shader_container, bool p_wait_ready) {
+	if (archive_tearing_down.load(std::memory_order_acquire) || p_shader_container.is_null() || device == nullptr || device_properties == nullptr) {
+		return;
+	}
+	Ref<RenderingShaderContainerMetal> shader_container = p_shader_container;
+	if (shader_container.is_null() || shader_container->is_invalid()) {
+		return;
+	}
+	using RSCM = RenderingShaderContainerMetal;
+	RSCM::HeaderData &mtl_reflection_data = shader_container->mtl_reflection_data;
+	Vector<RenderingShaderContainer::Shader> &shaders = shader_container->shaders;
+	Vector<RSCM::StageData> &mtl_shaders = shader_container->mtl_shaders;
+	if (!mtl_reflection_data.has_valid_profile() ||
+			device_properties->features.msl_max_version < mtl_reflection_data.msl_version ||
+			mtl_reflection_data.profile.platform != device_profile.platform ||
+			shaders.size() != mtl_shaders.size() || shaders.is_empty()) {
+		return;
+	}
+	NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+	Vector<uint8_t> decompressed_code;
+	for (uint32_t shader_index = 0; shader_index < shaders.size(); shader_index++) {
+		const RenderingShaderContainer::Shader &shader = shaders[shader_index];
+		const RSCM::StageData &shader_data = mtl_shaders[shader_index];
+		if (shader.shader_stage != RDD::ShaderStage::SHADER_STAGE_COMPUTE || shader_data.library_size > 0 || shader_data.source_size == 0) {
+			continue;
+		}
+		if (shader_data.compile_path_version != 1 || shader_data.supports_fast_math > 1 || shader_data.is_position_invariant > 1) {
+			continue;
+		}
+		const bool effective_disable = ShaderCompilePolicy::effective_disable(shader_container->get_compile_flags(), shader_data.supports_fast_math);
+		if (shader_data.effective_disable_fast_math != uint32_t(effective_disable)) {
+			continue;
+		}
+		if (shader.code_decompressed_size > 0) {
+			decompressed_code.resize(shader.code_decompressed_size);
+			if (!shader_container->decompress_code(shader.code_compressed_bytes.ptr(), shader.code_compressed_bytes.size(), shader.code_compression_flags, decompressed_code.ptrw(), decompressed_code.size())) {
+				continue;
+			}
+		} else {
+			decompressed_code = shader.code_compressed_bytes;
+		}
+		if (decompressed_code.size() < int64_t(shader_data.source_size)) {
+			continue;
+		}
+		SHA256Digest source_digest(reinterpret_cast<const char *>(decompressed_code.ptr()), shader_data.source_size);
+		if (memcmp(source_digest.data, shader_data.hash.data, sizeof(source_digest.data)) != 0) {
+			continue;
+		}
+		ShaderCompilePolicy::LibraryKeyInput key_input;
+		key_input.compile_path_version = shader_data.compile_path_version;
+		key_input.stage = shader.shader_stage;
+		key_input.requested_flags = static_cast<uint32_t>(shader_container->get_compile_flags());
+		key_input.effective_disable = effective_disable;
+		key_input.msl_version = mtl_reflection_data.msl_version;
+		key_input.position_invariance = shader_data.is_position_invariant;
+		key_input.enable_logging = mtl_reflection_data.needs_debug_logging();
+		key_input.compiled_platform = uint32_t(mtl_reflection_data.profile.platform);
+		key_input.compiled_gpu_family = uint32_t(mtl_reflection_data.profile.gpu);
+		key_input.profile_min_os_version = mtl_reflection_data.profile.min_os_version;
+		key_input.binary_os_min_version = UINT32_MAX;
+		key_input.actual_platform = uint32_t(device_profile.platform);
+		key_input.actual_gpu_family = uint32_t(device_profile.gpu);
+		key_input.actual_os_version = device_properties->os_version;
+		key_input.origin = 0;
+		key_input.library_size = 0;
+		NS::SharedPtr<MTL::CompileOptions> options = make_shader_compile_options(
+				mtl_reflection_data.msl_version, mtl_reflection_data.needs_debug_logging(),
+				shader_data.is_position_invariant, effective_disable);
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000 || __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000 || __TV_OS_VERSION_MAX_ALLOWED >= 180000 || defined(VISIONOS_ENABLED)
+		if (__builtin_available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+			if (options) {
+				key_input.math_floating_point_functions = uint32_t(options->mathFloatingPointFunctions());
+			}
+		}
+#endif
+		const PackedByteArray key_bytes = ShaderCompilePolicy::library_key_with_source(key_input, decompressed_code.ptr(), shader_data.source_size);
+		if (key_bytes.size() != 32) {
+			continue;
+		}
+		const SHA256Digest library_key(reinterpret_cast<const char *>(key_bytes.ptr()));
+		std::shared_ptr<MDLibrary> to_start;
+		LocalVector<std::shared_ptr<MDLibrary>> evicted;
+		{
+			MutexLock lock(_shader_cache_lock);
+			if (archive_tearing_down.load(std::memory_order_acquire)) {
+				return;
+			}
+			if (ShaderCacheEntry **p = _shader_cache.getptr(library_key); p != nullptr) {
+				if (std::shared_ptr<MDLibrary> existing = (*p)->library.lock()) {
+					to_start = std::move(existing);
+				} else {
+					_shader_cache.erase(library_key);
+					_prewarmed_libraries.erase(library_key);
+				}
+			}
+			if (!to_start) {
+				ShaderCacheEntry *cd = memnew(ShaderCacheEntry(*this, library_key));
+				cd->name = shader_container->shader_name;
+				cd->stage = shader.shader_stage;
+				const uint32_t decomp_size = shader.code_decompressed_size ? shader.code_decompressed_size : uint32_t(shader.code_compressed_bytes.size());
+				std::shared_ptr<MDLibrary> library = MDLibrary::create_lazy_compressed(
+						cd, device, shader.code_compressed_bytes, decomp_size, shader_data.source_size, shader.code_compression_flags, options.get());
+				_shader_cache[library_key] = cd;
+				_prewarmed_libraries[library_key] = library;
+				_prewarmed_order.push_back(library_key);
+				while (_prewarmed_libraries.size() > MAX_PREWARMED_COMPUTE_LIBRARIES && !_prewarmed_order.is_empty()) {
+					SHA256Digest oldest = _prewarmed_order[0];
+					_prewarmed_order.remove_at(0);
+					if (std::shared_ptr<MDLibrary> *ep = _prewarmed_libraries.getptr(oldest); ep != nullptr) {
+						evicted.push_back(std::move(*ep));
+						_prewarmed_libraries.erase(oldest);
+					}
+				}
+				to_start = std::move(library);
+			}
+		}
+		// Drop evicted libraries outside _shader_cache_lock (~MDLibrary calls shader_cache_free_entry).
+		evicted.clear();
+		if (to_start) {
+			if (p_wait_ready) {
+				// Running on a background worker thread: compile/wait here so
+				// Main/Render Thread compute_pipeline_create hits an already-loaded MTLLibrary.
+				(void)to_start->acquire_library();
+			} else {
+				to_start->start_async_compile(_async_prewarm_group);
+			}
+		}
+	}
+}
+
+bool RenderingDeviceDriverMetal::shader_prewarm_libraries_async(ShaderID p_shader) {
+	if (archive_tearing_down.load(std::memory_order_acquire) || !p_shader) {
+		return true;
+	}
+	MDShader *shader = reinterpret_cast<MDShader *>(p_shader.id);
+	std::shared_ptr<MDLibrary> lib_a;
+	std::shared_ptr<MDLibrary> lib_b;
+	{
+		MutexLock lock(pipeline_state_cache_mutex);
+		shader->collect_libraries(lib_a, lib_b);
+	}
+	bool all_loaded = true;
+	if (lib_a && !lib_a->is_library_loaded()) {
+		lib_a->start_async_compile(_async_prewarm_group);
+		all_loaded = false;
+	}
+	if (lib_b && !lib_b->is_library_loaded()) {
+		lib_b->start_async_compile(_async_prewarm_group);
+		all_loaded = false;
+	}
+	return all_loaded;
 }
 
 RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
@@ -5347,11 +5502,30 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 	// Always use the lazy strategy on other OSs like iOS, tvOS, or visionOS.
 	_shader_load_strategy = ShaderLoadStrategy::LAZY;
 #endif
+	_async_prewarm_group = dispatch_group_create();
 }
 
 RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 	_unregister_local_driver();
 	archive_tearing_down.store(true, std::memory_order_release);
+	{
+		LocalVector<std::shared_ptr<MDLibrary>> dropped_prewarm;
+		{
+			MutexLock lock(_shader_cache_lock);
+			dropped_prewarm.reserve(_prewarmed_libraries.size());
+			for (KeyValue<SHA256Digest, std::shared_ptr<MDLibrary>> &kv : _prewarmed_libraries) {
+				dropped_prewarm.push_back(std::move(kv.value));
+			}
+			_prewarmed_libraries.clear();
+			_prewarmed_order.clear();
+		}
+		dropped_prewarm.clear();
+	}
+	if (_async_prewarm_group != nullptr) {
+		dispatch_group_wait(_async_prewarm_group, DISPATCH_TIME_FOREVER);
+		dispatch_release(_async_prewarm_group);
+		_async_prewarm_group = nullptr;
+	}
 	auto relief = []() {
 #ifdef __APPLE__
 		::malloc_zone_pressure_relief(nullptr, 0);

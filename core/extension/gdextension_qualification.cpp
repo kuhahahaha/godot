@@ -2164,6 +2164,25 @@ static int32_t compile_compute_glsl_v1(
 	memcpy(container_dst, container_bytes.ptr(), size_t(container_len));
 	p_output->container_ptr = container_dst;
 	p_output->container_size = container_len;
+	rd->shader_prewarm_container_async(container_bytes, true);
+	return int32_t(OK);
+}
+
+static int32_t prewarm_compute_container_v1(const void *p_bytes, uint64_t p_size) {
+	if (p_bytes == nullptr || p_size == 0u || p_size > 67108864u) {
+		return int32_t(ERR_INVALID_PARAMETER);
+	}
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (rd == nullptr && RenderingServer::get_singleton() != nullptr) {
+		rd = RenderingServer::get_singleton()->get_rendering_device();
+	}
+	if (rd == nullptr) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	Vector<uint8_t> bytes;
+	bytes.resize(int64_t(p_size));
+	memcpy(bytes.ptrw(), p_bytes, size_t(p_size));
+	rd->shader_prewarm_container_async(bytes, true);
 	return int32_t(OK);
 }
 
@@ -2171,6 +2190,7 @@ void register_qualification_scene_depth_interfaces();
 void register_qualification_typed_interfaces();
 void register_qualification_interfaces() {
 	GDExtension::register_interface_function("device_session_qualification_compile_compute_glsl_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&compile_compute_glsl_v1));
+	GDExtension::register_interface_function("device_session_qualification_prewarm_container_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&prewarm_compute_container_v1));
 	register_qualification_scene_depth_interfaces();
 	GDExtension::register_interface_function("device_session_qualification_scene_depth_service_reserve_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&height_service_reserve_v2));
 	GDExtension::register_interface_function("device_session_qualification_scene_depth_service_activate_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&height_service_activate_v2));

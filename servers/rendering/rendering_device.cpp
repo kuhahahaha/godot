@@ -5993,6 +5993,30 @@ RID RenderingDevice::shader_create_from_bytecode(const Vector<uint8_t> &p_shader
 	return shader_create_from_bytecode_with_samplers(p_shader_binary, p_placeholder, immutable_samplers);
 }
 
+void RenderingDevice::shader_prewarm_container_async(const Vector<uint8_t> &p_shader_binary, bool p_wait_ready) {
+	if (driver == nullptr || p_shader_binary.is_empty()) {
+		return;
+	}
+	Ref<RenderingShaderContainer> shader_container = driver->get_shader_container_format().create_container();
+	if (shader_container.is_null() || !shader_container->from_bytes(p_shader_binary)) {
+		return;
+	}
+	driver->shader_prewarm_container_async(shader_container, p_wait_ready);
+}
+
+bool RenderingDevice::shader_prewarm_rid_async(RID p_shader) {
+	RDD::ShaderID driver_id;
+	{
+		_THREAD_SAFE_METHOD_
+		Shader *shader = shader_owner.get_or_null(p_shader);
+		if (shader == nullptr || !shader->driver_id) {
+			return true;
+		}
+		driver_id = shader->driver_id;
+	}
+	return driver->shader_prewarm_libraries_async(driver_id);
+}
+
 RID RenderingDevice::shader_create_from_bytecode_with_samplers(const Vector<uint8_t> &p_shader_binary, RID p_placeholder, const Vector<PipelineImmutableSampler> &p_immutable_samplers) {
 	return _qualification_shader_create(p_shader_binary, p_placeholder, p_immutable_samplers, nullptr, RID());
 }

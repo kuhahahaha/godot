@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/hash_set.h"
 #include "core/templates/paged_allocator.h"
 #include "servers/rendering/renderer_rd/native_material_recipe_roster.h"
 #include "servers/rendering/multi_uma_buffer.h"
@@ -255,6 +256,52 @@ private:
 	// so live per-frame mutable renderer buffers are never pinned immutable.
 	RID native_qualification_zero_storage_buffer;
 	RID native_qualification_zero_uniform_buffer;
+
+	// Live viewport pass targets latched in _render_scene / _render_shadow_end
+	// for startup external particle ubershader + Render PSO prewarming (Wave V55-A).
+	RD::FramebufferFormatID last_external_opaque_fb_format = RD::INVALID_FORMAT_ID;
+	RD::FramebufferFormatID last_external_transparent_fb_format = RD::INVALID_FORMAT_ID;
+	RD::FramebufferFormatID last_external_shadow_fb_format = RD::INVALID_FORMAT_ID;
+	uint32_t last_external_transparent_subpass = 0;
+	bool last_external_opaque_defer_fog = false;
+	bool external_screen_texture_warmed = false;
+	bool external_depth_texture_warmed = false;
+
+	struct ExternalPipelineWarmKey {
+		RID shader_rid;
+		RD::VertexFormatID vertex_format_id = 0;
+		RD::FramebufferFormatID fb_format = RD::INVALID_FORMAT_ID;
+		uint32_t subpass = 0;
+		RD::PolygonCullMode cull_mode = RD::POLYGON_CULL_MAX;
+		RSE::PrimitiveType primitive = RSE::PRIMITIVE_MAX;
+		RendererRD::ExternalPacketPass pass = RendererRD::ExternalPacketPass::OPAQUE;
+
+		bool operator==(const ExternalPipelineWarmKey &p_other) const {
+			return shader_rid == p_other.shader_rid &&
+					vertex_format_id == p_other.vertex_format_id &&
+					fb_format == p_other.fb_format &&
+					subpass == p_other.subpass &&
+					cull_mode == p_other.cull_mode &&
+					primitive == p_other.primitive &&
+					pass == p_other.pass;
+		}
+	};
+
+	struct ExternalPipelineWarmKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const ExternalPipelineWarmKey &p_key) {
+			uint32_t h = hash_murmur3_one_64(p_key.shader_rid.get_id());
+			h = hash_murmur3_one_64(uint64_t(p_key.vertex_format_id), h);
+			h = hash_murmur3_one_64(uint64_t(p_key.fb_format), h);
+			h = hash_murmur3_one_32(p_key.subpass, h);
+			h = hash_murmur3_one_32(uint32_t(p_key.cull_mode), h);
+			h = hash_murmur3_one_32(uint32_t(p_key.primitive), h);
+			h = hash_murmur3_one_32(uint32_t(p_key.pass), h);
+			return hash_fmix32(h);
+		}
+	};
+
+	static constexpr uint32_t MAX_EXTERNAL_PIPELINE_WARM_CACHE = 512;
+	HashSet<ExternalPipelineWarmKey, ExternalPipelineWarmKeyHasher> warmed_external_pipelines;
 
 	/* Light map */
 
@@ -846,6 +893,7 @@ public:
 	virtual Error ensure_native_material_recipe_sources_ready() override;
 	virtual Error warm_native_material_instance192_shader(RID p_material, RSE::PrimitiveType p_primitive, uint32_t p_allowed_rejections = 0) override;
 	virtual Error plan_native_material_recipe(RID p_material, RID p_mesh, uint32_t p_surface, RD::FramebufferFormatID p_actual_format, RendererRD::NativeMaterialRecipeRoster &r_plan, uint32_t p_limit = 256, uint32_t p_allowed_rejections = 0) override;
+	virtual Error warm_external_particle_render_pipeline(RID p_material, RID p_mesh, uint32_t p_surface, RendererRD::ExternalOutputConfig::Profile p_profile, uint32_t p_pass_mask) override;
 
 	RendererRD::ParticlesMeshLightSortRD *get_particles_mesh_light_sort_rd() const;
 	RendererRD::ParticlesCollisionSceneRD *get_particles_collision_scene_rd() const;

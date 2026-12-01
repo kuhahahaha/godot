@@ -268,6 +268,7 @@ public:
 				const RendererRD::MeshStorage::NativeSurfaceHold &, NativePipelineValuePlan &r_plan, bool p_recipe_static_set1 = false);
 
 	private:
+		friend class RenderForwardMobile;
 		// Deterministic values only. Context is sampled from original owners by
 		// the caller. Both actual factory and prospective observation use it.
 		NativePipelineValueState _build_native_pipeline_value_state(PipelineKey, RD::TextureSamples,
