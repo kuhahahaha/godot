@@ -1564,24 +1564,74 @@ void RenderingDeviceDriverMetal::shader_cache_free_entry(ShaderCacheEntry *p_ent
 }
 
 std::optional<std::shared_ptr<MDLibrary>> RenderingDeviceDriverMetal::shader_cache_get_library(const SHA256Digest &key) {
-	MutexLock lock(_shader_cache_lock);
+	std::shared_ptr<MDLibrary> dropped_prewarm;
+	std::optional<std::shared_ptr<MDLibrary>> result;
+	{
+		MutexLock lock(_shader_cache_lock);
 
-	if (ShaderCacheEntry **p = _shader_cache.getptr(key); p != nullptr) {
-		if (std::shared_ptr<MDLibrary> lib = (*p)->library.lock()) {
-			_prewarmed_libraries.erase(key);
-			return lib;
+		if (ShaderCacheEntry **p = _shader_cache.getptr(key); p != nullptr) {
+			if (std::shared_ptr<MDLibrary> lib = (*p)->library.lock()) {
+				if (std::shared_ptr<MDLibrary> *ep = _prewarmed_libraries.getptr(key); ep != nullptr) {
+					dropped_prewarm = std::move(*ep);
+					_prewarmed_libraries.erase(key);
+				}
+				for (uint32_t i = 0; i < _prewarmed_order.size();) {
+					if (memcmp(_prewarmed_order[i].data, key.data, sizeof(key.data)) == 0) {
+						_prewarmed_order.remove_at(i);
+					} else {
+						++i;
+					}
+				}
+				result = std::move(lib);
+			} else {
+				// Library was released; remove stale cache entry and recreate.
+				_shader_cache.erase(key);
+				if (std::shared_ptr<MDLibrary> *ep = _prewarmed_libraries.getptr(key); ep != nullptr) {
+					dropped_prewarm = std::move(*ep);
+					_prewarmed_libraries.erase(key);
+				}
+				for (uint32_t i = 0; i < _prewarmed_order.size();) {
+					if (memcmp(_prewarmed_order[i].data, key.data, sizeof(key.data)) == 0) {
+						_prewarmed_order.remove_at(i);
+					} else {
+						++i;
+					}
+				}
+			}
 		}
-		// Library was released; remove stale cache entry and recreate.
-		_shader_cache.erase(key);
-		_prewarmed_libraries.erase(key);
 	}
-
-	return std::nullopt;
+	if (dropped_prewarm) {
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		dropped_prewarm.reset();
+	}
+	return result;
 }
 
 void RenderingDeviceDriverMetal::shader_cache_set_entry(const SHA256Digest &key, ShaderCacheEntry *p_entry) {
 	MutexLock lock(_shader_cache_lock);
 	_shader_cache[key] = p_entry;
+}
+
+void RenderingDeviceDriverMetal::_erase_prewarmed_library(const SHA256Digest &p_key) {
+	std::shared_ptr<MDLibrary> dropped;
+	{
+		MutexLock lock(_shader_cache_lock);
+		if (std::shared_ptr<MDLibrary> *ep = _prewarmed_libraries.getptr(p_key); ep != nullptr) {
+			dropped = std::move(*ep);
+			_prewarmed_libraries.erase(p_key);
+		}
+		for (uint32_t i = 0; i < _prewarmed_order.size();) {
+			if (memcmp(_prewarmed_order[i].data, p_key.data, sizeof(p_key.data)) == 0) {
+				_prewarmed_order.remove_at(i);
+			} else {
+				++i;
+			}
+		}
+	}
+	if (dropped) {
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		dropped.reset();
+	}
 }
 
 template <typename T, typename U>
@@ -1733,6 +1783,7 @@ void RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Render
 			} else {
 				to_start->start_async_compile(_async_prewarm_group);
 			}
+			_track_warm_lazy_library(to_start, false);
 		}
 	}
 }
@@ -1742,19 +1793,35 @@ bool RenderingDeviceDriverMetal::shader_prewarm_libraries_async(ShaderID p_shade
 		return true;
 	}
 	MDShader *shader = reinterpret_cast<MDShader *>(p_shader.id);
+	const bool is_compute = shader->is_compute();
+	if (!is_compute) {
+		MDRenderShader *render_shader = static_cast<MDRenderShader *>(shader);
+		if (render_shader->has_cached_pso.load(std::memory_order_acquire)) {
+			return true;
+		}
+	}
 	std::shared_ptr<MDLibrary> lib_a;
 	std::shared_ptr<MDLibrary> lib_b;
 	{
 		MutexLock lock(pipeline_state_cache_mutex);
+		if (is_compute) {
+			MDComputeShader *compute_shader = static_cast<MDComputeShader *>(shader);
+			if (compute_shader->cached_unspecialized_pso) {
+				return true;
+			}
+		}
 		shader->collect_libraries(lib_a, lib_b);
 	}
+	const bool is_render = !is_compute;
 	bool all_loaded = true;
 	if (lib_a && !lib_a->is_library_loaded()) {
 		lib_a->start_async_compile(_async_prewarm_group);
+		_track_warm_lazy_library(lib_a, is_render);
 		all_loaded = false;
 	}
 	if (lib_b && !lib_b->is_library_loaded()) {
 		lib_b->start_async_compile(_async_prewarm_group);
+		_track_warm_lazy_library(lib_b, is_render);
 		all_loaded = false;
 	}
 	return all_loaded;
@@ -3592,7 +3659,7 @@ std::atomic<uint64_t> RenderingDeviceDriverMetal::total_compute_archive_hits{ 0 
 std::atomic<uint64_t> RenderingDeviceDriverMetal::total_compute_archive_additions{ 0 };
 
 void RenderingDeviceDriverMetal::_track_warm_lazy_library(const std::shared_ptr<MDLibrary> &p_lib, bool p_is_render) {
-	if (!p_lib || !p_lib->is_lazy_library() || !p_lib->is_library_loaded()) {
+	if (!p_lib || !p_lib->is_lazy_library() || !p_lib->is_library_loading_or_loaded()) {
 		return;
 	}
 	const uint32_t current_frame = last_segment_frame.load(std::memory_order_relaxed);
@@ -3674,7 +3741,7 @@ bool RenderingDeviceDriverMetal::_sweep_warm_lazy_libraries(uint32_t p_frames_dr
 				const uint32_t used_frame = locked->get_last_used_frame();
 				const bool idle_expired = p_force_all ||
 						(p_frames_drawn >= used_frame && (p_frames_drawn - used_frame) >= p_idle_frames);
-				if (idle_expired) {
+				if (idle_expired && (p_force_all || locked->retire_ready_nonblocking())) {
 					to_evict.push_back({ std::move(locked), p_is_render });
 					continue;
 				}
@@ -4022,6 +4089,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		MutexLock lock(pipeline_state_cache_mutex);
 		if (RenderPipelineCacheEntry *cached = render_pso_cache.getptr(cache_key)) {
 			cached->last_used_tick = ++render_pso_cache_lru_clock;
+			shader->has_cached_pso.store(true, std::memory_order_release);
 			MDRenderPipeline *pipeline = new MDRenderPipeline();
 			pipeline->state = cached->state;
 			pipeline->depth_stencil = cached->depth_stencil;
@@ -4401,6 +4469,7 @@ RDD::PipelineID RenderingDeviceDriverMetal::render_pipeline_create(
 		entry.raster_state = pipeline->raster_state;
 		entry.last_used_tick = ++render_pso_cache_lru_clock;
 		render_pso_cache.insert(std::move(cache_key), std::move(entry));
+		shader->has_cached_pso.store(true, std::memory_order_release);
 	}
 
 	// Release MTL::Function refs on descriptor, then keep MDLazyLibrary warm
@@ -4529,6 +4598,10 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 			}
 		}
 		if (hit_state) {
+			if (dropped_kernel && lib_key != nullptr) {
+				const SHA256Digest erase_key = *lib_key;
+				_erase_prewarmed_library(erase_key);
+			}
 			if (dropped_kernel || local_kernel) {
 				NS::SharedPtr<NS::AutoreleasePool> drop_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 				if (dropped_kernel) {
@@ -4757,6 +4830,10 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 	local_compute_archive.reset();
 	local_archive.reset();
 	if (dropped_kernel) {
+		if (lib_key != nullptr) {
+			const SHA256Digest erase_key = *lib_key;
+			_erase_prewarmed_library(erase_key);
+		}
 		dropped_kernel.reset();
 		total_compute_libraries_released.fetch_add(1, std::memory_order_relaxed);
 	} else if (local_kernel) {

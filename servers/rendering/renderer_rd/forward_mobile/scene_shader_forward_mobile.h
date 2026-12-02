@@ -350,6 +350,7 @@ public:
 		bool wireframe = false;
 
 		bool unshaded = false;
+		bool shadows_disabled = false;
 		bool uses_vertex = false;
 		bool uses_sss = false;
 		bool uses_transmittance = false;

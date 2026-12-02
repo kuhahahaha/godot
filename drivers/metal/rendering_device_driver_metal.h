@@ -319,8 +319,8 @@ protected:
 		uint64_t last_used_tick = 0;
 	};
 
-	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 256;
-	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 256;
+	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 128;
+	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 128;
 	mutable Mutex pipeline_state_cache_mutex;
 	uint64_t render_pso_cache_lru_clock = 0;
 	uint64_t compute_pso_cache_lru_clock = 0;
@@ -467,7 +467,7 @@ protected:
 	 * To prevent unbounded growth of the cache, cache entries are automatically freed when
 	 * there are no more references to the MDLibrary associated with the cache entry.
 	 */
-	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 64u;
+	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 16u;
 	HashMap<SHA256Digest, ShaderCacheEntry *> _shader_cache;
 	HashMap<SHA256Digest, std::shared_ptr<MDLibrary>> _prewarmed_libraries;
 	LocalVector<SHA256Digest> _prewarmed_order;
@@ -476,6 +476,7 @@ protected:
 	void shader_cache_free_entry(ShaderCacheEntry *p_entry);
 	std::optional<std::shared_ptr<MDLibrary>> shader_cache_get_library(const SHA256Digest &key);
 	void shader_cache_set_entry(const SHA256Digest &key, ShaderCacheEntry *p_entry);
+	void _erase_prewarmed_library(const SHA256Digest &p_key);
 
 public:
 	virtual Error initialize(uint32_t p_device_index, uint32_t p_frame_count) override = 0;

@@ -177,6 +177,11 @@ public:
 	/// Number of idle trim epochs before empty regular blocks are released and
 	/// empty small blocks are marked MTL::PurgeableStateEmpty.
 	static constexpr uint64_t EMPTY_BLOCK_IDLE_EPOCHS = 4;
+	/// Faster idle eviction for GPU-private pools (buffers & textures) so transient
+	/// particle SSBO heaps and empty private texture heaps reclaim promptly.
+	static constexpr uint64_t PRIVATE_RECYCLE_IDLE_EPOCHS = 2;
+	static constexpr uint64_t PRIVATE_EMPTY_BLOCK_IDLE_EPOCHS = 2;
+	static constexpr uint64_t PRIVATE_EMPTY_PURGE_IDLE_EPOCHS = 1;
 
 	/// The smallest allocation the allocator works in, in bytes. OffsetAllocator
 	/// hands out ranges in whole units, so every offset is a multiple of 256,
@@ -243,6 +248,7 @@ private:
 
 	uint64_t _preferred_block_size(uint32_t p_pool) const;
 	static bool _is_small_pool(uint32_t p_pool);
+	static bool _is_private_pool(uint32_t p_pool);
 	static bool _pool_allocation_units(uint64_t p_size, uint64_t p_align, uint32_t &r_units);
 	static uint32_t _pool_for_options(MTL::ResourceOptions p_options);
 	static uint32_t _pool_for_texture(const MTL::TextureDescriptor *p_desc, uint64_t p_size);

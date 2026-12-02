@@ -140,33 +140,15 @@ bool MetalHeapAllocator::_is_small_pool(uint32_t p_pool) {
 	return p_pool == POOL_PRIVATE_SMALL || p_pool == POOL_SHARED_SMALL || p_pool == POOL_SHARED_WC_SMALL;
 }
 
+bool MetalHeapAllocator::_is_private_pool(uint32_t p_pool) {
+	return p_pool == POOL_PRIVATE || p_pool == POOL_PRIVATE_SMALL;
+}
+
 uint64_t MetalHeapAllocator::_max_recycled_bytes(uint32_t p_pool) const {
 	if (local_device) {
-		switch (p_pool) {
-			case POOL_PRIVATE:
-			case POOL_SHARED:
-			case POOL_SHARED_WC:
-				return 2ull * 1024 * 1024;
-			case POOL_PRIVATE_SMALL:
-			case POOL_SHARED_SMALL:
-			case POOL_SHARED_WC_SMALL:
-				return 1ull * 1024 * 1024;
-			default:
-				return 2ull * 1024 * 1024;
-		}
+		return 1ull * 1024 * 1024;
 	}
-	switch (p_pool) {
-		case POOL_PRIVATE:
-		case POOL_SHARED:
-		case POOL_SHARED_WC:
-			return 4ull * 1024 * 1024;
-		case POOL_PRIVATE_SMALL:
-		case POOL_SHARED_SMALL:
-		case POOL_SHARED_WC_SMALL:
-			return 2ull * 1024 * 1024;
-		default:
-			return 4ull * 1024 * 1024;
-	}
+	return _is_small_pool(p_pool) ? (1ull * 1024 * 1024) : (2ull * 1024 * 1024);
 }
 
 uint32_t MetalHeapAllocator::_pool_for_options(MTL::ResourceOptions p_options) {
@@ -209,7 +191,7 @@ uint32_t MetalHeapAllocator::_pool_for_texture(const MTL::TextureDescriptor *p_d
 NS::SharedPtr<MTL::Heap> MetalHeapAllocator::_create_heap(uint32_t p_pool, uint64_t p_size) {
 	NS::SharedPtr<MTL::HeapDescriptor> desc = NS::TransferPtr(MTL::HeapDescriptor::alloc()->init());
 	desc->setType(MTL::HeapTypePlacement);
-	const bool is_private = (p_pool == POOL_PRIVATE || p_pool == POOL_PRIVATE_SMALL);
+	const bool is_private = _is_private_pool(p_pool);
 	const bool is_wc = (p_pool == POOL_SHARED_WC || p_pool == POOL_SHARED_WC_SMALL);
 	desc->setStorageMode(is_private ? MTL::StorageModePrivate : MTL::StorageModeShared);
 	desc->setCpuCacheMode(is_wc ? MTL::CPUCacheModeWriteCombined : MTL::CPUCacheModeDefaultCache);
@@ -265,7 +247,19 @@ bool MetalHeapAllocator::_pool_allocate(uint32_t p_pool, uint64_t p_size, uint64
 		ERR_FAIL_NULL_V_MSG(heap.get(), false, "Unable to create placement heap.");
 
 		const uint32_t block_units = (uint32_t)(block_size / UNIT);
-		const uint32_t max_allocs = MAX(1u, MIN(MAX_ALLOCS_PER_BLOCK, block_units));
+		uint32_t max_allocs = MAX(1u, MIN(MAX_ALLOCS_PER_BLOCK, block_units));
+		if (!_is_small_pool(p_pool)) {
+			// Large pools only receive allocations > SMALL_ALLOC_THRESHOLD (128 KiB),
+			// so an 8 MiB block fits at most 64 live allocations. Sizing OffsetAllocator
+			// to 255 nodes (256 slots = 8 KiB) instead of 16384 (544 KiB) avoids
+			// 464 KiB + 80 KiB metadata overhead per heap block while keeping >2x
+			// node headroom for split free-list entries.
+			const uint32_t max_large_live = uint32_t((block_size + SMALL_ALLOC_THRESHOLD - 1) / SMALL_ALLOC_THRESHOLD);
+			max_allocs = MIN(max_allocs, MAX(255u, max_large_live * 4u - 1u));
+		} else if (block_units >= 4096u) {
+			// 4095 + 1 = 4096 avoids the +1 element spill into an extra 16 KiB bucket.
+			max_allocs = MIN(max_allocs, 4095u);
+		}
 		Block block;
 		block.heap = heap;
 		block.metadata = memnew(OffsetAllocator::Allocator(block_units, max_allocs));
@@ -687,6 +681,9 @@ void MetalHeapAllocator::trim_idle() {
 		if (pool.recycled_buffers.is_empty() && pool.empty_blocks == 0) {
 			continue;
 		}
+		const bool is_private = _is_private_pool(p);
+		const uint64_t recycle_idle_epochs = is_private ? PRIVATE_RECYCLE_IDLE_EPOCHS : RECYCLE_IDLE_EPOCHS;
+		const uint64_t empty_block_idle_epochs = is_private ? PRIVATE_EMPTY_BLOCK_IDLE_EPOCHS : EMPTY_BLOCK_IDLE_EPOCHS;
 
 		if (!pool.recycled_buffers.is_empty()) {
 			uint32_t live_blocks = 0;
@@ -706,7 +703,7 @@ void MetalHeapAllocator::trim_idle() {
 			uint32_t write_idx = 0;
 			for (uint32_t i = 0; i < pool.recycled_buffers.size(); i++) {
 				RecycledBuffer &entry = pool.recycled_buffers[i];
-				if (epoch >= entry.recycle_epoch && (epoch - entry.recycle_epoch) >= RECYCLE_IDLE_EPOCHS) {
+				if (epoch >= entry.recycle_epoch && (epoch - entry.recycle_epoch) >= recycle_idle_epochs) {
 					if (entry.buffer.allocation.kind == MetalAllocation::Kind::POOL && entry.buffer.allocation.block < pool.blocks.size()) {
 						DEV_ASSERT(pool.blocks[entry.buffer.allocation.block].recycled_count > 0);
 						pool.blocks[entry.buffer.allocation.block].recycled_count--;
@@ -729,7 +726,15 @@ void MetalHeapAllocator::trim_idle() {
 				if (block.heap.get() == nullptr || block.live != 0) {
 					continue;
 				}
-				if (epoch < block.empty_epoch || (epoch - block.empty_epoch) < EMPTY_BLOCK_IDLE_EPOCHS) {
+				if (epoch < block.empty_epoch) {
+					continue;
+				}
+				const uint64_t idle_age = epoch - block.empty_epoch;
+				if (idle_age < empty_block_idle_epochs) {
+					if (is_private && !block.purgeable_empty && idle_age >= PRIVATE_EMPTY_PURGE_IDLE_EPOCHS) {
+						block.heap->setPurgeableState(MTL::PurgeableStateEmpty);
+						block.purgeable_empty = true;
+					}
 					continue;
 				}
 				if (!is_small) {

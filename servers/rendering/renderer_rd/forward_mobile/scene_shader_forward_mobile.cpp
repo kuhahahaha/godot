@@ -90,6 +90,7 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	wireframe = false;
 
 	unshaded = false;
+	shadows_disabled = false;
 	uses_vertex = false;
 	uses_sss = false;
 	uses_transmittance = false;
@@ -133,6 +134,7 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	actions.render_mode_values["cull_back"] = Pair<int *, int>(&cull_mode, RSE::CULL_MODE_BACK);
 
 	actions.render_mode_flags["unshaded"] = &unshaded;
+	actions.render_mode_flags["shadows_disabled"] = &shadows_disabled;
 	actions.render_mode_flags["wireframe"] = &wireframe;
 	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
 	actions.render_mode_flags["skip_vertex_transform"] = &instance192_unqualified_vertex_modes;

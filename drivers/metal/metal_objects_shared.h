@@ -900,6 +900,7 @@ public:
 	virtual NS::SharedPtr<MTL::Library> acquire_library();
 	virtual bool release_loaded_library() { return false; }
 	virtual bool is_library_loaded() const { return true; }
+	virtual bool is_library_loading_or_loaded() const { return is_library_loaded(); }
 	virtual uint32_t get_stored_source_bytes() const { return 0; }
 	virtual bool is_lazy_library() const { return false; }
 	virtual void mark_used_frame(uint32_t) {}
@@ -972,6 +973,7 @@ public:
 	MDShader(CharString p_name, Vector<UniformSet> p_sets, bool p_uses_argument_buffers) :
 			name(p_name), sets(p_sets), uses_argument_buffers(p_uses_argument_buffers) {}
 	virtual ~MDShader() = default;
+	virtual bool is_compute() const { return false; }
 	virtual void collect_libraries(std::shared_ptr<MDLibrary> &r_a, std::shared_ptr<MDLibrary> &r_b) const {
 		r_a.reset();
 		r_b.reset();
@@ -989,6 +991,7 @@ public:
 	NS::SharedPtr<MTL::ComputePipelineState> cached_unspecialized_pso;
 
 	MDComputeShader(CharString p_name, Vector<UniformSet> p_sets, bool p_uses_argument_buffers, std::shared_ptr<MDLibrary> p_kernel);
+	bool is_compute() const override { return true; }
 	void collect_libraries(std::shared_ptr<MDLibrary> &r_a, std::shared_ptr<MDLibrary> &r_b) const override {
 		r_a = kernel;
 		r_b.reset();
@@ -999,6 +1002,7 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) MDRenderS
 public:
 	bool needs_view_mask_buffer = false;
 	bool modules_destroyed = false;
+	std::atomic<bool> has_cached_pso{ false };
 
 	std::shared_ptr<MDLibrary> vert;
 	std::shared_ptr<MDLibrary> frag;

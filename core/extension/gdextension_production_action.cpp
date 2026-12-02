@@ -608,6 +608,23 @@ Error Registry::production_capture_graph_locked(ProductionRequest &request, Rend
 		return old.fact.action_ordinal == ordinal && old.fact.canonical_suboperation == declaration.canonical_suboperation && old.fact.source_recipe_substep == declaration.source_recipe_substep ? OK : ERR_INVALID_DATA;
 	}
 	const uint32_t g = request.graph_count++;
+	if (request.lazy_top_cells) {
+		// Top-down native output requests keep graph headroom zero-backed until appended.
+		// Preserve any BufferUploadSourceSegment written by _record_source_buffer_upload/readback.
+		const BufferUploadSourceSegment saved_captured = request.graphs[g].captured;
+		new (&request.graphs[g]) ProductionGraphCell();
+		request.graphs[g].captured = saved_captured;
+		request.graphs[g].request = &request;
+		if (g + 1u > request.graphs_touched_hwm) {
+			request.graphs_touched_hwm = g + 1u;
+		}
+		if (request.attachment && request.attachment->graphs) {
+			const uint32_t g_idx = uint32_t(&request.graphs[g] - request.attachment->graphs);
+			if (g_idx >= request.attachment->graphs_hwm) {
+				request.attachment->graphs_reclaim_top_lwm = MIN(request.attachment->graphs_reclaim_top_lwm, uint64_t(g_idx));
+			}
+		}
+	}
 	auto &cell = request.graphs[g];
 	cell.handle = handle;
 	cell.device_frame = uint32_t(rd.frame);

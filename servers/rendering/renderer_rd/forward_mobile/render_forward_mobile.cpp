@@ -5313,11 +5313,14 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		global_pipeline_data_required.use_separate_post_pass = true;
 	}
 
+	const uint32_t effective_pass_mask = transparent
+			? (p_pass_mask & ~uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE))
+			: p_pass_mask;
 	const uint32_t color_pass_bit = transparent
 			? uint32_t(RendererRD::ExternalOutputConfig::PASS_TRANSPARENT)
 			: uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE);
 	Error first_error = OK;
-	if (p_pass_mask & color_pass_bit) {
+	if (effective_pass_mask & color_pass_bit) {
 		RD::FramebufferFormatID color_fb_format = transparent ? last_external_transparent_fb_format : last_external_opaque_fb_format;
 		uint32_t color_subpass = transparent ? last_external_transparent_subpass : 0u;
 		SceneShaderForwardMobile::ShaderVersion color_version = SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS;
@@ -5367,7 +5370,8 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		}
 	}
 
-	if (!transparent && (p_pass_mask & uint32_t(RendererRD::ExternalOutputConfig::PASS_SHADOW))) {
+	const bool can_warm_shadow = !shader_data->shadows_disabled && !transparent && shader_data->casts_shadows();
+	if (can_warm_shadow && (effective_pass_mask & uint32_t(RendererRD::ExternalOutputConfig::PASS_SHADOW))) {
 		RD::FramebufferFormatID shadow_fb_format = last_external_shadow_fb_format;
 		if (shadow_fb_format == RD::INVALID_FORMAT_ID) {
 			if (RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton()) {

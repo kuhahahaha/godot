@@ -425,7 +425,7 @@ void Registry::production_persistent_set_unindex_deps_locked(ProductionAttachmen
 
 void Registry::production_persistent_sets_evict_lru_locked(ProductionAttachment &p_attachment) {
 	PersistentSetEntry *cursor = p_attachment.persistent_set_lru_tail;
-	while (p_attachment.persistent_set_lookup.size() > ProductionAttachment::PERSISTENT_SET_MAX_LIVE && cursor != nullptr) {
+	while (p_attachment.persistent_set_lookup.size() > ProductionAttachment::PERSISTENT_SET_SOFT_MAX_LIVE && cursor != nullptr) {
 		PersistentSetEntry *prev = cursor->lru_prev;
 		if (!cursor->evicted && cursor->physical.production_uses == nullptr) {
 			p_attachment.persistent_set_mark_evicted(cursor);
@@ -448,7 +448,23 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
 			for (uint32_t a_slot : *active_att) {
 				ProductionAttachment *attachment = production_attachments[a_slot];
-				if (!attachment || attachment->held_device != p_rd || attachment->persistent_sets_pending_reap.is_empty()) {
+				if (!attachment || attachment->held_device != p_rd) {
+					continue;
+				}
+				if (!p_unlock_rd_around_free) {
+					const uint64_t cur_frame = ++attachment->persistent_set_frame;
+					PersistentSetEntry *cursor = attachment->persistent_set_lru_tail;
+					while (cursor != nullptr &&
+							cur_frame >= cursor->last_used_frame &&
+							(cur_frame - cursor->last_used_frame) >= ProductionAttachment::PERSISTENT_SET_IDLE_TTL_FRAMES) {
+						PersistentSetEntry *prev = cursor->lru_prev;
+						if (!cursor->evicted && cursor->physical.production_uses == nullptr) {
+							attachment->persistent_set_mark_evicted(cursor);
+						}
+						cursor = prev;
+					}
+				}
+				if (attachment->persistent_sets_pending_reap.is_empty()) {
 					continue;
 				}
 				uint32_t i = 0;

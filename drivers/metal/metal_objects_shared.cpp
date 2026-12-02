@@ -862,6 +862,7 @@ class MDLazyLibrary final : public MDLibrary {
 	std::atomic<uint32_t> _load_count{ 0 };
 	std::atomic<bool> _async_started{ false };
 	std::atomic<bool> _async_in_flight{ false };
+	std::atomic<bool> _async_cancelled{ false };
 
 	void _store_uncompressed_bytes(const uint8_t *p_bytes, uint32_t p_size);
 	void _load_locked();
@@ -886,6 +887,7 @@ public:
 	NS::SharedPtr<MTL::Library> acquire_library() override;
 	bool release_loaded_library() override;
 	bool is_library_loaded() const override;
+	bool is_library_loading_or_loaded() const override { return _async_started.load(std::memory_order_acquire) || is_library_loaded(); }
 	uint32_t get_stored_source_bytes() const override;
 	bool is_lazy_library() const override { return true; }
 	void mark_used_frame(uint32_t p_frame) override { _last_used_frame.store(p_frame, std::memory_order_relaxed); }
@@ -1048,6 +1050,7 @@ void MDLazyLibrary::start_async_compile(dispatch_group_t p_group) {
 			return;
 		}
 	}
+	_async_cancelled.store(false, std::memory_order_release);
 	auto *task = new AsyncLazyCompileTask{ shared_from_this(), this, p_group };
 	_async_in_flight.store(true, std::memory_order_release);
 	if (p_group != nullptr) {
@@ -1055,12 +1058,18 @@ void MDLazyLibrary::start_async_compile(dispatch_group_t p_group) {
 	}
 	dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 	dispatch_async_f(q, task, [](void *p_ctx) {
-		static dispatch_semaphore_t async_compile_sem = dispatch_semaphore_create(6);
+		static dispatch_semaphore_t async_compile_sem = dispatch_semaphore_create(2);
 		AsyncLazyCompileTask *t = static_cast<AsyncLazyCompileTask *>(p_ctx);
 		dispatch_semaphore_wait(async_compile_sem, DISPATCH_TIME_FOREVER);
 		{
 			std::unique_lock<std::shared_mutex> lock(t->lazy->_mu);
-			t->lazy->_load_locked();
+			if (t->lazy->_async_cancelled.exchange(false, std::memory_order_acq_rel)) {
+				if (!t->lazy->_loaded) {
+					t->lazy->_async_started.store(false, std::memory_order_release);
+				}
+			} else {
+				t->lazy->_load_locked();
+			}
 		}
 		dispatch_semaphore_signal(async_compile_sem);
 		t->lazy->_async_in_flight.store(false, std::memory_order_release);
@@ -1080,6 +1089,7 @@ NS::SharedPtr<MTL::Library> MDLazyLibrary::acquire_library() {
 		}
 	}
 	std::unique_lock<std::shared_mutex> lock(_mu);
+	_async_cancelled.store(false, std::memory_order_release);
 	_load_locked();
 	return _library ? NS::RetainPtr(_library.get()) : NS::SharedPtr<MTL::Library>();
 }
@@ -1088,12 +1098,19 @@ bool MDLazyLibrary::release_loaded_library() {
 	NS::SharedPtr<MTL::Library> dropped;
 	{
 		std::unique_lock<std::shared_mutex> lock(_mu);
-		if (!_library || _compressed_source.is_empty() || _device == nullptr || !_options) {
+		if (!_library) {
+			if (_async_in_flight.load(std::memory_order_acquire)) {
+				_async_cancelled.store(true, std::memory_order_release);
+			}
+			return false;
+		}
+		if (_compressed_source.is_empty() || _device == nullptr || !_options) {
 			return false;
 		}
 		dropped = std::move(_library);
 		_loaded = false;
 		_async_started.store(false, std::memory_order_release);
+		_async_cancelled.store(false, std::memory_order_release);
 	}
 	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	dropped.reset();
@@ -1118,6 +1135,7 @@ MTL::Library *MDLazyLibrary::get_library() {
 		}
 	}
 	std::unique_lock<std::shared_mutex> lock(_mu);
+	_async_cancelled.store(false, std::memory_order_release);
 	_load_locked();
 	return _library.get();
 }

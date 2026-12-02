@@ -94,13 +94,21 @@ size_t reclaim_arena_pod_pages(void *p_base, size_t p_byte_len) {
 	if (!compute_aligned_pod_page_range(p_base, p_byte_len, aligned_start, aligned_len)) {
 		return 0;
 	}
-#if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
-	constexpr int advice = MADV_FREE_REUSABLE;
-#elif defined(__linux__) && defined(MADV_DONTNEED)
-	constexpr int advice = MADV_DONTNEED;
+#if defined(__APPLE__)
+	// Remap reclaimed anonymous arena tail pages with fresh zero-fill anonymous
+	// pages so XNU immediately releases physical frames from both Physical
+	// footprint and RSS (unlike MADV_FREE_REUSABLE, which retains resident pages
+	// until global OS memory pressure).
+	if (mmap(reinterpret_cast<void *>(aligned_start), aligned_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED) {
+		return aligned_len;
+	}
+#if defined(MADV_FREE_REUSABLE)
+	if (madvise(reinterpret_cast<void *>(aligned_start), aligned_len, MADV_FREE_REUSABLE) == 0) {
+		return aligned_len;
+	}
 #endif
-#if (defined(__APPLE__) && defined(MADV_FREE_REUSABLE)) || (defined(__linux__) && defined(MADV_DONTNEED))
-	if (madvise(reinterpret_cast<void *>(aligned_start), aligned_len, advice) == 0) {
+#elif defined(__linux__) && defined(MADV_DONTNEED)
+	if (madvise(reinterpret_cast<void *>(aligned_start), aligned_len, MADV_DONTNEED) == 0) {
 		return aligned_len;
 	}
 #endif
@@ -1413,13 +1421,43 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	if (!r) {
 		return ERR_BUSY;
 	}
-	auto find_free_cells = [](auto *cells, uint32_t total, uint32_t hwm, uint32_t free_cursor, uint32_t count, uint32_t &out_need_hwm) {
+	auto find_free_cells = [](auto *cells, uint32_t total, uint32_t hwm, uint32_t top_lwm, uint32_t free_cursor, uint32_t count, bool top_down, uint32_t &out_need_hwm, uint32_t &out_need_top_lwm) {
 		using T = std::remove_pointer_t<decltype(cells)>;
 		out_need_hwm = hwm;
+		out_need_top_lwm = top_lwm;
 		if (!count) {
 			return cells;
 		}
 		if (count > total) {
+			return static_cast<T *>(nullptr);
+		}
+		const uint32_t top_begin = top_lwm < total ? top_lwm : total;
+		if (top_down) {
+			uint32_t run = 0;
+			for (uint32_t i = total; i > top_begin; --i) {
+				const uint32_t idx = i - 1;
+				run = cells[idx].request ? 0 : run + 1;
+				if (run == count) {
+					return &cells[idx];
+				}
+			}
+			const uint32_t mid_len = top_begin > hwm ? (top_begin - hwm) : 0u;
+			if (run + mid_len >= count) {
+				const uint32_t start = top_begin - (count - run);
+				out_need_top_lwm = start;
+				return &cells[start];
+			}
+			run += mid_len;
+			for (uint32_t i = hwm; i > 0; --i) {
+				const uint32_t idx = i - 1;
+				run = cells[idx].request ? 0 : run + 1;
+				if (run == count) {
+					if (idx + count > hwm && hwm < top_begin) {
+						out_need_top_lwm = hwm;
+					}
+					return &cells[idx];
+				}
+			}
 			return static_cast<T *>(nullptr);
 		}
 		const uint32_t scan_begin = MIN(free_cursor, hwm);
@@ -1431,19 +1469,65 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			}
 		}
 		const uint32_t start = hwm - run;
-		if (count > total - start) {
-			return static_cast<T *>(nullptr);
+		const uint32_t mid_len = top_begin > hwm ? (top_begin - hwm) : 0u;
+		if (run + mid_len >= count) {
+			out_need_hwm = start + count;
+			return &cells[start];
 		}
-		out_need_hwm = start + count;
-		return &cells[start];
+		run += mid_len;
+		for (uint32_t i = top_begin; i < total; ++i) {
+			run = cells[i].request ? 0 : run + 1;
+			if (run == count) {
+				const uint32_t found = i + 1 - count;
+				if (found < top_begin && hwm < top_begin) {
+					out_need_hwm = top_begin;
+				}
+				return &cells[found];
+			}
+		}
+		return static_cast<T *>(nullptr);
 	};
-	auto find_free_uses = [&](uint32_t count, uint32_t total, uint32_t hwm, uint32_t free_cursor, uint32_t &out_need_hwm) -> ProductionUseCell * {
+	auto find_free_uses = [&](uint32_t count, uint32_t total, uint32_t hwm, uint32_t top_lwm, uint32_t free_cursor, bool top_down, uint32_t &out_need_hwm, uint32_t &out_need_top_lwm) -> ProductionUseCell * {
 		out_need_hwm = hwm;
+		out_need_top_lwm = top_lwm;
 		if (!count) {
 			return a.uses;
 		}
 		if (!a.uses || count > total) {
 			return nullptr;
+		}
+		const uint32_t top_begin = top_lwm < total ? top_lwm : total;
+		if (top_down) {
+			uint32_t offset = total - count;
+			for (;;) {
+				bool moved = false;
+				for (uint32_t i : a.active_request_slots) {
+					const auto &q = a.requests[i];
+					if (!q.serial || !q.uses || !q.capacity.resource_uses) {
+						continue;
+					}
+					const uint64_t start = uint64_t(q.uses - a.uses);
+					const uint64_t end = start + q.capacity.resource_uses;
+					if (uint64_t(offset) < end && start < uint64_t(offset) + count) {
+						if (start < count) {
+							return nullptr;
+						}
+						offset = uint32_t(start - count);
+						moved = true;
+						break;
+					}
+				}
+				if (!moved) {
+					if (offset >= hwm) {
+						if (offset < top_begin) {
+							out_need_top_lwm = offset;
+						}
+					} else if (offset + count > hwm) {
+						out_need_hwm = (offset + count <= top_begin) ? (offset + count) : top_begin;
+					}
+					return &a.uses[offset];
+				}
+			}
 		}
 		uint32_t offset = MIN(free_cursor, hwm);
 		for (;;) {
@@ -1468,7 +1552,9 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 				}
 			}
 			if (!moved) {
-				out_need_hwm = MAX(hwm, offset + count);
+				if (offset < top_begin && offset + count > hwm) {
+					out_need_hwm = (offset + count <= top_begin) ? (offset + count) : top_begin;
+				}
 				return &a.uses[offset];
 			}
 		}
@@ -1532,24 +1618,134 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			}
 		}
 	};
+	auto free_interval = [&](uint32_t count, uint32_t total, uint32_t hwm, uint32_t free_cursor, bool top_down, auto &&get_range, uint32_t &offset, uint32_t &out_need_hwm) -> bool {
+		offset = 0;
+		out_need_hwm = hwm;
+		if (!count) {
+			return true;
+		}
+		if (count > total) {
+			return false;
+		}
+		if (top_down) {
+			offset = total - count;
+			for (;;) {
+				bool moved = false;
+				for (uint32_t i : a.active_request_slots) {
+					const auto &q = a.requests[i];
+					if (!q.serial) {
+						continue;
+					}
+					uint64_t start = 0, len = 0;
+					get_range(q, start, len);
+					if (!len) {
+						continue;
+					}
+					const uint64_t end = start + len;
+					if (uint64_t(offset) < end && start < uint64_t(offset) + count) {
+						if (start < count) {
+							return false;
+						}
+						offset = uint32_t(start - count);
+						moved = true;
+						break;
+					}
+				}
+				if (!moved) {
+					return true;
+				}
+			}
+		}
+		const uint32_t start_hint = (free_cursor <= total - count) ? free_cursor : 0u;
+		for (int pass = 0; pass < 2; ++pass) {
+			offset = (pass == 0) ? start_hint : 0u;
+			const uint32_t limit = (pass == 0) ? (total - count) : (start_hint > 0u ? MIN(start_hint - 1u, total - count) : 0u);
+			if (pass == 1 && start_hint == 0u) {
+				break;
+			}
+			for (;;) {
+				if (offset > limit) {
+					break;
+				}
+				bool moved = false;
+				for (uint32_t i : a.active_request_slots) {
+					const auto &q = a.requests[i];
+					if (!q.serial) {
+						continue;
+					}
+					uint64_t start = 0, len = 0;
+					get_range(q, start, len);
+					if (!len) {
+						continue;
+					}
+					const uint64_t end = start + len;
+					if (uint64_t(offset) < end && start < uint64_t(offset) + count) {
+						if (end > total) {
+							return false;
+						}
+						offset = uint32_t(end);
+						moved = true;
+						break;
+					}
+				}
+				if (!moved) {
+					if (offset + count > hwm) {
+						out_need_hwm = offset + count;
+					}
+					return true;
+				}
+			}
+		}
+		return false;
+	};
 	uint32_t need_actions_hwm = a.actions_hwm, need_resources_hwm = a.resources_hwm, need_uses_hwm = a.uses_hwm;
 	uint32_t need_readbacks_hwm = a.readbacks_hwm, need_graphs_hwm = a.graphs_hwm, need_returns_hwm = a.returns_hwm;
 	uint32_t need_commands_hwm = a.commands_hwm, need_frames_hwm = a.frames_hwm;
-	auto *ac = find_free_cells(a.actions, a.quote.capacity.suboperations, a.actions_hwm, a.actions_free_cursor, c.suboperations, need_actions_hwm);
-	auto *rc = find_free_cells(a.resources, a.quote.capacity.resources, a.resources_hwm, a.resources_free_cursor, c.resources, need_resources_hwm);
-	auto *uc = find_free_uses(c.resource_uses, a.quote.capacity.resource_uses, a.uses_hwm, a.uses_free_cursor, need_uses_hwm);
-	auto *bc = find_free_cells(a.readbacks, a.quote.capacity.readbacks, a.readbacks_hwm, a.readbacks_free_cursor, c.readbacks, need_readbacks_hwm);
-	auto *gc = find_free_cells(a.graphs, a.quote.capacity.graph_memberships, a.graphs_hwm, a.graphs_free_cursor, c.graph_memberships, need_graphs_hwm);
+	uint32_t need_actions_top_lwm = a.actions_top_lwm, need_resources_top_lwm = a.resources_top_lwm, need_uses_top_lwm = a.uses_top_lwm;
+	uint32_t need_readbacks_top_lwm = a.readbacks_top_lwm, need_graphs_top_lwm = a.graphs_top_lwm, need_returns_top_lwm = a.returns_top_lwm;
+	uint32_t need_commands_top_lwm = a.commands_top_lwm, need_frames_top_lwm = a.frames_top_lwm;
+	auto *ac = find_free_cells(a.actions, a.quote.capacity.suboperations, a.actions_hwm, a.actions_top_lwm, a.actions_free_cursor, c.suboperations, is_native_output, need_actions_hwm, need_actions_top_lwm);
+	auto *rc = find_free_cells(a.resources, a.quote.capacity.resources, a.resources_hwm, a.resources_top_lwm, a.resources_free_cursor, c.resources, is_native_output, need_resources_hwm, need_resources_top_lwm);
+	auto *uc = find_free_uses(c.resource_uses, a.quote.capacity.resource_uses, a.uses_hwm, a.uses_top_lwm, a.uses_free_cursor, is_native_output, need_uses_hwm, need_uses_top_lwm);
+	auto *bc = find_free_cells(a.readbacks, a.quote.capacity.readbacks, a.readbacks_hwm, a.readbacks_top_lwm, a.readbacks_free_cursor, c.readbacks, is_native_output, need_readbacks_hwm, need_readbacks_top_lwm);
+	uint32_t graphs_offset = 0;
+	auto *gc = free_interval(
+					   c.graph_memberships, a.quote.capacity.graph_memberships, a.graphs_hwm, a.graphs_free_cursor, is_native_output,
+					   [&](const ProductionRequest &q, uint64_t &start, uint64_t &len) {
+						   len = q.capacity.graph_memberships;
+						   start = (len && q.graphs && a.graphs) ? uint64_t(q.graphs - a.graphs) : 0u;
+					   },
+					   graphs_offset, need_graphs_hwm)
+			? (c.graph_memberships ? &a.graphs[graphs_offset] : a.graphs)
+			: nullptr;
 	uint32_t natives_offset = 0;
 	auto *nc = free_natives(c.native_memberships, a.quote.capacity.native_memberships, is_native_output, natives_offset) ? (c.native_memberships ? &a.natives[natives_offset] : a.natives) : nullptr;
-	auto *tc = find_free_cells(a.returns, a.quote.capacity.return_cells, a.returns_hwm, a.returns_free_cursor, c.return_cells, need_returns_hwm);
+	auto *tc = find_free_cells(a.returns, a.quote.capacity.return_cells, a.returns_hwm, a.returns_top_lwm, a.returns_free_cursor, c.return_cells, is_native_output, need_returns_hwm, need_returns_top_lwm);
 	GDExtensionProductionMetadataQuoteV1 request_quote = {};
 	e = production_device_quote_locked(*rd, c, request_quote, worker_bound);
 	if (e != OK) {
 		return e;
 	}
-	auto *cc = find_free_cells(a.commands, uint32_t(a.quote.graph_slots), a.commands_hwm, a.commands_free_cursor, uint32_t(request_quote.graph_slots), need_commands_hwm);
-	auto *fc = find_free_cells(a.frames, uint32_t(a.quote.graph_frames), a.frames_hwm, a.frames_free_cursor, uint32_t(request_quote.graph_frames), need_frames_hwm);
+	uint32_t commands_offset = 0;
+	auto *cc = free_interval(
+					   uint32_t(request_quote.graph_slots), uint32_t(a.quote.graph_slots), a.commands_hwm, a.commands_free_cursor, is_native_output,
+					   [&](const ProductionRequest &q, uint64_t &start, uint64_t &len) {
+						   len = q.command_count;
+						   start = (len && q.commands && a.commands) ? uint64_t(q.commands - a.commands) : 0u;
+					   },
+					   commands_offset, need_commands_hwm)
+			? (request_quote.graph_slots ? &a.commands[commands_offset] : a.commands)
+			: nullptr;
+	uint32_t frames_offset = 0;
+	auto *fc = free_interval(
+					   uint32_t(request_quote.graph_frames), uint32_t(a.quote.graph_frames), a.frames_hwm, a.frames_free_cursor, is_native_output,
+					   [&](const ProductionRequest &q, uint64_t &start, uint64_t &len) {
+						   len = q.frame_count;
+						   start = (len && q.frames && a.frames) ? uint64_t(q.frames - a.frames) : 0u;
+					   },
+					   frames_offset, need_frames_hwm)
+			? (request_quote.graph_frames ? &a.frames[frames_offset] : a.frames)
+			: nullptr;
 	if ((c.suboperations && !ac) || (c.resources && !rc) || (c.resource_uses && !uc) || (c.readbacks && !bc) || (c.graph_memberships && !gc) || (c.native_memberships && !nc) || (c.return_cells && !tc) || (request_quote.graph_slots && !cc) || (request_quote.graph_frames && !fc)) {
 		// Declared cell counts already fit the accepted pool. A changed RD
 		// prefix can still make this request's derived capture slice too large.
@@ -1628,26 +1824,34 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 		return ERR_PARAMETER_RANGE_ERROR;
 	}
 	uint64_t payload = 0, readback = 0;
-	if (!free_bytes(c.retained_payload_bytes, a.quote.capacity.retained_payload_bytes, false, false, payload) ||
+	if (!free_bytes(c.retained_payload_bytes, a.quote.capacity.retained_payload_bytes, false, is_native_output, payload) ||
 			!free_bytes(c.readback_bytes, a.quote.capacity.readback_bytes, true, is_native_output, readback)) {
 		return ERR_BUSY;
 	}
 	// All validation and every finite slice succeed before publishing any cell.
-	auto extend_hwm = [](auto *cells, uint32_t &hwm, uint32_t need_hwm) {
+	auto extend_pool = [](auto *cells, uint32_t total, uint32_t &hwm, uint32_t &top_lwm, uint32_t need_hwm, uint32_t need_top_lwm) {
 		using T = std::remove_pointer_t<decltype(cells)>;
 		for (uint32_t i = hwm; i < need_hwm; ++i) {
 			new (&cells[i]) T();
 		}
 		hwm = need_hwm;
+		const uint32_t old_top = top_lwm < total ? top_lwm : total;
+		const uint32_t new_top = need_top_lwm < total ? need_top_lwm : total;
+		if (new_top < old_top) {
+			for (uint32_t i = new_top; i < old_top; ++i) {
+				new (&cells[i]) T();
+			}
+			top_lwm = new_top;
+		}
 	};
-	extend_hwm(a.actions, a.actions_hwm, need_actions_hwm);
-	extend_hwm(a.resources, a.resources_hwm, need_resources_hwm);
-	extend_hwm(a.uses, a.uses_hwm, need_uses_hwm);
-	extend_hwm(a.readbacks, a.readbacks_hwm, need_readbacks_hwm);
-	extend_hwm(a.graphs, a.graphs_hwm, need_graphs_hwm);
-	extend_hwm(a.returns, a.returns_hwm, need_returns_hwm);
-	extend_hwm(a.commands, a.commands_hwm, need_commands_hwm);
-	extend_hwm(a.frames, a.frames_hwm, need_frames_hwm);
+	extend_pool(a.actions, a.quote.capacity.suboperations, a.actions_hwm, a.actions_top_lwm, need_actions_hwm, need_actions_top_lwm);
+	extend_pool(a.resources, a.quote.capacity.resources, a.resources_hwm, a.resources_top_lwm, need_resources_hwm, need_resources_top_lwm);
+	extend_pool(a.uses, a.quote.capacity.resource_uses, a.uses_hwm, a.uses_top_lwm, need_uses_hwm, need_uses_top_lwm);
+	extend_pool(a.readbacks, a.quote.capacity.readbacks, a.readbacks_hwm, a.readbacks_top_lwm, need_readbacks_hwm, need_readbacks_top_lwm);
+	extend_pool(a.graphs, a.quote.capacity.graph_memberships, a.graphs_hwm, a.graphs_top_lwm, need_graphs_hwm, need_graphs_top_lwm);
+	extend_pool(a.returns, a.quote.capacity.return_cells, a.returns_hwm, a.returns_top_lwm, need_returns_hwm, need_returns_top_lwm);
+	extend_pool(a.commands, uint32_t(a.quote.graph_slots), a.commands_hwm, a.commands_top_lwm, need_commands_hwm, need_commands_top_lwm);
+	extend_pool(a.frames, uint32_t(a.quote.graph_frames), a.frames_hwm, a.frames_top_lwm, need_frames_hwm, need_frames_top_lwm);
 	auto advance_free_cursor = [](const auto *base, const auto *slice, uint32_t count, uint32_t &cursor) {
 		if (count && slice && base) {
 			const uint32_t start = uint32_t(slice - base);
@@ -1690,6 +1894,8 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	r->frames = fc;
 	r->command_count = uint32_t(request_quote.graph_slots);
 	r->frame_count = uint32_t(request_quote.graph_frames);
+	r->lazy_top_cells = is_native_output;
+	r->graphs_touched_hwm = 0;
 	r->action_count = action_count;
 	r->resource_count = resource_count;
 	r->use_count = use_count;
@@ -1699,7 +1905,11 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	r->payload_offset = payload;
 	r->readback_offset = readback;
 	if (c.retained_payload_bytes) {
-		a.payload_reclaim_hwm = MAX(a.payload_reclaim_hwm, payload + c.retained_payload_bytes);
+		if (is_native_output) {
+			a.payload_reclaim_top_lwm = MIN(a.payload_reclaim_top_lwm, payload);
+		} else {
+			a.payload_reclaim_hwm = MAX(a.payload_reclaim_hwm, payload + c.retained_payload_bytes);
+		}
 	}
 	if (c.readback_bytes) {
 		if (is_native_output) {
@@ -1716,14 +1926,23 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 		}
 	}
 	a.tail_reclaim.note_reservation(
+			c.suboperations ? uint32_t(ac - a.actions) : UINT32_MAX,
 			c.suboperations ? uint32_t((ac - a.actions) + c.suboperations) : 0u,
+			c.resources ? uint32_t(rc - a.resources) : UINT32_MAX,
 			c.resources ? uint32_t((rc - a.resources) + c.resources) : 0u,
+			c.resource_uses ? uint32_t(uc - a.uses) : UINT32_MAX,
 			c.resource_uses ? uint32_t((uc - a.uses) + c.resource_uses) : 0u,
+			c.readbacks ? uint32_t(bc - a.readbacks) : UINT32_MAX,
 			c.readbacks ? uint32_t((bc - a.readbacks) + c.readbacks) : 0u,
-			c.graph_memberships ? uint32_t((gc - a.graphs) + c.graph_memberships) : 0u,
+			(!is_native_output && c.graph_memberships) ? uint32_t(gc - a.graphs) : UINT32_MAX,
+			(!is_native_output && c.graph_memberships) ? uint32_t((gc - a.graphs) + c.graph_memberships) : 0u,
+			c.return_cells ? uint32_t(tc - a.returns) : UINT32_MAX,
 			c.return_cells ? uint32_t((tc - a.returns) + c.return_cells) : 0u,
-			r->command_count ? uint32_t((cc - a.commands) + r->command_count) : 0u,
-			r->frame_count ? uint32_t((fc - a.frames) + r->frame_count) : 0u,
+			(!is_native_output && r->command_count) ? uint32_t(cc - a.commands) : UINT32_MAX,
+			(!is_native_output && r->command_count) ? uint32_t((cc - a.commands) + r->command_count) : 0u,
+			(!is_native_output && r->frame_count) ? uint32_t(fc - a.frames) : UINT32_MAX,
+			(!is_native_output && r->frame_count) ? uint32_t((fc - a.frames) + r->frame_count) : 0u,
+			c.retained_payload_bytes ? payload : UINT64_MAX,
 			c.retained_payload_bytes ? (payload + c.retained_payload_bytes) : 0u,
 			c.readback_bytes ? (readback + c.readback_bytes) : 0u,
 			c.readback_bytes ? readback : UINT64_MAX,
@@ -1736,11 +1955,16 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	claim(rc, c.resources);
 	claim(uc, c.resource_uses);
 	claim(bc, c.readbacks);
-	claim(gc, c.graph_memberships);
-	// natives uses interval-tracked zero-backed allocation; avoid touching headroom pages.
+	if (!is_native_output) {
+		claim(gc, c.graph_memberships);
+	}
+	// natives (and top-down native output graphs/commands/frames) use interval-tracked
+	// zero-backed allocation to avoid faulting unused headroom pages.
 	claim(tc, c.return_cells);
-	claim(cc, r->command_count);
-	claim(fc, r->frame_count);
+	if (!is_native_output) {
+		claim(cc, r->command_count);
+		claim(fc, r->frame_count);
+	}
 	r->pending_graph_count = 0;
 	r->has_incoming_readbacks = false;
 	r->has_guarded_output_action = false;
@@ -1754,9 +1978,15 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 			++r->material_qualification_constructed_count;
 			++a.material_qualifications_live;
 			++a.material_qualifications_constructed_total;
-			const uint32_t mq_end = uint32_t((ac - a.actions) + i + 1);
-			a.mq_reclaim_hwm = MAX(a.mq_reclaim_hwm, mq_end);
-			a.tail_reclaim.mq_peak = MAX(a.tail_reclaim.mq_peak, mq_end);
+			const uint32_t mq_idx = uint32_t((ac - a.actions) + i);
+			if (is_native_output) {
+				a.mq_reclaim_top_lwm = MIN(a.mq_reclaim_top_lwm, mq_idx);
+				a.tail_reclaim.mq_top_valley = MIN(a.tail_reclaim.mq_top_valley, mq_idx);
+			} else {
+				const uint32_t mq_end = mq_idx + 1u;
+				a.mq_reclaim_hwm = MAX(a.mq_reclaim_hwm, mq_end);
+				a.tail_reclaim.mq_peak = MAX(a.tail_reclaim.mq_peak, mq_end);
+			}
 		}
 	}
 	for (uint32_t i = 0; i < resource_count; ++i) {
@@ -5006,13 +5236,30 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 	reset_prefix(r->resources, r->resource_count, r->capacity.resources);
 	reset_prefix(r->uses, r->uses_touched_end(), r->capacity.resource_uses);
 	reset_prefix(r->readbacks, r->readback_count, r->capacity.readbacks);
-	reset_prefix(r->graphs, r->graph_count, r->capacity.graph_memberships);
+	if (r->lazy_top_cells) {
+		static_assert(std::is_trivially_destructible_v<ProductionGraphCell>);
+		static_assert(std::is_trivially_destructible_v<ProductionCaptureCell>);
+		const uint32_t touched_graphs = MIN(MAX(r->graph_count, r->graphs_touched_hwm), r->capacity.graph_memberships);
+		if (touched_graphs) {
+			std::memset(r->graphs, 0, sizeof(ProductionGraphCell) * touched_graphs);
+			if (r->attachment && r->attachment->graphs) {
+				const uint32_t g_base = uint32_t(r->graphs - r->attachment->graphs);
+				for (uint32_t i = 0; i < touched_graphs && g_base + i < r->attachment->graphs_hwm; ++i) {
+					new (&r->graphs[i]) ProductionGraphCell();
+				}
+			}
+		}
+	} else {
+		reset_prefix(r->graphs, r->graph_count, r->capacity.graph_memberships);
+	}
 	if (r->native_count) {
 		std::memset(r->natives, 0, sizeof(ProductionNativeCell) * r->native_count);
 	}
 	reset_prefix(r->returns, r->resource_count, r->capacity.return_cells);
-	reset(r->commands, r->command_count);
-	reset(r->frames, r->frame_count);
+	if (!r->lazy_top_cells) {
+		reset(r->commands, r->command_count);
+		reset(r->frames, r->frame_count);
+	}
 	auto *attachment = r->attachment;
 	auto rewind_free_cursor = [](const auto *base, const auto *slice, uint32_t count, uint32_t &cursor) {
 		if (count && slice && base) {
@@ -5063,27 +5310,46 @@ void ProductionAttachment::reclaim_pod_pages() {
 		return;
 	}
 	uint64_t advised = 0;
-	auto reclaim_hwm_cells = [&advised](auto *cells, uint32_t &hwm, uint64_t cap) {
+	auto reclaim_dual_cells = [&advised](auto *cells, uint32_t &hwm, uint32_t &top_lwm, uint64_t cap) {
 		using T = std::remove_pointer_t<decltype(cells)>;
-		if (!cells || hwm == 0) {
+		const uint32_t total = uint32_t(cap);
+		const uint32_t low_end = MIN(hwm, total);
+		const uint32_t high_begin = top_lwm < total ? top_lwm : total;
+		if (!cells || (low_end == 0 && high_begin >= total)) {
 			hwm = 0;
+			top_lwm = UINT32_MAX;
 			return;
 		}
-		const uint32_t end = uint32_t(MIN(uint64_t(hwm), cap));
-		for (uint32_t i = 0; i < end; ++i) {
-			cells[i].~T();
+		if (low_end >= high_begin) {
+			for (uint32_t i = 0; i < total; ++i) {
+				cells[i].~T();
+			}
+			advised += reclaim_arena_pod_pages(cells, size_t(total) * sizeof(T));
+		} else {
+			if (low_end > 0) {
+				for (uint32_t i = 0; i < low_end; ++i) {
+					cells[i].~T();
+				}
+				advised += reclaim_arena_pod_pages(cells, size_t(low_end) * sizeof(T));
+			}
+			if (high_begin < total) {
+				for (uint32_t i = high_begin; i < total; ++i) {
+					cells[i].~T();
+				}
+				advised += reclaim_arena_pod_pages(cells + high_begin, size_t(total - high_begin) * sizeof(T));
+			}
 		}
-		advised += reclaim_arena_pod_pages(cells, size_t(end) * sizeof(T));
 		hwm = 0;
+		top_lwm = UINT32_MAX;
 	};
-	reclaim_hwm_cells(actions, actions_hwm, quote.capacity.suboperations);
-	reclaim_hwm_cells(resources, resources_hwm, quote.capacity.resources);
-	reclaim_hwm_cells(uses, uses_hwm, quote.capacity.resource_uses);
-	reclaim_hwm_cells(readbacks, readbacks_hwm, quote.capacity.readbacks);
-	reclaim_hwm_cells(graphs, graphs_hwm, quote.capacity.graph_memberships);
-	reclaim_hwm_cells(returns, returns_hwm, quote.capacity.return_cells);
-	reclaim_hwm_cells(commands, commands_hwm, quote.graph_slots);
-	reclaim_hwm_cells(frames, frames_hwm, quote.graph_frames);
+	reclaim_dual_cells(actions, actions_hwm, actions_top_lwm, quote.capacity.suboperations);
+	reclaim_dual_cells(resources, resources_hwm, resources_top_lwm, quote.capacity.resources);
+	reclaim_dual_cells(uses, uses_hwm, uses_top_lwm, quote.capacity.resource_uses);
+	reclaim_dual_cells(readbacks, readbacks_hwm, readbacks_top_lwm, quote.capacity.readbacks);
+	reclaim_dual_cells(graphs, graphs_hwm, graphs_top_lwm, quote.capacity.graph_memberships);
+	reclaim_dual_cells(returns, returns_hwm, returns_top_lwm, quote.capacity.return_cells);
+	reclaim_dual_cells(commands, commands_hwm, commands_top_lwm, quote.graph_slots);
+	reclaim_dual_cells(frames, frames_hwm, frames_top_lwm, quote.graph_frames);
 	actions_free_cursor = 0;
 	resources_free_cursor = 0;
 	uses_free_cursor = 0;
@@ -5092,10 +5358,19 @@ void ProductionAttachment::reclaim_pod_pages() {
 	returns_free_cursor = 0;
 	commands_free_cursor = 0;
 	frames_free_cursor = 0;
-	if (payload && payload_reclaim_hwm > scene_prefix_bytes) {
-		const uint64_t end = MIN(payload_reclaim_hwm, quote.capacity.retained_payload_bytes);
-		if (end > scene_prefix_bytes) {
-			advised += reclaim_arena_pod_pages(payload + scene_prefix_bytes, size_t(end - scene_prefix_bytes));
+	if (payload && quote.capacity.retained_payload_bytes > scene_prefix_bytes) {
+		const uint64_t total = quote.capacity.retained_payload_bytes;
+		const uint64_t low_end = MIN(payload_reclaim_hwm, total);
+		const uint64_t high_begin = payload_reclaim_top_lwm < total ? MAX(scene_prefix_bytes, payload_reclaim_top_lwm) : total;
+		if (low_end >= high_begin) {
+			advised += reclaim_arena_pod_pages(payload + scene_prefix_bytes, size_t(total - scene_prefix_bytes));
+		} else {
+			if (low_end > scene_prefix_bytes) {
+				advised += reclaim_arena_pod_pages(payload + scene_prefix_bytes, size_t(low_end - scene_prefix_bytes));
+			}
+			if (high_begin < total) {
+				advised += reclaim_arena_pod_pages(payload + high_begin, size_t(total - high_begin));
+			}
 		}
 	}
 	if (readback_bytes) {
@@ -5128,17 +5403,35 @@ void ProductionAttachment::reclaim_pod_pages() {
 			}
 		}
 	}
-	if (material_qualifications && material_qualifications_live == 0 && mq_reclaim_hwm > 0) {
-		const uint32_t end = MIN(mq_reclaim_hwm, quote.capacity.suboperations);
-		advised += reclaim_arena_pod_pages(material_qualifications, size_t(end) * sizeof(MaterialQualificationState));
+	if (material_qualifications && material_qualifications_live == 0) {
+		const uint32_t total = quote.capacity.suboperations;
+		const uint32_t low_end = MIN(mq_reclaim_hwm, total);
+		const uint32_t high_begin = mq_reclaim_top_lwm < total ? mq_reclaim_top_lwm : total;
+		if (low_end >= high_begin && total > 0) {
+			advised += reclaim_arena_pod_pages(material_qualifications, size_t(total) * sizeof(MaterialQualificationState));
+		} else {
+			if (low_end > 0) {
+				advised += reclaim_arena_pod_pages(material_qualifications, size_t(low_end) * sizeof(MaterialQualificationState));
+			}
+			if (high_begin < total) {
+				advised += reclaim_arena_pod_pages(material_qualifications + high_begin, size_t(total - high_begin) * sizeof(MaterialQualificationState));
+			}
+		}
 		mq_reclaim_hwm = 0;
+		mq_reclaim_top_lwm = UINT32_MAX;
+	}
+	if (graphs && graphs_reclaim_top_lwm < uint64_t(quote.capacity.graph_memberships)) {
+		const uint64_t total = uint64_t(quote.capacity.graph_memberships);
+		advised += reclaim_arena_pod_pages(graphs + graphs_reclaim_top_lwm, size_t(total - graphs_reclaim_top_lwm) * sizeof(ProductionGraphCell));
 	}
 	arena_reclaimed_bytes_total += advised;
 	payload_reclaim_hwm = 0;
+	payload_reclaim_top_lwm = UINT64_MAX;
 	readback_reclaim_hwm = 0;
 	natives_reclaim_hwm = 0;
 	readback_reclaim_top_lwm = UINT64_MAX;
 	natives_reclaim_top_lwm = UINT64_MAX;
+	graphs_reclaim_top_lwm = UINT64_MAX;
 	idle_reclaim_frames = 0;
 	tail_reclaim.reset();
 }
@@ -5147,16 +5440,65 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 		tail_reclaim.reset();
 		return;
 	}
-	uint32_t actions_peak = tail_reclaim.actions_peak;
-	uint32_t resources_peak = tail_reclaim.resources_peak;
-	uint32_t uses_peak = tail_reclaim.uses_peak;
-	uint32_t readbacks_peak = tail_reclaim.readbacks_peak;
-	uint32_t graphs_peak = tail_reclaim.graphs_peak;
-	uint32_t returns_peak = tail_reclaim.returns_peak;
-	uint32_t commands_peak = tail_reclaim.commands_peak;
-	uint32_t frames_peak = tail_reclaim.frames_peak;
-	uint32_t live_actions_end = 0;
-	uint64_t payload_peak = MAX(scene_prefix_bytes, tail_reclaim.payload_peak);
+	const uint32_t act_total = quote.capacity.suboperations;
+	const uint32_t act_low_end = MIN(actions_hwm, act_total);
+	const uint32_t act_high_begin = actions_top_lwm < act_total ? actions_top_lwm : act_total;
+	uint32_t actions_low_used = tail_reclaim.actions_peak;
+	uint32_t actions_high_used = tail_reclaim.actions_top_valley;
+
+	const uint32_t res_total = quote.capacity.resources;
+	const uint32_t res_low_end = MIN(resources_hwm, res_total);
+	const uint32_t res_high_begin = resources_top_lwm < res_total ? resources_top_lwm : res_total;
+	uint32_t resources_low_used = tail_reclaim.resources_peak;
+	uint32_t resources_high_used = tail_reclaim.resources_top_valley;
+
+	const uint32_t use_total = quote.capacity.resource_uses;
+	const uint32_t use_low_end = MIN(uses_hwm, use_total);
+	const uint32_t use_high_begin = uses_top_lwm < use_total ? uses_top_lwm : use_total;
+	uint32_t uses_low_used = tail_reclaim.uses_peak;
+	uint32_t uses_high_used = tail_reclaim.uses_top_valley;
+
+	const uint32_t rb_cell_total = quote.capacity.readbacks;
+	const uint32_t rb_cell_low_end = MIN(readbacks_hwm, rb_cell_total);
+	const uint32_t rb_cell_high_begin = readbacks_top_lwm < rb_cell_total ? readbacks_top_lwm : rb_cell_total;
+	uint32_t readbacks_low_used = tail_reclaim.readbacks_peak;
+	uint32_t readbacks_high_used = tail_reclaim.readbacks_top_valley;
+
+	const uint32_t grp_total = quote.capacity.graph_memberships;
+	const uint32_t grp_low_end = MIN(graphs_hwm, grp_total);
+	const uint32_t grp_high_begin = graphs_top_lwm < grp_total ? graphs_top_lwm : grp_total;
+	uint32_t graphs_low_used = tail_reclaim.graphs_peak;
+	uint32_t graphs_high_used = tail_reclaim.graphs_top_valley;
+
+	const uint32_t ret_total = quote.capacity.return_cells;
+	const uint32_t ret_low_end = MIN(returns_hwm, ret_total);
+	const uint32_t ret_high_begin = returns_top_lwm < ret_total ? returns_top_lwm : ret_total;
+	uint32_t returns_low_used = tail_reclaim.returns_peak;
+	uint32_t returns_high_used = tail_reclaim.returns_top_valley;
+
+	const uint32_t cmd_total = uint32_t(quote.graph_slots);
+	const uint32_t cmd_low_end = MIN(commands_hwm, cmd_total);
+	const uint32_t cmd_high_begin = commands_top_lwm < cmd_total ? commands_top_lwm : cmd_total;
+	uint32_t commands_low_used = tail_reclaim.commands_peak;
+	uint32_t commands_high_used = tail_reclaim.commands_top_valley;
+
+	const uint32_t frm_total = uint32_t(quote.graph_frames);
+	const uint32_t frm_low_end = MIN(frames_hwm, frm_total);
+	const uint32_t frm_high_begin = frames_top_lwm < frm_total ? frames_top_lwm : frm_total;
+	uint32_t frames_low_used = tail_reclaim.frames_peak;
+	uint32_t frames_high_used = tail_reclaim.frames_top_valley;
+
+	const uint32_t mq_low_end = MIN(mq_reclaim_hwm, act_total);
+	const uint32_t mq_high_begin = mq_reclaim_top_lwm < act_total ? mq_reclaim_top_lwm : act_total;
+	uint32_t mq_low_used = tail_reclaim.mq_peak;
+	uint32_t mq_high_used = tail_reclaim.mq_top_valley;
+
+	const uint64_t pay_total = quote.capacity.retained_payload_bytes;
+	const uint64_t pay_low_end = MIN(payload_reclaim_hwm, pay_total);
+	const uint64_t pay_high_begin = payload_reclaim_top_lwm < pay_total ? MAX(scene_prefix_bytes, payload_reclaim_top_lwm) : pay_total;
+	uint64_t pay_low_used = MAX(scene_prefix_bytes, tail_reclaim.payload_peak);
+	uint64_t pay_high_used = tail_reclaim.payload_top_valley;
+
 	const uint64_t rb_total = quote.capacity.readback_bytes;
 	const uint64_t rb_low_end = MIN(readback_reclaim_hwm, rb_total);
 	const uint64_t rb_high_begin = readback_reclaim_top_lwm < rb_total ? readback_reclaim_top_lwm : rb_total;
@@ -5168,6 +5510,15 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 	uint64_t nat_low_used = tail_reclaim.natives_low_peak;
 	uint64_t nat_high_used = tail_reclaim.natives_top_valley;
 
+	auto fold_dual_u32 = [](uint32_t s, uint32_t e, uint32_t low_end, uint32_t high_begin, uint32_t &low_used, uint32_t &high_used) {
+		if (s < low_end) {
+			low_used = MAX(low_used, MIN(e, low_end));
+		}
+		if (e > high_begin) {
+			high_used = MIN(high_used, MAX(s, high_begin));
+		}
+	};
+
 	// Fold every currently live request's exact slice bounds so no live cell or byte can ever be touched.
 	for (uint32_t i : active_request_slots) {
 		const auto &q = requests[i];
@@ -5175,33 +5526,50 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 			continue;
 		}
 		if (actions && q.actions && q.capacity.suboperations) {
-			const uint32_t end = uint32_t((q.actions - actions) + q.capacity.suboperations);
-			actions_peak = MAX(actions_peak, end);
-			live_actions_end = MAX(live_actions_end, end);
+			const uint32_t s = uint32_t(q.actions - actions);
+			const uint32_t e = s + q.capacity.suboperations;
+			fold_dual_u32(s, e, act_low_end, act_high_begin, actions_low_used, actions_high_used);
+			if (q.material_qualification_constructed_count > 0) {
+				fold_dual_u32(s, e, mq_low_end, mq_high_begin, mq_low_used, mq_high_used);
+			}
 		}
 		if (resources && q.resources && q.capacity.resources) {
-			resources_peak = MAX(resources_peak, uint32_t((q.resources - resources) + q.capacity.resources));
+			const uint32_t s = uint32_t(q.resources - resources);
+			fold_dual_u32(s, s + q.capacity.resources, res_low_end, res_high_begin, resources_low_used, resources_high_used);
 		}
 		if (uses && q.uses && q.capacity.resource_uses) {
-			uses_peak = MAX(uses_peak, uint32_t((q.uses - uses) + q.capacity.resource_uses));
+			const uint32_t s = uint32_t(q.uses - uses);
+			fold_dual_u32(s, s + q.capacity.resource_uses, use_low_end, use_high_begin, uses_low_used, uses_high_used);
 		}
 		if (readbacks && q.readbacks && q.capacity.readbacks) {
-			readbacks_peak = MAX(readbacks_peak, uint32_t((q.readbacks - readbacks) + q.capacity.readbacks));
+			const uint32_t s = uint32_t(q.readbacks - readbacks);
+			fold_dual_u32(s, s + q.capacity.readbacks, rb_cell_low_end, rb_cell_high_begin, readbacks_low_used, readbacks_high_used);
 		}
 		if (graphs && q.graphs && q.capacity.graph_memberships) {
-			graphs_peak = MAX(graphs_peak, uint32_t((q.graphs - graphs) + q.capacity.graph_memberships));
+			const uint32_t s = uint32_t(q.graphs - graphs);
+			fold_dual_u32(s, s + q.capacity.graph_memberships, grp_low_end, grp_high_begin, graphs_low_used, graphs_high_used);
 		}
 		if (returns && q.returns && q.capacity.return_cells) {
-			returns_peak = MAX(returns_peak, uint32_t((q.returns - returns) + q.capacity.return_cells));
+			const uint32_t s = uint32_t(q.returns - returns);
+			fold_dual_u32(s, s + q.capacity.return_cells, ret_low_end, ret_high_begin, returns_low_used, returns_high_used);
 		}
 		if (commands && q.commands && q.command_count) {
-			commands_peak = MAX(commands_peak, uint32_t((q.commands - commands) + q.command_count));
+			const uint32_t s = uint32_t(q.commands - commands);
+			fold_dual_u32(s, s + q.command_count, cmd_low_end, cmd_high_begin, commands_low_used, commands_high_used);
 		}
 		if (frames && q.frames && q.frame_count) {
-			frames_peak = MAX(frames_peak, uint32_t((q.frames - frames) + q.frame_count));
+			const uint32_t s = uint32_t(q.frames - frames);
+			fold_dual_u32(s, s + q.frame_count, frm_low_end, frm_high_begin, frames_low_used, frames_high_used);
 		}
 		if (q.capacity.retained_payload_bytes) {
-			payload_peak = MAX(payload_peak, q.payload_offset + q.capacity.retained_payload_bytes);
+			const uint64_t s = q.payload_offset;
+			const uint64_t e = s + q.capacity.retained_payload_bytes;
+			if (s < pay_low_end) {
+				pay_low_used = MAX(pay_low_used, MIN(e, pay_low_end));
+			}
+			if (e > pay_high_begin) {
+				pay_high_used = MIN(pay_high_used, MAX(s, pay_high_begin));
+			}
 		}
 		if (q.capacity.readback_bytes) {
 			const uint64_t s = q.readback_offset;
@@ -5237,7 +5605,7 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 			return true;
 		}
 		// Relaxed large-tail reclaim: when active > 50% of HWM, preserve a bounded safety cushion
-		// above active_span and return unused pages once the remaining page-aligned tail is >= 1 MiB.
+		// above active_span and return unused pages once the remaining page-aligned tail exceeds the threshold.
 		const uint64_t active_bytes = p_active_span <= UINT64_MAX / p_elem_size ? p_active_span * p_elem_size : UINT64_MAX;
 		const uint64_t cushion_bytes = MIN(uint64_t(ARENA_TAIL_RECLAIM_CUSHION_BYTES), active_bytes / 4u);
 		const uint64_t cushion_elems = (cushion_bytes + p_elem_size - 1u) / p_elem_size;
@@ -5248,60 +5616,103 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 		r_min_aligned_bytes = ARENA_TAIL_LARGE_RECLAIM_MIN_BYTES;
 		return true;
 	};
-	auto reclaim_hwm_tail = [&advised, &compute_tail_reclaim_target](auto *cells, uint32_t &hwm, uint32_t &free_cursor, uint64_t cap, uint32_t keep_end) {
+	auto reclaim_dual_cell_tail = [&advised, &compute_tail_reclaim_target](auto *cells, uint32_t &hwm, uint32_t &top_lwm, uint32_t &free_cursor, uint64_t cap,
+										  uint32_t low_used, uint32_t high_used, uint32_t win_low_peak, uint32_t win_top_valley) {
 		using T = std::remove_pointer_t<decltype(cells)>;
-		if (!cells || hwm == 0) {
+		if (!cells || cap == 0) {
 			return;
 		}
-		const uint32_t cur_end = uint32_t(MIN(uint64_t(hwm), cap));
-		const uint32_t active_end = MIN(keep_end, cur_end);
-		uint64_t target_keep = 0;
-		size_t min_aligned_bytes = 0;
-		if (!compute_tail_reclaim_target(active_end, cur_end, sizeof(T), target_keep, min_aligned_bytes)) {
-			return;
+		const uint32_t total = uint32_t(cap);
+		const uint32_t cur_low_end = MIN(hwm, total);
+		const uint32_t cur_high_begin = top_lwm < total ? top_lwm : total;
+		if (cur_low_end > 0 && win_top_valley >= cur_low_end) {
+			const uint32_t active_end = MIN(low_used, cur_low_end);
+			uint64_t target_keep = 0;
+			size_t min_aligned_bytes = 0;
+			if (compute_tail_reclaim_target(active_end, cur_low_end, sizeof(T), target_keep, min_aligned_bytes)) {
+				const uint32_t new_end = uint32_t(target_keep);
+				uintptr_t aligned_start = 0;
+				size_t aligned_len = 0;
+				if (compute_aligned_pod_page_range(cells + new_end, size_t(cur_low_end - new_end) * sizeof(T), aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
+					for (uint32_t i = new_end; i < cur_low_end; ++i) {
+						cells[i].~T();
+					}
+					advised += reclaim_arena_pod_pages(cells + new_end, size_t(cur_low_end - new_end) * sizeof(T));
+					hwm = new_end;
+					if (free_cursor > hwm) {
+						free_cursor = hwm;
+					}
+				}
+			}
 		}
-		const uint32_t new_end = uint32_t(target_keep);
-		uintptr_t aligned_start = 0;
-		size_t aligned_len = 0;
-		if (!compute_aligned_pod_page_range(cells + new_end, size_t(cur_end - new_end) * sizeof(T), aligned_start, aligned_len) || aligned_len < min_aligned_bytes) {
-			return;
-		}
-		for (uint32_t i = new_end; i < cur_end; ++i) {
-			cells[i].~T();
-		}
-		advised += reclaim_arena_pod_pages(cells + new_end, size_t(cur_end - new_end) * sizeof(T));
-		hwm = new_end;
-		if (free_cursor > hwm) {
-			free_cursor = hwm;
+		if (cur_high_begin < total && win_low_peak <= cur_high_begin) {
+			const uint32_t active_begin = MIN(high_used, total);
+			const uint32_t hwm_span = total - cur_high_begin;
+			const uint32_t active_span = total - active_begin;
+			uint64_t target_span = 0;
+			size_t min_aligned_bytes = 0;
+			if (compute_tail_reclaim_target(active_span, hwm_span, sizeof(T), target_span, min_aligned_bytes)) {
+				const uint32_t keep_begin = total - uint32_t(target_span);
+				uintptr_t aligned_start = 0;
+				size_t aligned_len = 0;
+				if (compute_aligned_pod_page_range(cells + cur_high_begin, size_t(keep_begin - cur_high_begin) * sizeof(T), aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
+					for (uint32_t i = cur_high_begin; i < keep_begin; ++i) {
+						cells[i].~T();
+					}
+					advised += reclaim_arena_pod_pages(cells + cur_high_begin, size_t(keep_begin - cur_high_begin) * sizeof(T));
+					top_lwm = (keep_begin >= total) ? UINT32_MAX : keep_begin;
+				}
+			}
 		}
 	};
 
-	reclaim_hwm_tail(actions, actions_hwm, actions_free_cursor, quote.capacity.suboperations, actions_peak);
-	reclaim_hwm_tail(resources, resources_hwm, resources_free_cursor, quote.capacity.resources, resources_peak);
-	reclaim_hwm_tail(uses, uses_hwm, uses_free_cursor, quote.capacity.resource_uses, uses_peak);
-	reclaim_hwm_tail(readbacks, readbacks_hwm, readbacks_free_cursor, quote.capacity.readbacks, readbacks_peak);
-	reclaim_hwm_tail(graphs, graphs_hwm, graphs_free_cursor, quote.capacity.graph_memberships, graphs_peak);
-	reclaim_hwm_tail(returns, returns_hwm, returns_free_cursor, quote.capacity.return_cells, returns_peak);
-	reclaim_hwm_tail(commands, commands_hwm, commands_free_cursor, quote.graph_slots, commands_peak);
-	reclaim_hwm_tail(frames, frames_hwm, frames_free_cursor, quote.graph_frames, frames_peak);
+	reclaim_dual_cell_tail(actions, actions_hwm, actions_top_lwm, actions_free_cursor, quote.capacity.suboperations, actions_low_used, actions_high_used, tail_reclaim.actions_peak, tail_reclaim.actions_top_valley);
+	reclaim_dual_cell_tail(resources, resources_hwm, resources_top_lwm, resources_free_cursor, quote.capacity.resources, resources_low_used, resources_high_used, tail_reclaim.resources_peak, tail_reclaim.resources_top_valley);
+	reclaim_dual_cell_tail(uses, uses_hwm, uses_top_lwm, uses_free_cursor, quote.capacity.resource_uses, uses_low_used, uses_high_used, tail_reclaim.uses_peak, tail_reclaim.uses_top_valley);
+	reclaim_dual_cell_tail(readbacks, readbacks_hwm, readbacks_top_lwm, readbacks_free_cursor, quote.capacity.readbacks, readbacks_low_used, readbacks_high_used, tail_reclaim.readbacks_peak, tail_reclaim.readbacks_top_valley);
+	reclaim_dual_cell_tail(graphs, graphs_hwm, graphs_top_lwm, graphs_free_cursor, quote.capacity.graph_memberships, graphs_low_used, graphs_high_used, tail_reclaim.graphs_peak, tail_reclaim.graphs_top_valley);
+	reclaim_dual_cell_tail(returns, returns_hwm, returns_top_lwm, returns_free_cursor, quote.capacity.return_cells, returns_low_used, returns_high_used, tail_reclaim.returns_peak, tail_reclaim.returns_top_valley);
+	reclaim_dual_cell_tail(commands, commands_hwm, commands_top_lwm, commands_free_cursor, quote.graph_slots, commands_low_used, commands_high_used, tail_reclaim.commands_peak, tail_reclaim.commands_top_valley);
+	reclaim_dual_cell_tail(frames, frames_hwm, frames_top_lwm, frames_free_cursor, quote.graph_frames, frames_low_used, frames_high_used, tail_reclaim.frames_peak, tail_reclaim.frames_top_valley);
 
-	if (payload && payload_reclaim_hwm > scene_prefix_bytes) {
-		const uint64_t cur_end = MIN(payload_reclaim_hwm, quote.capacity.retained_payload_bytes);
-		const uint64_t active_end = MAX(scene_prefix_bytes, MIN(payload_peak, cur_end));
-		const uint64_t active_span = active_end - scene_prefix_bytes;
-		const uint64_t hwm_span = cur_end > scene_prefix_bytes ? (cur_end - scene_prefix_bytes) : 0u;
-		uint64_t target_span = 0;
-		size_t min_aligned_bytes = 0;
-		if (compute_tail_reclaim_target(active_span, hwm_span, 1u, target_span, min_aligned_bytes)) {
-			const uint64_t keep_end = scene_prefix_bytes + target_span;
-			uintptr_t aligned_start = 0;
-			size_t aligned_len = 0;
-			if (compute_aligned_pod_page_range(payload + keep_end, size_t(cur_end - keep_end), aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
-				const size_t reclaimed = reclaim_arena_pod_pages(payload + keep_end, size_t(cur_end - keep_end));
-				if (reclaimed > 0) {
-					advised += reclaimed;
-					const uint64_t new_hwm = uint64_t(aligned_start - reinterpret_cast<uintptr_t>(payload));
-					payload_reclaim_hwm = MIN(cur_end, new_hwm);
+	if (payload && pay_total > scene_prefix_bytes) {
+		if (pay_low_end > scene_prefix_bytes && tail_reclaim.payload_top_valley >= pay_low_end) {
+			const uint64_t active_end = MAX(scene_prefix_bytes, MIN(pay_low_used, pay_low_end));
+			const uint64_t active_span = active_end - scene_prefix_bytes;
+			const uint64_t hwm_span = pay_low_end - scene_prefix_bytes;
+			uint64_t target_span = 0;
+			size_t min_aligned_bytes = 0;
+			if (compute_tail_reclaim_target(active_span, hwm_span, 1u, target_span, min_aligned_bytes)) {
+				const uint64_t keep_end = scene_prefix_bytes + target_span;
+				uintptr_t aligned_start = 0;
+				size_t aligned_len = 0;
+				if (compute_aligned_pod_page_range(payload + keep_end, size_t(pay_low_end - keep_end), aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
+					const size_t reclaimed = reclaim_arena_pod_pages(payload + keep_end, size_t(pay_low_end - keep_end));
+					if (reclaimed > 0) {
+						advised += reclaimed;
+						const uint64_t new_hwm = uint64_t(aligned_start - reinterpret_cast<uintptr_t>(payload));
+						payload_reclaim_hwm = MIN(pay_low_end, new_hwm);
+					}
+				}
+			}
+		}
+		if (pay_high_begin < pay_total && tail_reclaim.payload_peak <= pay_high_begin) {
+			const uint64_t active_begin = MIN(MAX(scene_prefix_bytes, pay_high_used), pay_total);
+			const uint64_t hwm_span = pay_total - pay_high_begin;
+			const uint64_t active_span = pay_total - active_begin;
+			uint64_t target_span = 0;
+			size_t min_aligned_bytes = 0;
+			if (compute_tail_reclaim_target(active_span, hwm_span, 1u, target_span, min_aligned_bytes)) {
+				const uint64_t keep_begin = pay_total - target_span;
+				uintptr_t aligned_start = 0;
+				size_t aligned_len = 0;
+				if (compute_aligned_pod_page_range(payload + pay_high_begin, size_t(keep_begin - pay_high_begin), aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
+					const size_t reclaimed = reclaim_arena_pod_pages(payload + pay_high_begin, size_t(keep_begin - pay_high_begin));
+					if (reclaimed > 0) {
+						advised += reclaimed;
+						const uint64_t new_lwm = uint64_t((aligned_start + aligned_len) - reinterpret_cast<uintptr_t>(payload));
+						payload_reclaim_top_lwm = (keep_begin >= pay_total && new_lwm >= pay_total) ? UINT64_MAX : MAX(pay_high_begin, MIN(new_lwm, keep_begin));
+					}
 				}
 			}
 		}
@@ -5388,24 +5799,45 @@ void ProductionAttachment::reclaim_unused_tail_pod_pages() {
 		}
 	}
 
-	if (material_qualifications && mq_reclaim_hwm > 0) {
-		const uint32_t cur_end = MIN(mq_reclaim_hwm, quote.capacity.suboperations);
-		const uint32_t mq_keep = material_qualifications_live == 0 ? tail_reclaim.mq_peak : MAX(tail_reclaim.mq_peak, live_actions_end);
-		const uint32_t active_end = MIN(mq_keep, cur_end);
+	if (material_qualifications && act_total > 0) {
 		constexpr size_t elem_size = sizeof(MaterialQualificationState);
-		uint64_t target_keep = 0;
-		size_t min_aligned_bytes = 0;
-		if (compute_tail_reclaim_target(active_end, cur_end, elem_size, target_keep, min_aligned_bytes)) {
-			const uint32_t new_end = uint32_t(target_keep);
-			uintptr_t aligned_start = 0;
-			size_t aligned_len = 0;
-			if (compute_aligned_pod_page_range(material_qualifications + new_end, size_t(cur_end - new_end) * elem_size, aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
-				const size_t reclaimed = reclaim_arena_pod_pages(material_qualifications + new_end, size_t(cur_end - new_end) * elem_size);
-				if (reclaimed > 0) {
-					advised += reclaimed;
-					const uint64_t byte_off = uint64_t(aligned_start - reinterpret_cast<uintptr_t>(material_qualifications));
-					const uint32_t tracked_end = uint32_t(MIN(uint64_t(cur_end), (byte_off + elem_size - 1u) / elem_size));
-					mq_reclaim_hwm = new_end == 0 && byte_off == 0 ? 0u : tracked_end;
+		if (mq_low_end > 0 && tail_reclaim.mq_top_valley >= mq_low_end) {
+			const uint32_t active_end = MIN(mq_low_used, mq_low_end);
+			uint64_t target_keep = 0;
+			size_t min_aligned_bytes = 0;
+			if (compute_tail_reclaim_target(active_end, mq_low_end, elem_size, target_keep, min_aligned_bytes)) {
+				const uint32_t new_end = uint32_t(target_keep);
+				uintptr_t aligned_start = 0;
+				size_t aligned_len = 0;
+				if (compute_aligned_pod_page_range(material_qualifications + new_end, size_t(mq_low_end - new_end) * elem_size, aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
+					const size_t reclaimed = reclaim_arena_pod_pages(material_qualifications + new_end, size_t(mq_low_end - new_end) * elem_size);
+					if (reclaimed > 0) {
+						advised += reclaimed;
+						const uint64_t byte_off = uint64_t(aligned_start - reinterpret_cast<uintptr_t>(material_qualifications));
+						const uint32_t tracked_end = uint32_t(MIN(uint64_t(mq_low_end), (byte_off + elem_size - 1u) / elem_size));
+						mq_reclaim_hwm = new_end == 0 && byte_off == 0 ? 0u : tracked_end;
+					}
+				}
+			}
+		}
+		if (mq_high_begin < act_total && tail_reclaim.mq_peak <= mq_high_begin) {
+			const uint32_t active_begin = MIN(mq_high_used, act_total);
+			const uint32_t hwm_span = act_total - mq_high_begin;
+			const uint32_t active_span = act_total - active_begin;
+			uint64_t target_span = 0;
+			size_t min_aligned_bytes = 0;
+			if (compute_tail_reclaim_target(active_span, hwm_span, elem_size, target_span, min_aligned_bytes)) {
+				const uint32_t keep_begin = act_total - uint32_t(target_span);
+				uintptr_t aligned_start = 0;
+				size_t aligned_len = 0;
+				if (compute_aligned_pod_page_range(material_qualifications + mq_high_begin, size_t(keep_begin - mq_high_begin) * elem_size, aligned_start, aligned_len) && aligned_len >= min_aligned_bytes) {
+					const size_t reclaimed = reclaim_arena_pod_pages(material_qualifications + mq_high_begin, size_t(keep_begin - mq_high_begin) * elem_size);
+					if (reclaimed > 0) {
+						advised += reclaimed;
+						const uint64_t byte_end = uint64_t((aligned_start + aligned_len) - reinterpret_cast<uintptr_t>(material_qualifications));
+						const uint32_t new_lwm = uint32_t(byte_end / elem_size);
+						mq_reclaim_top_lwm = (keep_begin >= act_total && new_lwm >= act_total) ? UINT32_MAX : MAX(mq_high_begin, MIN(new_lwm, keep_begin));
+					}
 				}
 			}
 		}
@@ -5588,8 +6020,28 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 			break;
 		}
 	}
-	auto destroy = [](auto *cells, uint32_t count) { using T=std::remove_pointer_t<decltype(cells)>;for(uint32_t i=0;i<count;++i){cells[i].~T();
-} };
+	auto destroy = [](auto *cells, uint32_t count) {
+		using T = std::remove_pointer_t<decltype(cells)>;
+		for (uint32_t i = 0; i < count; ++i) {
+			cells[i].~T();
+		}
+	};
+	auto destroy_dual = [](auto *cells, uint32_t hwm, uint32_t top_lwm, uint64_t cap) {
+		using T = std::remove_pointer_t<decltype(cells)>;
+		if (!cells) {
+			return;
+		}
+		const uint32_t total = uint32_t(cap);
+		const uint32_t low_end = MIN(hwm, total);
+		const uint32_t high_begin = top_lwm < total ? top_lwm : total;
+		const uint32_t high_start = MAX(low_end, high_begin);
+		for (uint32_t i = 0; i < low_end; ++i) {
+			cells[i].~T();
+		}
+		for (uint32_t i = high_start; i < total; ++i) {
+			cells[i].~T();
+		}
+	};
 	CRASH_COND(a->material_qualifications_live != 0);
 	CRASH_COND(!a->active_request_slots.is_empty());
 	CRASH_COND(!a->persistent_sets.is_empty());
@@ -5598,14 +6050,14 @@ GDExtensionDeviceSessionResultV1 Registry::production_close(GDExtensionProductio
 	CRASH_COND(!a->persistent_set_lookup.is_empty());
 	CRASH_COND(!a->persistent_sets_by_dep.is_empty());
 	destroy(a->requests, a->quote.capacity.requests);
-	destroy(a->actions, a->actions_hwm);
-	destroy(a->resources, a->resources_hwm);
-	destroy(a->uses, a->uses_hwm);
-	destroy(a->readbacks, a->readbacks_hwm);
-	destroy(a->graphs, a->graphs_hwm);
-	destroy(a->returns, a->returns_hwm);
-	destroy(a->commands, a->commands_hwm);
-	destroy(a->frames, a->frames_hwm);
+	destroy_dual(a->actions, a->actions_hwm, a->actions_top_lwm, a->quote.capacity.suboperations);
+	destroy_dual(a->resources, a->resources_hwm, a->resources_top_lwm, a->quote.capacity.resources);
+	destroy_dual(a->uses, a->uses_hwm, a->uses_top_lwm, a->quote.capacity.resource_uses);
+	destroy_dual(a->readbacks, a->readbacks_hwm, a->readbacks_top_lwm, a->quote.capacity.readbacks);
+	destroy_dual(a->graphs, a->graphs_hwm, a->graphs_top_lwm, a->quote.capacity.graph_memberships);
+	destroy_dual(a->returns, a->returns_hwm, a->returns_top_lwm, a->quote.capacity.return_cells);
+	destroy_dual(a->commands, a->commands_hwm, a->commands_top_lwm, a->quote.graph_slots);
+	destroy_dual(a->frames, a->frames_hwm, a->frames_top_lwm, a->quote.graph_frames);
 	void *arena = a->arena;
 	const size_t arena_mmap_bytes = a->arena_mmap_bytes;
 	a->~ProductionAttachment();

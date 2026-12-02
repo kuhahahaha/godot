@@ -61,6 +61,17 @@ LightStorage::LightStorage() {
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 
 	directional_shadow.size = GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/size");
+	String rendering_method;
+	if (OS::get_singleton() != nullptr) {
+		rendering_method = OS::get_singleton()->get_current_rendering_method();
+	}
+	if (rendering_method.is_empty() && ProjectSettings::get_singleton() != nullptr &&
+			ProjectSettings::get_singleton()->has_setting("rendering/renderer/rendering_method")) {
+		rendering_method = String(GLOBAL_GET("rendering/renderer/rendering_method"));
+	}
+	if (rendering_method == "mobile" && directional_shadow.size > 2048) {
+		directional_shadow.size = 2048;
+	}
 	directional_shadow.use_16_bits = GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/16_bits");
 
 	using_lightmap_array = true; // high end

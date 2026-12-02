@@ -918,6 +918,8 @@ class ProductionRequest {
 	uint32_t command_count = 0, frame_count = 0;
 	uint64_t revision = 1;
 	uint32_t graph_count = 0, native_count = 0;
+	bool lazy_top_cells = false;
+	uint32_t graphs_touched_hwm = 0;
 	uint32_t pending_seal_graph_begin = 0;
 	uint32_t pending_issue_graph_begin = 0;
 	uint32_t pending_graph_count = 0;
@@ -1175,6 +1177,7 @@ struct PersistentSetEntry {
 	QualificationPhysicalReturn physical;
 	LocalVector<QualificationPhysicalReturn *> dependencies;
 	uint64_t last_used_tick = 0;
+	uint64_t last_used_frame = 0;
 	PersistentSetEntry *lru_prev = nullptr;
 	PersistentSetEntry *lru_next = nullptr;
 	uint32_t list_index = UINT32_MAX;
@@ -1243,6 +1246,8 @@ class ProductionAttachment {
 	bool closing = false;
 	uint32_t actions_hwm = 0, resources_hwm = 0, uses_hwm = 0, readbacks_hwm = 0;
 	uint32_t graphs_hwm = 0, returns_hwm = 0, commands_hwm = 0, frames_hwm = 0;
+	uint32_t actions_top_lwm = UINT32_MAX, resources_top_lwm = UINT32_MAX, uses_top_lwm = UINT32_MAX, readbacks_top_lwm = UINT32_MAX;
+	uint32_t graphs_top_lwm = UINT32_MAX, returns_top_lwm = UINT32_MAX, commands_top_lwm = UINT32_MAX, frames_top_lwm = UINT32_MAX;
 	uint32_t actions_free_cursor = 0, resources_free_cursor = 0, uses_free_cursor = 0, readbacks_free_cursor = 0;
 	uint32_t graphs_free_cursor = 0, returns_free_cursor = 0, commands_free_cursor = 0, frames_free_cursor = 0;
 	uint32_t registry_slot = UINT32_MAX;
@@ -1275,41 +1280,59 @@ class ProductionAttachment {
 	}
 	uint32_t material_qualifications_live = 0, material_qualifications_constructed_total = 0;
 	uint64_t payload_reclaim_hwm = 0, readback_reclaim_hwm = 0, natives_reclaim_hwm = 0;
-	uint64_t readback_reclaim_top_lwm = UINT64_MAX, natives_reclaim_top_lwm = UINT64_MAX;
-	uint32_t mq_reclaim_hwm = 0;
-	static constexpr uint32_t ARENA_IDLE_RECLAIM_FRAMES = 15u;
-	static constexpr uint32_t ARENA_TAIL_RECLAIM_FRAMES = 8u;
-	static constexpr size_t ARENA_TAIL_RECLAIM_CUSHION_BYTES = 256u * 1024u;
-	static constexpr size_t ARENA_TAIL_LARGE_RECLAIM_MIN_BYTES = 1024u * 1024u;
+	uint64_t payload_reclaim_top_lwm = UINT64_MAX, readback_reclaim_top_lwm = UINT64_MAX, natives_reclaim_top_lwm = UINT64_MAX, graphs_reclaim_top_lwm = UINT64_MAX;
+	uint32_t mq_reclaim_hwm = 0, mq_reclaim_top_lwm = UINT32_MAX;
+	static constexpr uint32_t ARENA_IDLE_RECLAIM_FRAMES = 2u;
+	static constexpr uint32_t ARENA_TAIL_RECLAIM_FRAMES = 2u;
+	static constexpr size_t ARENA_TAIL_RECLAIM_CUSHION_BYTES = 32u * 1024u;
+	static constexpr size_t ARENA_TAIL_LARGE_RECLAIM_MIN_BYTES = 64u * 1024u;
 	uint32_t idle_reclaim_frames = 0;
 	uint64_t arena_reclaimed_bytes_total = 0;
 	struct TailReclaimWindow {
 		uint32_t actions_peak = 0, resources_peak = 0, uses_peak = 0, readbacks_peak = 0;
 		uint32_t graphs_peak = 0, returns_peak = 0, commands_peak = 0, frames_peak = 0;
-		uint32_t mq_peak = 0;
+		uint32_t actions_top_valley = UINT32_MAX, resources_top_valley = UINT32_MAX, uses_top_valley = UINT32_MAX, readbacks_top_valley = UINT32_MAX;
+		uint32_t graphs_top_valley = UINT32_MAX, returns_top_valley = UINT32_MAX, commands_top_valley = UINT32_MAX, frames_top_valley = UINT32_MAX;
+		uint32_t mq_peak = 0, mq_top_valley = UINT32_MAX;
 		uint64_t payload_peak = 0, readback_low_peak = 0, natives_low_peak = 0;
-		uint64_t readback_top_valley = UINT64_MAX, natives_top_valley = UINT64_MAX;
+		uint64_t payload_top_valley = UINT64_MAX, readback_top_valley = UINT64_MAX, natives_top_valley = UINT64_MAX;
 		uint32_t frames = 0;
 		void reset() {
 			*this = TailReclaimWindow{};
 		}
-		void note_reservation(uint32_t p_actions_end, uint32_t p_resources_end, uint32_t p_uses_end, uint32_t p_readbacks_end,
-				uint32_t p_graphs_end, uint32_t p_returns_end, uint32_t p_commands_end, uint32_t p_frames_end,
-				uint64_t p_payload_end, uint64_t p_readback_end, uint64_t p_readback_start,
+		void note_reservation(uint32_t p_actions_start, uint32_t p_actions_end,
+				uint32_t p_resources_start, uint32_t p_resources_end,
+				uint32_t p_uses_start, uint32_t p_uses_end,
+				uint32_t p_readbacks_start, uint32_t p_readbacks_end,
+				uint32_t p_graphs_start, uint32_t p_graphs_end,
+				uint32_t p_returns_start, uint32_t p_returns_end,
+				uint32_t p_commands_start, uint32_t p_commands_end,
+				uint32_t p_frames_start, uint32_t p_frames_end,
+				uint64_t p_payload_start, uint64_t p_payload_end,
+				uint64_t p_readback_end, uint64_t p_readback_start,
 				uint64_t p_natives_end, uint64_t p_natives_start, bool p_top_down) {
-			actions_peak = MAX(actions_peak, p_actions_end);
-			resources_peak = MAX(resources_peak, p_resources_end);
-			uses_peak = MAX(uses_peak, p_uses_end);
-			readbacks_peak = MAX(readbacks_peak, p_readbacks_end);
-			graphs_peak = MAX(graphs_peak, p_graphs_end);
-			returns_peak = MAX(returns_peak, p_returns_end);
-			commands_peak = MAX(commands_peak, p_commands_end);
-			frames_peak = MAX(frames_peak, p_frames_end);
-			payload_peak = MAX(payload_peak, p_payload_end);
 			if (p_top_down) {
+				actions_top_valley = MIN(actions_top_valley, p_actions_start);
+				resources_top_valley = MIN(resources_top_valley, p_resources_start);
+				uses_top_valley = MIN(uses_top_valley, p_uses_start);
+				readbacks_top_valley = MIN(readbacks_top_valley, p_readbacks_start);
+				graphs_top_valley = MIN(graphs_top_valley, p_graphs_start);
+				returns_top_valley = MIN(returns_top_valley, p_returns_start);
+				commands_top_valley = MIN(commands_top_valley, p_commands_start);
+				frames_top_valley = MIN(frames_top_valley, p_frames_start);
+				payload_top_valley = MIN(payload_top_valley, p_payload_start);
 				readback_top_valley = MIN(readback_top_valley, p_readback_start);
 				natives_top_valley = MIN(natives_top_valley, p_natives_start);
 			} else {
+				actions_peak = MAX(actions_peak, p_actions_end);
+				resources_peak = MAX(resources_peak, p_resources_end);
+				uses_peak = MAX(uses_peak, p_uses_end);
+				readbacks_peak = MAX(readbacks_peak, p_readbacks_end);
+				graphs_peak = MAX(graphs_peak, p_graphs_end);
+				returns_peak = MAX(returns_peak, p_returns_end);
+				commands_peak = MAX(commands_peak, p_commands_end);
+				frames_peak = MAX(frames_peak, p_frames_end);
+				payload_peak = MAX(payload_peak, p_payload_end);
 				readback_low_peak = MAX(readback_low_peak, p_readback_end);
 				natives_low_peak = MAX(natives_low_peak, p_natives_end);
 			}
@@ -1317,23 +1340,25 @@ class ProductionAttachment {
 	};
 	TailReclaimWindow tail_reclaim;
 	bool has_reclaimable_arena_pages() const {
-		return (actions && actions_hwm > 0) ||
-				(resources && resources_hwm > 0) ||
-				(uses && uses_hwm > 0) ||
-				(readbacks && readbacks_hwm > 0) ||
-				(graphs && graphs_hwm > 0) ||
-				(returns && returns_hwm > 0) ||
-				(commands && commands_hwm > 0) ||
-				(frames && frames_hwm > 0) ||
-				(payload && payload_reclaim_hwm > scene_prefix_bytes) ||
+		return (actions && (actions_hwm > 0 || actions_top_lwm < quote.capacity.suboperations)) ||
+				(resources && (resources_hwm > 0 || resources_top_lwm < quote.capacity.resources)) ||
+				(uses && (uses_hwm > 0 || uses_top_lwm < quote.capacity.resource_uses)) ||
+				(readbacks && (readbacks_hwm > 0 || readbacks_top_lwm < quote.capacity.readbacks)) ||
+				(graphs && (graphs_hwm > 0 || graphs_top_lwm < quote.capacity.graph_memberships)) ||
+				(returns && (returns_hwm > 0 || returns_top_lwm < quote.capacity.return_cells)) ||
+				(commands && (commands_hwm > 0 || commands_top_lwm < quote.graph_slots)) ||
+				(frames && (frames_hwm > 0 || frames_top_lwm < quote.graph_frames)) ||
+				(payload && (payload_reclaim_hwm > scene_prefix_bytes || payload_reclaim_top_lwm < quote.capacity.retained_payload_bytes)) ||
 				(readback_bytes && (readback_reclaim_hwm > 0 || readback_reclaim_top_lwm < quote.capacity.readback_bytes)) ||
 				(natives && (natives_reclaim_hwm > 0 || natives_reclaim_top_lwm < quote.capacity.native_memberships)) ||
-				(material_qualifications && material_qualifications_live == 0 && mq_reclaim_hwm > 0);
+				(material_qualifications && material_qualifications_live == 0 && (mq_reclaim_hwm > 0 || mq_reclaim_top_lwm < quote.capacity.suboperations));
 	}
 	void reclaim_pod_pages();
 	void reclaim_unused_tail_pod_pages();
 	// Attachment-scoped persistent UniformSet cache for long-lived retained storage bindings (BUG-195D-1).
 	static constexpr uint32_t PERSISTENT_SET_MAX_LIVE = 4096u;
+	static constexpr uint32_t PERSISTENT_SET_SOFT_MAX_LIVE = 1024u;
+	static constexpr uint64_t PERSISTENT_SET_IDLE_TTL_FRAMES = 60u;
 	HashMap<PersistentSetKey, PersistentSetEntry *, PersistentSetKeyHasher> persistent_set_lookup;
 	HashMap<QualificationPhysicalReturn *, LocalVector<PersistentSetEntry *>> persistent_sets_by_dep;
 	LocalVector<PersistentSetEntry *> persistent_sets;
@@ -1341,6 +1366,7 @@ class ProductionAttachment {
 	PersistentSetEntry *persistent_set_lru_head = nullptr; // Most recently used.
 	PersistentSetEntry *persistent_set_lru_tail = nullptr; // Least recently used (O(1) eviction tail).
 	uint64_t persistent_set_tick = 0;
+	uint64_t persistent_set_frame = 0;
 	uint64_t persistent_set_reap_entries_scanned = 0;
 	bool persistent_set_close_drain_queued = false;
 	void persistent_set_lru_unlink(PersistentSetEntry *p_entry) {
@@ -1365,6 +1391,7 @@ class ProductionAttachment {
 		if (!p_entry || p_entry->evicted) {
 			return;
 		}
+		p_entry->last_used_frame = persistent_set_frame;
 		if (p_entry->in_lru && persistent_set_lru_head == p_entry) {
 			return;
 		}
