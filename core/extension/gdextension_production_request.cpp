@@ -1900,6 +1900,7 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	r->resource_count = resource_count;
 	r->use_count = use_count;
 	r->uses_touched_hwm = use_count;
+	r->output_pin_search_cursor = 0;
 	r->readback_count = readback_count;
 	r->creating_set_count = 0;
 	r->payload_offset = payload;
@@ -4084,12 +4085,9 @@ Error Registry::production_output_pin_borrow_locked(const ProductionOutputPin &s
 	if (request.use_count > request.capacity.resource_uses || request.binding_used > request.capacity.resource_uses - request.use_count) {
 		return ERR_INVALID_DATA;
 	}
-	const uint32_t begin = request.use_count + request.binding_used;
-	for (uint32_t i = begin; i < request.capacity.resource_uses; ++i) {
+	const uint32_t i = request.find_unused_output_pin_cell(true);
+	if (i != UINT32_MAX) {
 		auto &cell = request.uses[i];
-		if (cell.request != &request || cell.dependency.physical || cell.output_role != ProductionUseCell::OutputRole::UNUSED || cell.output_consumer || cell.output_pin_serial || cell.disposal_group_serial) {
-			continue;
-		}
 		// Retain the same accepted arena and its existing code/device lifetime.
 		// No native/source record or accepted capacity is created by this edge.
 		const uint64_t serial = request.next_output_pin_serial;
@@ -4500,6 +4498,7 @@ Error Registry::production_output_unpin_locked(ProductionOutputPin &pin) {
 	cell.output_role = ProductionUseCell::OutputRole::UNUSED;
 	cell.output_consumer = nullptr;
 	cell.output_pin_serial = 0;
+	request.note_output_pin_freed(pin.cell_index);
 	pin.registry = nullptr;
 	pin.request = nullptr;
 	pin.request_serial = pin.serial = 0;

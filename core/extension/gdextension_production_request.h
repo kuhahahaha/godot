@@ -1056,11 +1056,48 @@ class ProductionRequest {
 	uint32_t disposal_group_head = UINT32_MAX;
 	uint32_t disposal_use_high_water = 0;
 	uint32_t uses_touched_hwm = 0;
+	uint32_t output_pin_search_cursor = 0;
 	uint64_t next_disposal_group_serial = 1;
 	void note_use_touched(uint32_t index) {
 		if (index + 1 > uses_touched_hwm) {
 			uses_touched_hwm = index + 1;
 		}
+	}
+	void note_output_pin_freed(uint32_t index) {
+		if (output_pin_search_cursor == 0 || index < output_pin_search_cursor) {
+			output_pin_search_cursor = index;
+		}
+	}
+	uint32_t find_unused_output_pin_cell(bool require_no_disposal_group) {
+		const uint32_t begin = use_count + binding_used;
+		const uint32_t cap = capacity.resource_uses;
+		if (begin >= cap) {
+			return UINT32_MAX;
+		}
+		uint32_t start = output_pin_search_cursor;
+		if (start < begin || start >= cap) {
+			start = begin;
+		}
+		const auto is_free = [&](uint32_t idx) -> bool {
+			const auto &cell = uses[idx];
+			return cell.request == this && !cell.dependency.physical &&
+					cell.output_role == ProductionUseCell::OutputRole::UNUSED &&
+					!cell.output_consumer && !cell.output_pin_serial &&
+					(!require_no_disposal_group || !cell.disposal_group_serial);
+		};
+		for (uint32_t i = start; i < cap; ++i) {
+			if (is_free(i)) {
+				output_pin_search_cursor = (i + 1 < cap) ? (i + 1) : begin;
+				return i;
+			}
+		}
+		for (uint32_t i = begin; i < start; ++i) {
+			if (is_free(i)) {
+				output_pin_search_cursor = (i + 1 < cap) ? (i + 1) : begin;
+				return i;
+			}
+		}
+		return UINT32_MAX;
 	}
 	void note_use_touched_end(uint32_t end) {
 		if (end > uses_touched_hwm) {

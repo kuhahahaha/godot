@@ -1786,12 +1786,9 @@ Error Registry::production_output_pin(ProductionPhysicalContextRef context, GDEx
 	if (device != &expected_device || !request->frozen || request->next_action || request->graph_count || request->native_count || request->capture_inflight || !request->next_output_pin_serial || request->use_count > request->capacity.resource_uses || request->binding_used > request->capacity.resource_uses - request->use_count) {
 		return ERR_BUSY;
 	}
-	const uint32_t begin = request->use_count + request->binding_used;
-	for (uint32_t i = begin; i < request->capacity.resource_uses; ++i) {
+	const uint32_t i = request->find_unused_output_pin_cell(false);
+	if (i != UINT32_MAX) {
 		auto &cell = request->uses[i];
-		if (cell.request != request || cell.dependency.physical || cell.output_role != ProductionUseCell::OutputRole::UNUSED || cell.output_consumer || cell.output_pin_serial) {
-			continue;
-		}
 		const uint64_t serial = request->next_output_pin_serial;
 		request->next_output_pin_serial = serial == UINT64_MAX ? 0 : serial + 1;
 		pin.registry = this;
