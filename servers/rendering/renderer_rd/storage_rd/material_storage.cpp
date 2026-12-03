@@ -1586,6 +1586,20 @@ Error MaterialStorage::material_native_hold_release(NativeMaterialHold &r_hold) 
 	return OK;
 }
 
+bool MaterialStorage::MaterialData::update_retained_env_uniform_buffer(const HashMap<StringName, Variant> &p_parameters, const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, uint32_t p_ubo_size, bool p_use_linear_color) {
+	if (p_ubo_size == 0 || (uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size || uniform_buffer[p_use_linear_color].is_null()) {
+		return false;
+	}
+	update_uniform_buffer(p_uniforms, p_uniform_offsets, p_parameters, ubo_data[p_use_linear_color].ptrw(), p_ubo_size, p_use_linear_color);
+	if (RD::get_singleton()->buffer_update_retained_material_ubo(uniform_buffer[p_use_linear_color], 0, p_ubo_size, ubo_data[p_use_linear_color].ptrw()) != OK) {
+		return false;
+	}
+	if (native_uniform_sets[p_use_linear_color].supported && native_uniform_sets[p_use_linear_color].uniform_buffer == uniform_buffer[p_use_linear_color]) {
+		native_uniform_sets[p_use_linear_color].uniform_bytes = ubo_data[p_use_linear_color];
+	}
+	return true;
+}
+
 bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty, const HashMap<StringName, ShaderLanguage::ShaderNode::Uniform> &p_uniforms, const uint32_t *p_uniform_offsets, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, const HashMap<StringName, HashMap<int, RID>> &p_default_texture_params, uint32_t p_ubo_size, RID &uniform_set, RID p_shader, uint32_t p_shader_uniform_set, bool p_use_linear_color, bool p_3d_material) {
 	ERR_FAIL_COND_V_MSG(native_immutable_busy(), false, "Material native inputs are immutable while retained.");
 	if ((uint32_t)ubo_data[p_use_linear_color].size() != p_ubo_size || (p_ubo_size && uniform_buffer[p_use_linear_color].is_null()) || (preparing_native_qualification && p_uniform_dirty && p_ubo_size)) {
@@ -3089,7 +3103,34 @@ MaterialStorage::ShaderData *MaterialStorage::material_get_shader_data(RID p_mat
 void MaterialStorage::material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) {
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
-	ERR_FAIL_COND_MSG(material->data && material->data->native_immutable_busy(), "Material native inputs are immutable while retained.");
+	if (material->data && material->data->native_immutable_busy()) {
+		// Horizon 2 [B-092]: Permit zero-churn in-place UBO updates exclusively for
+		// declared scalar/vector runtime scene-environment coupling uniforms on live
+		// external-output particle materials without bumping material->generation or
+		// rebuilding descriptor sets. All other mutations remain strictly rejected.
+		static const StringName kEnvLightDir("u_light_dir");
+		static const StringName kEnvLightColor("u_light_color");
+		static const StringName kEnvLightEnergy("u_light_energy");
+		static const StringName kEnvAmbientTop("u_ambient_top");
+		static const StringName kEnvAmbientBottom("u_ambient_bottom");
+		static const StringName kEnvFogColor("u_fog_color");
+		static const StringName kEnvFogDensity("u_fog_density");
+		const bool is_env_param =
+				p_param == kEnvLightDir || p_param == kEnvLightColor || p_param == kEnvLightEnergy ||
+				p_param == kEnvAmbientTop || p_param == kEnvAmbientBottom ||
+				p_param == kEnvFogColor || p_param == kEnvFogDensity;
+		if (is_env_param &&
+				p_value.get_type() != Variant::NIL && p_value.get_type() != Variant::OBJECT &&
+				material->shader && material->shader->data &&
+				material->shader->data->uniforms.has(p_param) &&
+				!material->shader->data->is_parameter_texture(p_param)) {
+			material->params[p_param] = p_value;
+			if (material->data->update_retained_env_ubo(material->params)) {
+				return;
+			}
+		}
+		ERR_FAIL_MSG("Material native inputs are immutable while retained.");
+	}
 	if (material->generation != UINT64_MAX) {
 		material->generation++;
 	}

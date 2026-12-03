@@ -418,6 +418,7 @@ public:
 		virtual void set_render_priority(int p_priority) override;
 		virtual void set_next_pass(RID p_pass) override;
 		virtual bool update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) override;
+		virtual bool update_retained_env_ubo(const HashMap<StringName, Variant> &p_parameters) override;
 		virtual ~MaterialData();
 	};
 

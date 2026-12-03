@@ -989,6 +989,14 @@ bool SceneShaderForwardClustered::MaterialData::update_parameters(const HashMap<
 	}
 }
 
+bool SceneShaderForwardClustered::MaterialData::update_retained_env_ubo(const HashMap<StringName, Variant> &p_parameters) {
+	if (shader_data && shader_data->version.is_valid()) {
+		MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
+		return update_retained_env_uniform_buffer(p_parameters, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->ubo_size, true);
+	}
+	return false;
+}
+
 SceneShaderForwardClustered::MaterialData::~MaterialData() {
 	free_parameters_uniform_set(uniform_set);
 }

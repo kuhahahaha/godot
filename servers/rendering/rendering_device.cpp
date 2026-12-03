@@ -1551,8 +1551,8 @@ RenderingDevice::CopyAppendResult RenderingDevice::_buffer_copy_recorded(RID p_s
 	return result;
 }
 
-Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_t p_offset, uint32_t p_size, const void *p_data, QualificationUploadProgress *p_progress, GDExtensionDeviceExit::BufferUploadSourceCapture *p_source) {
-	if (native_immutable_resource_is_retiring(p_buffer_id) || (native_immutable_resource_is_held(p_buffer_id) && !_production_output_fast_refresh_buffer_permitted(p_buffer_id))) {
+Error RenderingDevice::_buffer_update(Buffer *p_buffer, RID p_buffer_id, uint32_t p_offset, uint32_t p_size, const void *p_data, QualificationUploadProgress *p_progress, GDExtensionDeviceExit::BufferUploadSourceCapture *p_source, bool p_allow_held_material_ubo) {
+	if (native_immutable_resource_is_retiring(p_buffer_id) || (native_immutable_resource_is_held(p_buffer_id) && !p_allow_held_material_ubo && !_production_output_fast_refresh_buffer_permitted(p_buffer_id))) {
 		return ERR_BUSY;
 	}
 	const Error rec_error = (!p_progress && !p_source && !qualification_recording && !production_recording_request) ? _ensure_recording_ready() : _recording_error();
@@ -1749,6 +1749,26 @@ Error RenderingDevice::buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p
 	}
 #endif
 	return _buffer_update(buffer, p_buffer, p_offset, p_size, p_data);
+}
+
+Error RenderingDevice::buffer_update_retained_material_ubo(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data) {
+	if (native_immutable_resource_is_retiring(p_buffer)) {
+		return ERR_BUSY;
+	}
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+
+	ERR_FAIL_COND_V_MSG(draw_list.active, ERR_INVALID_PARAMETER,
+			"Updating buffers is forbidden during creation of a draw list.");
+	ERR_FAIL_COND_V_MSG(compute_list.active, ERR_INVALID_PARAMETER,
+			"Updating buffers is forbidden during creation of a compute list.");
+	ERR_FAIL_COND_V_MSG(raytracing_list.active, ERR_INVALID_PARAMETER,
+			"Updating buffers is forbidden during creation of a raytracing list.");
+
+	Buffer *buffer = uniform_buffer_owner.get_or_null(p_buffer);
+	ERR_FAIL_NULL_V_MSG(buffer, ERR_INVALID_PARAMETER, "Retained material UBO update requires a valid uniform buffer.");
+	ERR_FAIL_COND_V_MSG(uint64_t(p_offset) + p_size > buffer->size, ERR_INVALID_PARAMETER, "Attempted to write retained material UBO past the end.");
+	ERR_FAIL_COND_V(buffer->qualification_return && !_production_resource_permitted(p_buffer), ERR_UNAUTHORIZED);
+	return _buffer_update(buffer, p_buffer, p_offset, p_size, p_data, nullptr, nullptr, true);
 }
 
 Error RenderingDevice::driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources) {
