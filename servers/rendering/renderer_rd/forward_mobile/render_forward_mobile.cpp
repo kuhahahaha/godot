@@ -1732,9 +1732,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles");
 						copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
 						_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, false);
+						RID half_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 
 						const RD::FramebufferFormatID half_fb_format = RD::get_singleton()->framebuffer_get_format(half_fb);
-						RenderListParameters half_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), half_res_count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, true);
+						RenderListParameters half_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), half_res_count, reverse_cull, alpha_mode, half_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, true);
 						if (_select_native_pass(half_params.pass_mode, half_params.view_count, half_params.defer_opaque_fog, half_fb_format, 0, half_params.native_pass)) {
 							half_params.external_prepared_render_data = p_render_data;
 							_prepare_external_color(half_params);
@@ -1746,10 +1747,12 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 							RD::get_singleton()->draw_list_end();
 
 							_setup_environment(p_render_data, false, screen_size, screen_size, p_default_bg_color, false);
+							rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 							copy_effects->composite_premul_to_fb(half_color_tex, framebuffer, p_render_data->render_region);
 							full_res_start = half_res_count;
 						} else {
 							_setup_environment(p_render_data, false, screen_size, screen_size, p_default_bg_color, false);
+							rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 						}
 						RD::get_singleton()->draw_command_end_label();
 					}
