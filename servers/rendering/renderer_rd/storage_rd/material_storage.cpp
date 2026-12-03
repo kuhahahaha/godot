@@ -3115,10 +3115,12 @@ void MaterialStorage::material_set_param(RID p_material, const StringName &p_par
 		static const StringName kEnvAmbientBottom("u_ambient_bottom");
 		static const StringName kEnvFogColor("u_fog_color");
 		static const StringName kEnvFogDensity("u_fog_density");
+		static const StringName kBudgetStepCount("u_step_count");
 		const bool is_env_param =
 				p_param == kEnvLightDir || p_param == kEnvLightColor || p_param == kEnvLightEnergy ||
 				p_param == kEnvAmbientTop || p_param == kEnvAmbientBottom ||
-				p_param == kEnvFogColor || p_param == kEnvFogDensity;
+				p_param == kEnvFogColor || p_param == kEnvFogDensity ||
+				p_param == kBudgetStepCount;
 		if (is_env_param &&
 				p_value.get_type() != Variant::NIL && p_value.get_type() != Variant::OBJECT &&
 				material->shader && material->shader->data &&
