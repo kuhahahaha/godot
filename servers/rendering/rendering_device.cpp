@@ -14379,12 +14379,19 @@ Error RenderingDevice::_native_disposal_maintenance() {
 	if (cleanup_credits != OK) {
 		return cleanup_credits;
 	}
-	const bool allow_settle_spin = !_is_live_presenting_loop_active() ||
+	const bool natural_close_pending =
 			GDExtensionDeviceExit::Registry::get_singleton().has_natural_close_pending_work(this);
+	const bool allow_settle_spin = !_is_live_presenting_loop_active() || natural_close_pending;
+	const bool live_window_active = !natural_close_pending && !screen_swap_chains.is_empty() &&
+			RenderingServer::get_singleton() && RenderingServer::get_singleton()->is_render_loop_enabled();
+	// During natural shutdown or headless/paused teardown keep the full 50ms settle budget;
+	// during active live-window force_sync() micro-pumps cap spin to 1.5ms so repeated syncs
+	// never trigger 100ms freeze storms.
+	const uint64_t settle_spin_budget_usec = live_window_active ? 1500ull : 50000ull;
 	if (qualification_frame_advance_pending) {
 		Error pending_err = _begin_frame(false, true);
 		if (pending_err == ERR_BUSY && allow_settle_spin) {
-			const uint64_t settle_deadline = OS::get_singleton()->get_ticks_usec() + 50000ull;
+			const uint64_t settle_deadline = OS::get_singleton()->get_ticks_usec() + settle_spin_budget_usec;
 			while (pending_err == ERR_BUSY && qualification_frame_advance_pending && OS::get_singleton()->get_ticks_usec() < settle_deadline) {
 				OS::get_singleton()->delay_usec(50);
 				pending_err = _begin_frame(false, true);
@@ -14398,7 +14405,7 @@ Error RenderingDevice::_native_disposal_maintenance() {
 	const uint32_t next = (frame + 1) % frames.size();
 	Error error = _stall_for_frame(next, true);
 	if (error == ERR_BUSY && allow_settle_spin) {
-		const uint64_t settle_deadline = OS::get_singleton()->get_ticks_usec() + 50000ull;
+		const uint64_t settle_deadline = OS::get_singleton()->get_ticks_usec() + settle_spin_budget_usec;
 		while (error == ERR_BUSY && OS::get_singleton()->get_ticks_usec() < settle_deadline) {
 			OS::get_singleton()->delay_usec(50);
 			error = _stall_for_frame(next, true);
@@ -14424,7 +14431,7 @@ Error RenderingDevice::_native_disposal_maintenance() {
 	qualification_frame_advance_pending = true;
 	error = _begin_frame(false, true);
 	if (error == ERR_BUSY && allow_settle_spin) {
-		const uint64_t settle_deadline = OS::get_singleton()->get_ticks_usec() + 50000ull;
+		const uint64_t settle_deadline = OS::get_singleton()->get_ticks_usec() + settle_spin_budget_usec;
 		while (error == ERR_BUSY && qualification_frame_advance_pending && OS::get_singleton()->get_ticks_usec() < settle_deadline) {
 			OS::get_singleton()->delay_usec(50);
 			error = _begin_frame(false, true);

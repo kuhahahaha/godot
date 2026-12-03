@@ -1229,14 +1229,26 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		const bool warm_ext_screen_tex = !is_reflection_probe && global_surface_data.screen_texture_used && !external_screen_texture_warmed;
 		const bool warm_ext_depth_tex = !is_reflection_probe && global_surface_data.depth_texture_used && !external_depth_texture_warmed;
 
-		// Horizon 2 [B-091]: Check if any external volumetric particle surface is routed to
+		// Horizon 2 [B-091]: Check if any external volumetric particle surface is eligible for
 		// half-resolution transparent offload (signaled via owner->force_alpha <= 0.55f).
+		// Only MIX / PREMULTIPLIED_ALPHA surfaces without screen-texture reads can share the
+		// premultiplied half-res target; BLEND_MODE_ADD / refraction must stay full-res.
+		auto is_half_res_external_surface = [](const GeometryInstanceSurfaceDataCache *el) -> bool {
+			if (!el || el->external_surface_index == UINT32_MAX || !el->owner || el->owner->force_alpha > 0.55f) {
+				return false;
+			}
+			if (!el->shader || el->shader->uses_screen_texture) {
+				return false;
+			}
+			const int bm = el->shader->blend_mode;
+			return bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_MIX ||
+					bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA;
+		};
 		bool has_half_res_external_alpha = false;
 		if (!is_reflection_probe && !is_multiview && rb_data.is_valid() && p_render_data->scene_data->view_count == 1) {
 			const uint32_t alpha_count = render_list[RENDER_LIST_ALPHA].elements.size();
 			for (uint32_t ai = 0; ai < alpha_count; ++ai) {
-				const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ai];
-				if (el && el->external_surface_index != UINT32_MAX && el->owner && el->owner->force_alpha <= 0.55f) {
+				if (is_half_res_external_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
 					has_half_res_external_alpha = true;
 					break;
 				}
@@ -1680,14 +1692,27 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
 				RENDER_TIMESTAMP("Render Transparent");
 
-				// Horizon 2 [B-091]: Partition any half-res routed external volumetric particle surfaces
-				// (force_alpha <= 0.55f) into [0, half_res_count) with zero cost at nominal load (count == 0).
+				// Horizon 2 [B-091]: Partition any eligible half-res routed external volumetric particle
+				// surfaces (MIX / PREMULTIPLIED_ALPHA, no screen-texture reads, force_alpha <= 0.55f)
+				// into [0, half_res_count) with zero cost at nominal load (count == 0).
+				// BLEND_MODE_ADD surfaces write non-zero alpha and must stay full-res so premultiplied
+				// compositing never darkens the background scene.
 				uint32_t half_res_count = 0;
 				const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
+				auto is_half_res_alpha_surface = [](const GeometryInstanceSurfaceDataCache *el) -> bool {
+					if (!el || el->external_surface_index == UINT32_MAX || !el->owner || el->owner->force_alpha > 0.55f) {
+						return false;
+					}
+					if (!el->shader || el->shader->uses_screen_texture) {
+						return false;
+					}
+					const int bm = el->shader->blend_mode;
+					return bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_MIX ||
+							bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA;
+				};
 				if (prepare_external_color && !is_reflection_probe && !is_multiview && rb_data.is_valid() && p_render_data->scene_data->view_count == 1) {
 					for (uint32_t ai = 0; ai < alpha_total; ++ai) {
-						const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ai];
-						if (el && el->external_surface_index != UINT32_MAX && el->owner && el->owner->force_alpha <= 0.55f) {
+						if (is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
 							++half_res_count;
 						}
 					}
@@ -1698,7 +1723,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						full_elems.reserve(alpha_total - half_res_count);
 						for (uint32_t ai = 0; ai < alpha_total; ++ai) {
 							GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ai];
-							if (el && el->external_surface_index != UINT32_MAX && el->owner && el->owner->force_alpha <= 0.55f) {
+							if (is_half_res_alpha_surface(el)) {
 								half_elems.push_back(el);
 							} else {
 								full_elems.push_back(el);

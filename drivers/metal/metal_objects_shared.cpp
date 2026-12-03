@@ -849,6 +849,8 @@ class MDLazyLibrary final : public MDLibrary {
 	NS::SharedPtr<NS::Error> _error;
 	mutable std::shared_mutex _mu;
 	bool _loaded = false;
+	std::atomic<bool> _loaded_atomic{ false };
+	std::atomic<bool> _has_library_atomic{ false };
 #ifdef TESTS_ENABLED
 	bool _audited_compile = false;
 #endif
@@ -976,6 +978,8 @@ void MDLazyLibrary::_load_locked() {
 	}
 	if (_device == nullptr || _source_size == 0 || _compressed_source.is_empty()) {
 		_loaded = true;
+		_loaded_atomic.store(true, std::memory_order_release);
+		_has_library_atomic.store(false, std::memory_order_release);
 		return;
 	}
 
@@ -985,6 +989,8 @@ void MDLazyLibrary::_load_locked() {
 	if ((_compression_flags & RenderingShaderContainer::COMPRESSION_FLAG_ZSTD) != 0) {
 		if (_decompressed_size == 0 || _source_size > _decompressed_size) {
 			_loaded = true;
+			_loaded_atomic.store(true, std::memory_order_release);
+			_has_library_atomic.store(false, std::memory_order_release);
 			return;
 		}
 		decompressed_scratch.resize(_decompressed_size);
@@ -992,12 +998,16 @@ void MDLazyLibrary::_load_locked() {
 		if (written != int64_t(_decompressed_size)) {
 			ERR_PRINT("MDLazyLibrary: failed to decompress zstd Metal shader source.");
 			_loaded = true;
+			_loaded_atomic.store(true, std::memory_order_release);
+			_has_library_atomic.store(false, std::memory_order_release);
 			return;
 		}
 		source_ptr = decompressed_scratch.ptr();
 	} else {
 		if (_source_size > uint32_t(_compressed_source.size())) {
 			_loaded = true;
+			_loaded_atomic.store(true, std::memory_order_release);
+			_has_library_atomic.store(false, std::memory_order_release);
 			return;
 		}
 		source_ptr = _compressed_source.ptr();
@@ -1030,6 +1040,8 @@ void MDLazyLibrary::_load_locked() {
 		total_lazy_libraries_loaded.fetch_add(1, std::memory_order_relaxed);
 	}
 	_loaded = true;
+	_has_library_atomic.store(_library.get() != nullptr, std::memory_order_release);
+	_loaded_atomic.store(true, std::memory_order_release);
 }
 
 namespace {
@@ -1041,6 +1053,9 @@ struct AsyncLazyCompileTask {
 } // namespace
 
 void MDLazyLibrary::start_async_compile(dispatch_group_t p_group) {
+	if (_loaded_atomic.load(std::memory_order_acquire)) {
+		return;
+	}
 	if (_async_started.exchange(true, std::memory_order_acq_rel)) {
 		return;
 	}
@@ -1109,6 +1124,8 @@ bool MDLazyLibrary::release_loaded_library() {
 		}
 		dropped = std::move(_library);
 		_loaded = false;
+		_loaded_atomic.store(false, std::memory_order_release);
+		_has_library_atomic.store(false, std::memory_order_release);
 		_async_started.store(false, std::memory_order_release);
 		_async_cancelled.store(false, std::memory_order_release);
 	}
@@ -1118,8 +1135,7 @@ bool MDLazyLibrary::release_loaded_library() {
 }
 
 bool MDLazyLibrary::is_library_loaded() const {
-	std::shared_lock<std::shared_mutex> lock(_mu);
-	return _library.get() != nullptr;
+	return _has_library_atomic.load(std::memory_order_acquire);
 }
 
 uint32_t MDLazyLibrary::get_stored_source_bytes() const {
