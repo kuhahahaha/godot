@@ -2164,7 +2164,10 @@ static int32_t compile_compute_glsl_v1(
 	memcpy(container_dst, container_bytes.ptr(), size_t(container_len));
 	p_output->container_ptr = container_dst;
 	p_output->container_size = container_len;
-	rd->shader_prewarm_container_async(container_bytes, true);
+	// Horizon 2 [B-093]: Dispatch MTLLibrary prewarm asynchronously so the compile worker
+	// immediately continues glslang/SPIRV-Cross for subsequent units while MTLCompilerService
+	// overlaps MSL->AIR compilation across all CPU cores in parallel.
+	rd->shader_prewarm_container_async(container_bytes, false);
 	return int32_t(OK);
 }
 

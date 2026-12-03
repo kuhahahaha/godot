@@ -2508,24 +2508,58 @@ void RenderingDeviceDriverMetal::command_bind_push_constants(CommandBufferID p_c
 // ----- CACHE -----
 
 String RenderingDeviceDriverMetal::_pipeline_get_cache_path() const {
-	String path = OS::get_singleton()->get_user_data_dir() + "/metal/pipelines";
-	path += "." + context_device.name.validate_filename().replace_char(' ', '_').to_lower();
-	if (Engine::get_singleton()->is_editor_hint()) {
-		path += ".editor";
+	String base_dir = OS::get_singleton()->get_environment("ANGE_SHADER_CACHE_DIR");
+	if (base_dir.is_empty()) {
+		base_dir = OS::get_singleton()->get_user_data_dir();
 	}
-	path += ".cache";
-
+	String filename = "pipelines." + context_device.name.validate_filename().replace_char(' ', '_').to_lower();
+	if (Engine::get_singleton()->is_editor_hint()) {
+		filename += ".editor";
+	}
+	filename += ".cache";
+	String metal_dir = base_dir.path_join("metal");
+	String path = metal_dir.path_join(filename);
+	if (!FileAccess::exists(path)) {
+		String aot_dir = OS::get_singleton()->get_environment("ANGE_AOT_METAL_CACHE_DIR");
+		if (!aot_dir.is_empty()) {
+			String aot_path = aot_dir.path_join("metal").path_join(filename);
+			if (FileAccess::exists(aot_path)) {
+				Ref<DirAccess> da = DirAccess::create_for_path(metal_dir);
+				if (da.is_valid()) {
+					da->make_dir_recursive(metal_dir);
+					da->copy(aot_path, path);
+				}
+			}
+		}
+	}
 	return path;
 }
 
 String RenderingDeviceDriverMetal::_pipeline_get_compute_cache_path() const {
-	String path = OS::get_singleton()->get_user_data_dir() + "/metal/compute_pipelines";
-	path += "." + context_device.name.validate_filename().replace_char(' ', '_').to_lower();
-	if (Engine::get_singleton()->is_editor_hint()) {
-		path += ".editor";
+	String base_dir = OS::get_singleton()->get_environment("ANGE_SHADER_CACHE_DIR");
+	if (base_dir.is_empty()) {
+		base_dir = OS::get_singleton()->get_user_data_dir();
 	}
-	path += ".cache";
-
+	String filename = "compute_pipelines." + context_device.name.validate_filename().replace_char(' ', '_').to_lower();
+	if (Engine::get_singleton()->is_editor_hint()) {
+		filename += ".editor";
+	}
+	filename += ".cache";
+	String metal_dir = base_dir.path_join("metal");
+	String path = metal_dir.path_join(filename);
+	if (!FileAccess::exists(path)) {
+		String aot_dir = OS::get_singleton()->get_environment("ANGE_AOT_METAL_CACHE_DIR");
+		if (!aot_dir.is_empty()) {
+			String aot_path = aot_dir.path_join("metal").path_join(filename);
+			if (FileAccess::exists(aot_path)) {
+				Ref<DirAccess> da = DirAccess::create_for_path(metal_dir);
+				if (da.is_valid()) {
+					da->make_dir_recursive(metal_dir);
+					da->copy(aot_path, path);
+				}
+			}
+		}
+	}
 	return path;
 }
 
