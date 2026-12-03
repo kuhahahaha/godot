@@ -1394,13 +1394,13 @@ Error ParticlesCollisionSceneRD::ensure_standalone_nearest_copy_pipeline(Renderi
 		String err_msg;
 		RD::ShaderStageSPIRVData vs;
 		vs.shader_stage = RD::SHADER_STAGE_VERTEX;
-		vs.spirv = p_rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_VERTEX, String::utf8(kVertGlsl), RD::SHADER_LANGUAGE_GLSL, &err_msg, false);
+		vs.spirv = p_rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_VERTEX, String::utf8(kVertGlsl), RD::SHADER_LANGUAGE_GLSL, &err_msg, true);
 		if (vs.spirv.is_empty()) {
 			return ERR_COMPILATION_FAILED;
 		}
 		RD::ShaderStageSPIRVData fs;
 		fs.shader_stage = RD::SHADER_STAGE_FRAGMENT;
-		fs.spirv = p_rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_FRAGMENT, String::utf8(kFragGlsl), RD::SHADER_LANGUAGE_GLSL, &err_msg, false);
+		fs.spirv = p_rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_FRAGMENT, String::utf8(kFragGlsl), RD::SHADER_LANGUAGE_GLSL, &err_msg, true);
 		if (fs.spirv.is_empty()) {
 			return ERR_COMPILATION_FAILED;
 		}
@@ -1466,13 +1466,13 @@ Error ParticlesCollisionSceneRD::ensure_standalone_normal_copy_pipeline(Renderin
 		String err_msg;
 		RD::ShaderStageSPIRVData vs;
 		vs.shader_stage = RD::SHADER_STAGE_VERTEX;
-		vs.spirv = p_rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_VERTEX, String::utf8(kVertGlsl), RD::SHADER_LANGUAGE_GLSL, &err_msg, false);
+		vs.spirv = p_rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_VERTEX, String::utf8(kVertGlsl), RD::SHADER_LANGUAGE_GLSL, &err_msg, true);
 		if (vs.spirv.is_empty()) {
 			return ERR_COMPILATION_FAILED;
 		}
 		RD::ShaderStageSPIRVData fs;
 		fs.shader_stage = RD::SHADER_STAGE_FRAGMENT;
-		fs.spirv = p_rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_FRAGMENT, String::utf8(kFragGlsl), RD::SHADER_LANGUAGE_GLSL, &err_msg, false);
+		fs.spirv = p_rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_FRAGMENT, String::utf8(kFragGlsl), RD::SHADER_LANGUAGE_GLSL, &err_msg, true);
 		if (fs.spirv.is_empty()) {
 			return ERR_COMPILATION_FAILED;
 		}

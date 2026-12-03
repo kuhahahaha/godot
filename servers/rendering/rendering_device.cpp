@@ -1316,11 +1316,11 @@ void RenderingDevice::_trim_idle_staging_buffers() {
 		}
 	}
 
-#ifdef MACOS_ENABLED
-	if (freed_buffers > 0) {
-		_maybe_relieve_macos_malloc_pressure(1500000ull);
-	}
-#endif
+	// Note: Do NOT invoke _maybe_relieve_macos_malloc_pressure() synchronously on
+	// the live RenderThread inside _begin_frame() -> _trim_idle_staging_buffers();
+	// freeing the Metal buffers already returns backing memory to MetalHeapAllocator,
+	// whereas walking all macOS malloc zones stalls live gameplay for 50-65ms.
+	(void)freed_buffers;
 }
 
 Error RenderingDevice::_staging_buffer_allocate(StagingBuffers &p_staging_buffers, uint32_t p_amount, uint32_t p_required_align, uint32_t &r_alloc_offset, uint32_t &r_alloc_size, StagingRequiredAction &r_required_action, bool p_can_segment) {

@@ -675,6 +675,23 @@ void CopyEffects::composite_premul_to_fb(RID p_source_rd_texture, RID p_dest_fra
 	RD::get_singleton()->draw_list_end();
 }
 
+void CopyEffects::warm_particle_depth_copy_pipeline() {
+	RD *rd = RD::get_singleton();
+	if (!rd || copy_to_fb.shader_version.is_null()) {
+		return;
+	}
+	Vector<RD::AttachmentFormat> attachments;
+	RD::AttachmentFormat af;
+	af.format = RD::DATA_FORMAT_R32_SFLOAT;
+	af.samples = RD::TEXTURE_SAMPLES_1;
+	af.usage_flags = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	attachments.push_back(af);
+	const RD::FramebufferFormatID fb_format = rd->framebuffer_format_create(attachments);
+	if (fb_format != RD::INVALID_FORMAT_ID) {
+		(void)copy_to_fb.pipelines[COPY_TO_FB_COPY].get_render_pipeline(RD::INVALID_ID, fb_format);
+	}
+}
+
 void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y, bool p_force_luminance, bool p_alpha_to_zero, bool p_srgb, RID p_secondary, bool p_multiview, bool p_alpha_to_one, bool p_linear, bool p_normal, const Rect2 &p_src_rect, float p_linear_luminance_multiplier, bool p_bilinear_filtering) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);

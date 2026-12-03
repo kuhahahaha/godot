@@ -267,6 +267,9 @@ private:
 	bool last_external_opaque_defer_fog = false;
 	bool external_screen_texture_warmed = false;
 	bool external_depth_texture_warmed = false;
+	bool external_depth_copy_pso_warmed = false;
+	static constexpr uint32_t MAX_SKY_FOG_WARM_FORMATS = 16;
+	HashSet<uint64_t> warmed_sky_fog_formats;
 
 	struct ExternalPipelineWarmKey {
 		RID shader_rid;

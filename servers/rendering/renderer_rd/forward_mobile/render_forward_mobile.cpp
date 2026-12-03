@@ -1549,6 +1549,22 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 			clear_flags |= RD::DRAW_CLEAR_COLOR_1;
 		}
 		RD::FramebufferFormatID fb_format = RD::get_singleton()->framebuffer_get_format(opaque_framebuffer);
+		if (!is_reflection_probe && !is_multiview && !draw_sky && !draw_sky_fog_only) {
+			const bool is_flat_color_bg = !is_environment(p_render_data->environment) ||
+					environment_get_background(p_render_data->environment) == RSE::ENV_BG_CLEAR_COLOR ||
+					environment_get_background(p_render_data->environment) == RSE::ENV_BG_COLOR;
+			if (is_flat_color_bg) {
+				const uint32_t sky_subpass = defer_fog ? 1u : 0u;
+				const uint64_t sky_fog_key = (uint64_t(fb_format) << 8) | uint64_t(sky_subpass);
+				if (!warmed_sky_fog_formats.has(sky_fog_key)) {
+					if (warmed_sky_fog_formats.size() >= MAX_SKY_FOG_WARM_FORMATS) {
+						warmed_sky_fog_formats.clear();
+					}
+					sky.warm_fog_only_pipeline(fb_format, sky_subpass, false);
+					warmed_sky_fog_formats.insert(sky_fog_key);
+				}
+			}
+		}
 		NativePassSelection opaque_pass;
 		ERR_FAIL_COND_MSG(!_select_native_pass(PASS_MODE_COLOR, p_render_data->scene_data->view_count, defer_fog, fb_format, 0, opaque_pass), "Invalid native pass selection");
 		if (!is_reflection_probe && p_render_data->scene_data->view_count == 1) {
@@ -4879,6 +4895,7 @@ RenderForwardMobile::RenderForwardMobile() {
 
 RenderForwardMobile::~RenderForwardMobile() {
 	warmed_external_pipelines.clear();
+	warmed_sky_fog_formats.clear();
 	RSG::light_storage->directional_shadow_atlas_set_size(0);
 
 	if (ltc.lut1_texture.is_valid()) {
@@ -5492,6 +5509,12 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 
 	if (RendererRD::ParticlesMeshLightSortRD *mls = get_particles_mesh_light_sort_rd()) {
 		(void)mls->ensure_light_gpu_bridge(rd);
+	}
+	if (!external_depth_copy_pso_warmed) {
+		if (RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton()) {
+			copy_effects->warm_particle_depth_copy_pipeline();
+		}
+		external_depth_copy_pso_warmed = true;
 	}
 	if (shader_data->uses_screen_texture) {
 		global_surface_data.screen_texture_used = true;
