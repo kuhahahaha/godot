@@ -337,6 +337,20 @@ void vertex_shader(in vec3 vertex,
 	mat4 model_matrix = instance192_record.model;
 	mat3 model_normal_matrix = instance192_record.normal;
 	mat4 instance192_inverse_model_matrix = instance192_record.inverse_model;
+	// Horizon 2 [B-091]: Quadratic GPU fillrate clamp driven by CommercialBudgetOrchestrator
+	// effective_size_scale (encoded in instances.data[instance_index].padding.x; 0u = 1.0x bypass).
+	uint external_size_bits = instances.data[instance_index].padding.x;
+	if (external_size_bits != 0u) {
+		float ext_scale = clamp(uintBitsToFloat(external_size_bits), 0.25, 1.0);
+		model_matrix[0].xyz *= ext_scale;
+		model_matrix[1].xyz *= ext_scale;
+		model_matrix[2].xyz *= ext_scale;
+		float inv_ext_scale = 1.0 / ext_scale;
+		instance192_inverse_model_matrix[0].xyz *= inv_ext_scale;
+		instance192_inverse_model_matrix[1].xyz *= inv_ext_scale;
+		instance192_inverse_model_matrix[2].xyz *= inv_ext_scale;
+		instance192_inverse_model_matrix[3].xyz *= inv_ext_scale;
+	}
 	instance_custom = instance192_record.custom;
 #ifdef COLOR_USED
 	color_highp *= instance192_record.color;
