@@ -376,6 +376,7 @@ public:
 	void copy_depth_to_fb(RID p_source_depth_texture, RID p_dest_depth_framebuffer);
 	void composite_premul_to_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect);
 	void warm_particle_depth_copy_pipeline();
+	void warm_half_res_alpha_pipelines(RD::FramebufferFormatID p_color_fb_format, RD::DataFormat p_depth_format);
 	void copy_to_atlas_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2 &p_uv_rect, RD::DrawListID p_draw_list, bool p_flip_y = false, bool p_panorama = false);
 	void copy_to_drawlist(RD::DrawListID p_draw_list, RD::FramebufferFormatID p_fb_format, RID p_source_rd_texture, bool p_linear = false, float p_linear_luminance_multiplier = 1.0);
 	void copy_raster(RID p_source_texture, RID p_dest_framebuffer);

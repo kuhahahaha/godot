@@ -1758,6 +1758,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 				rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 
+				const bool capture_vfx_frag_ts = prepare_external_color && !is_reflection_probe && !is_multiview &&
+						RD::get_singleton() != nullptr;
+				if (capture_vfx_frag_ts) {
+					RD::get_singleton()->capture_timestamp("ange_vfx_frag_b");
+				}
 				const PassMode alpha_mode = prepare_external_color ? PASS_MODE_COLOR_TRANSPARENT : PASS_MODE_COLOR;
 
 				uint32_t full_res_start = 0;
@@ -1813,6 +1818,10 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
 					_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
 					RD::get_singleton()->draw_list_end();
+				}
+
+				if (capture_vfx_frag_ts) {
+					RD::get_singleton()->capture_timestamp("ange_vfx_frag_e");
 				}
 
 				RD::get_singleton()->draw_command_end_label(); // Render Transparent Pass
@@ -5578,6 +5587,36 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 			if (unmerged_fb_format != RD::INVALID_FORMAT_ID &&
 					(unmerged_fb_format != color_fb_format || color_subpass != 0u)) {
 				(void)warm_single_pass(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS, color_pass, unmerged_fb_format, 0u, false);
+			}
+			// Warm the 1-sample RGBA16F + depth half-res alpha framebuffer format & CopyEffects
+			// pipelines for eligible volumetric transparent shaders so first half-res offload
+			// never triggers a 65-68ms mid-run Metal PSO compile hitch.
+			const int bm = shader_data->blend_mode;
+			const bool half_res_eligible = !shader_data->uses_screen_texture &&
+					(bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_MIX ||
+							bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA);
+			if (half_res_eligible) {
+				const RD::DataFormat half_depth_fmt = RenderSceneBuffersRD::get_depth_format(false, false, false);
+				if (RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton()) {
+					const RD::FramebufferFormatID composite_target_fb =
+							(unmerged_fb_format != RD::INVALID_FORMAT_ID) ? unmerged_fb_format : color_fb_format;
+					copy_effects->warm_half_res_alpha_pipelines(composite_target_fb, half_depth_fmt);
+				}
+				Vector<RD::AttachmentFormat> half_attachments;
+				RD::AttachmentFormat half_color;
+				half_color.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+				half_color.samples = RD::TEXTURE_SAMPLES_1;
+				half_color.usage_flags = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+				half_attachments.push_back(half_color);
+				RD::AttachmentFormat half_depth;
+				half_depth.format = half_depth_fmt;
+				half_depth.samples = RD::TEXTURE_SAMPLES_1;
+				half_depth.usage_flags = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+				half_attachments.push_back(half_depth);
+				const RD::FramebufferFormatID half_res_fb_format = rd->framebuffer_format_create(half_attachments);
+				if (half_res_fb_format != RD::INVALID_FORMAT_ID) {
+					(void)warm_single_pass(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS, color_pass, half_res_fb_format, 0u, false);
+				}
 			}
 		}
 	}

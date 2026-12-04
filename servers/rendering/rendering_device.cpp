@@ -15260,6 +15260,31 @@ void RenderingDevice::swap_buffers(bool p_present) {
 			int(begin_error), int(frame_issue_error.load()), int(frame_wait_error.load()), int(frame_wait_native_code_valid.load()), frame_wait_native_code.load()));
 }
 
+void RenderingDevice::wait_submitted_frames_for_capture() {
+	if (!is_main_instance || render_thread_id != Thread::get_caller_id() || frames.is_empty() || uint32_t(frame) >= frames.size() || !draw_graph.is_initialized()) {
+		return;
+	}
+	if (draw_list.active || compute_list.active || raytracing_list.active || frame_wait_draining) {
+		return;
+	}
+	if (native_disposal_active) {
+		(void)_native_disposal_maintenance();
+	}
+	if (qualification_frame_advance_pending) {
+		(void)_begin_frame(true);
+	}
+	for (uint32_t fi = 0; fi < frames.size(); ++fi) {
+		if (fi == uint32_t(frame)) {
+			continue;
+		}
+		if (frames[fi].fence_signaled && !frames[fi].disposal.active && frames[fi].qualification_tickets.is_empty()) {
+			(void)_stall_for_frame(fi, false);
+		}
+	}
+	GDExtensionDeviceExit::Registry::get_singleton().production_observe_completed_frames_rt(*this);
+	idle_sync_ticks_without_draw = 0;
+}
+
 void RenderingDevice::submit() {
 	ERR_RENDER_THREAD_GUARD();
 	ERR_FAIL_COND_MSG(_recording_error() != OK, _recording_suspended_message(_recording_error()));

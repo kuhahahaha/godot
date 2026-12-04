@@ -614,6 +614,20 @@ void RenderingServerDefault::flush_command_queue_only() {
 	}
 }
 
+void RenderingServerDefault::wait_submitted_frames_for_capture() {
+	if (create_thread) {
+		if (RenderingDevice::get_singleton()) {
+			command_queue.push(RenderingDevice::get_singleton(), &RenderingDevice::wait_submitted_frames_for_capture);
+		}
+		command_queue.sync();
+	} else {
+		command_queue.flush_all();
+		if (RenderingDevice::get_singleton()) {
+			RenderingDevice::get_singleton()->wait_submitted_frames_for_capture();
+		}
+	}
+}
+
 void RenderingServerDefault::draw(bool p_present, double frame_step) {
 	ERR_FAIL_COND_MSG(!Thread::is_main_thread(), "Manually triggering the draw function from the RenderingServer can only be done on the main thread. Call this function from the main thread or use call_deferred().");
 	_update_particles_screen_refresh_rate();

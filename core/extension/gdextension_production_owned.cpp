@@ -1871,9 +1871,12 @@ Error Registry::production_sets_step_locked(ProductionRequest &request, Renderin
 	if (report.possible_obligations || report.known_obligations != report.complete_obligations || request.compute_list_open || request.draw_list_open) {
 		return ERR_BUSY;
 	}
+	if (report.physical_returns_pending == 0u) {
+		return OK;
+	}
 	bool pending_set_returns = false;
-	const uint32_t visits = MIN(request.resource_count, 64u);
-	for (uint32_t n = 0; n < visits; ++n) {
+	uint32_t actionable_visits = 0u;
+	for (uint32_t scanned = 0u; scanned < request.resource_count && actionable_visits < 64u; ++scanned) {
 		const uint32_t i = request.retire_cursor % request.resource_count;
 		request.retire_cursor = (i + 1) % request.resource_count;
 		auto &slot = request.resources[i];
@@ -1885,6 +1888,7 @@ Error Registry::production_sets_step_locked(ProductionRequest &request, Renderin
 				(!set && !storage && !raster) || (raster && !raster_retire) || (storage && !slot.retiring) || (set && !request.cancelled && request.next_action != request.action_count)) {
 			continue;
 		}
+		++actionable_visits;
 		// An ordinary frame or another authenticated owner may have returned
 		// this exact physical object since this request's last service turn.
 		const auto publish_physical_return = [&](Error maintenance) {

@@ -3122,6 +3122,7 @@ public:
 	bool has_pending_ordinary_frame_advance() const;
 	Error ensure_ordinary_draw_ready();
 	void swap_buffers(bool p_present);
+	void wait_submitted_frames_for_capture();
 
 	uint32_t get_frame_delay() const;
 

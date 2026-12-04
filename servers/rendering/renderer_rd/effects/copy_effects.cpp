@@ -692,6 +692,28 @@ void CopyEffects::warm_particle_depth_copy_pipeline() {
 	}
 }
 
+void CopyEffects::warm_half_res_alpha_pipelines(RD::FramebufferFormatID p_color_fb_format, RD::DataFormat p_depth_format) {
+	RD *rd = RD::get_singleton();
+	if (!rd || copy_to_fb.shader_version.is_null()) {
+		return;
+	}
+	if (p_depth_format != RD::DATA_FORMAT_MAX) {
+		Vector<RD::AttachmentFormat> depth_attachments;
+		RD::AttachmentFormat df;
+		df.format = p_depth_format;
+		df.samples = RD::TEXTURE_SAMPLES_1;
+		df.usage_flags = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		depth_attachments.push_back(df);
+		const RD::FramebufferFormatID depth_fb_format = rd->framebuffer_format_create(depth_attachments);
+		if (depth_fb_format != RD::INVALID_FORMAT_ID) {
+			(void)copy_to_fb.pipelines[COPY_TO_FB_COPY_DEPTH].get_render_pipeline(RD::INVALID_ID, depth_fb_format);
+		}
+	}
+	if (p_color_fb_format != RD::INVALID_FORMAT_ID) {
+		(void)copy_to_fb.premul_composite_pipeline.get_render_pipeline(RD::INVALID_ID, p_color_fb_format);
+	}
+}
+
 void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y, bool p_force_luminance, bool p_alpha_to_zero, bool p_srgb, RID p_secondary, bool p_multiview, bool p_alpha_to_one, bool p_linear, bool p_normal, const Rect2 &p_src_rect, float p_linear_luminance_multiplier, bool p_bilinear_filtering) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);

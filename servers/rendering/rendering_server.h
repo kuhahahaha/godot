@@ -1087,6 +1087,7 @@ public:
 #endif
 
 	virtual void flush_command_queue_only() {}
+	virtual void wait_submitted_frames_for_capture() {}
 
 private:
 	// Binder helpers
