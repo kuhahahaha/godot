@@ -100,6 +100,10 @@ layout(set = 0, binding = 0) uniform sampler2D source_color;
 #ifdef MODE_TWO_SOURCES
 layout(set = 1, binding = 0) uniform sampler2D source_color2;
 #endif /* MODE_TWO_SOURCES */
+#ifdef MODE_BILATERAL_UPSAMPLE
+layout(set = 0, binding = 1) uniform sampler2D source_half_depth;
+layout(set = 0, binding = 2) uniform sampler2D source_full_depth;
+#endif /* MODE_BILATERAL_UPSAMPLE */
 #endif /* USE_MULTIVIEW */
 #endif /* !SET_COLOR */
 
@@ -168,10 +172,68 @@ void main() {
 #endif /* MODE_TWO_SOURCES */
 
 #else /* USE_MULTIVIEW */
+#ifdef MODE_BILATERAL_UPSAMPLE
+	// 4-tap depth-aware bilateral upsample for half-res premultiplied translucent particles.
+	// params.section = (half_inv_x, half_inv_y, z_near, z_far);
+	// params.pixel_size = (is_orthogonal, depth_sigma).
+	vec2 half_inv = max(params.section.xy, vec2(1e-6));
+	float z_near = max(params.section.z, 1e-4);
+	float z_far = max(params.section.w, z_near + 1e-3);
+	bool is_ortho = params.pixel_size.x > 0.5;
+	float depth_sigma = max(params.pixel_size.y, 1e-3);
+
+	float raw_full_d = clamp(textureLod(source_full_depth, uv, 0.0).r, 0.0, 1.0);
+	float lin_full = is_ortho
+			? mix(z_far, z_near, raw_full_d)
+			: (z_near * z_far) / max(z_near + raw_full_d * (z_far - z_near), 1e-6);
+
+	vec2 half_coord = uv / half_inv - vec2(0.5);
+	vec2 base_cell = floor(half_coord);
+	vec2 frac = clamp(half_coord - base_cell, vec2(0.0), vec2(1.0));
+	vec2 uv_min = half_inv * 0.5;
+	vec2 uv_max = vec2(1.0) - uv_min;
+
+	vec2 tap_uv[4];
+	tap_uv[0] = clamp((base_cell + vec2(0.5, 0.5)) * half_inv, uv_min, uv_max);
+	tap_uv[1] = clamp((base_cell + vec2(1.5, 0.5)) * half_inv, uv_min, uv_max);
+	tap_uv[2] = clamp((base_cell + vec2(0.5, 1.5)) * half_inv, uv_min, uv_max);
+	tap_uv[3] = clamp((base_cell + vec2(1.5, 1.5)) * half_inv, uv_min, uv_max);
+
+	float bil_w[4];
+	bil_w[0] = (1.0 - frac.x) * (1.0 - frac.y);
+	bil_w[1] = frac.x * (1.0 - frac.y);
+	bil_w[2] = (1.0 - frac.x) * frac.y;
+	bil_w[3] = frac.x * frac.y;
+
+	vec4 accum = vec4(0.0);
+	float w_sum = 0.0;
+	vec4 best_col = vec4(0.0);
+	float best_diff = 1e30;
+	for (int k = 0; k < 4; ++k) {
+		vec4 c_k = textureLod(source_color, tap_uv[k], 0.0);
+		float raw_h = clamp(textureLod(source_half_depth, tap_uv[k], 0.0).r, 0.0, 1.0);
+		float lin_h = is_ortho
+				? mix(z_far, z_near, raw_h)
+				: (z_near * z_far) / max(z_near + raw_h * (z_far - z_near), 1e-6);
+		float abs_diff = abs(lin_full - lin_h);
+		if (abs_diff < best_diff) {
+			best_diff = abs_diff;
+			best_col = c_k;
+		}
+		float rel_diff = abs_diff / max(min(lin_full, lin_h), 0.1);
+		float r = rel_diff / depth_sigma;
+		float w_depth = 1.0 / (1.0 + r * r * 16.0);
+		float w = bil_w[k] * w_depth;
+		accum += c_k * w;
+		w_sum += w;
+	}
+	vec4 color = (w_sum > 1e-4) ? (accum / w_sum) : best_col;
+#else /* MODE_BILATERAL_UPSAMPLE */
 	vec4 color = textureLod(source_color, uv, 0.0);
 #ifdef MODE_TWO_SOURCES
 	color += textureLod(source_color2, uv, 0.0);
 #endif /* MODE_TWO_SOURCES */
+#endif /* MODE_BILATERAL_UPSAMPLE */
 #endif /* USE_MULTIVIEW */
 
 	if (bool(params.flags & FLAG_FORCE_LUMINANCE)) {

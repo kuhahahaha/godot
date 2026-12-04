@@ -2731,4 +2731,37 @@ TEST_CASE("[ExternalOutput][RouteA][A3] plan_order_preserving_alpha_runs preserv
 	CHECK_FALSE(runs[3].use_half_res);
 }
 
+TEST_CASE("[ExternalOutput][Block23][S11] Light slot upsert respects liveness and recovers after unregister") {
+	RendererRD::ParticlesMeshLightSortRD light_sort;
+	static bool s_slot_live = false;
+	RendererRD::ParticlesMeshLightSortRD::ExternalLightSlotRegistration reg;
+	reg.owner_key = 9001u;
+	reg.owner_ptr = reinterpret_cast<const RendererRD::ExternalOutputOwner *>(0x1);
+	reg.is_slot_live_fn = [](const RendererRD::ExternalOutputOwner *, uint64_t, uint32_t, uint64_t) -> bool {
+		return s_slot_live;
+	};
+	reg.generation = 1u;
+	reg.slot_index = 0u;
+	reg.lease_serial = 11u;
+	reg.capacity = 4u;
+	reg.present_seq = 5u;
+
+	// Dead slot must be rejected by register/upsert.
+	s_slot_live = false;
+	light_sort.upsert_external_light_slot(reg);
+	CHECK_FALSE(light_sort.update_external_light_slot_present_seq(9001u, 1u, 0u, 11u, 6u));
+
+	// Live slot must register, survive unregister + upsert recovery (B-145-BUG parity).
+	s_slot_live = true;
+	light_sort.upsert_external_light_slot(reg);
+	CHECK(light_sort.update_external_light_slot_present_seq(9001u, 1u, 0u, 11u, 7u));
+	light_sort.unregister_external_light_slot(9001u, 1u, 0u);
+	CHECK_FALSE(light_sort.update_external_light_slot_present_seq(9001u, 1u, 0u, 11u, 8u));
+
+	// Batch upsert recovers evicted owner cleanly.
+	reg.present_seq = 9u;
+	CHECK(light_sort.upsert_external_light_slots_batch(&reg, 1u) == 1u);
+	CHECK(light_sort.update_external_light_slot_present_seq(9001u, 1u, 0u, 11u, 10u));
+}
+
 } // namespace TestExternalOutputBlock23

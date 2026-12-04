@@ -275,8 +275,9 @@ RID RendererSceneRenderImplementation::RenderForwardMobile::RenderBufferDataForw
 	return RID();
 }
 
-RID RenderForwardMobile::RenderBufferDataForwardMobile::ensure_half_res_alpha_fb(RID &r_color_texture, RID &r_depth_fb, Size2i &r_half_size) {
+RID RenderForwardMobile::RenderBufferDataForwardMobile::ensure_half_res_alpha_fb(RID &r_color_texture, RID &r_depth_texture, RID &r_depth_fb, Size2i &r_half_size) {
 	r_color_texture = RID();
+	r_depth_texture = RID();
 	r_depth_fb = RID();
 	r_half_size = Size2i();
 	ERR_FAIL_NULL_V(render_buffers, RID());
@@ -312,6 +313,7 @@ RID RenderForwardMobile::RenderBufferDataForwardMobile::ensure_half_res_alpha_fb
 	}
 
 	r_color_texture = color_tex;
+	r_depth_texture = depth_tex;
 	r_depth_fb = FramebufferCacheRD::get_singleton()->get_cache(depth_tex);
 	return FramebufferCacheRD::get_singleton()->get_cache(color_tex, depth_tex);
 }
@@ -1736,14 +1738,22 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				bool executed_order_preserving_runs = false;
 				if (half_res_count > 0) {
 					RID half_color_tex;
+					RID half_depth_tex;
 					RID half_depth_fb;
 					Size2i half_size;
-					RID half_fb = rb_data->ensure_half_res_alpha_fb(half_color_tex, half_depth_fb, half_size);
-					RID src_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+					RID half_fb = rb_data->ensure_half_res_alpha_fb(half_color_tex, half_depth_tex, half_depth_fb, half_size);
+					if (!rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
+						_render_buffers_ensure_depth_texture(p_render_data);
+						_render_buffers_copy_depth_texture(p_render_data, use_msaa && !supports_depth_resolve);
+					}
+					RID full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
 							? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+							: RID();
+					RID src_depth_tex = full_back_depth_tex.is_valid()
+							? full_back_depth_tex
 							: rb->get_depth_texture();
 					NativePassSelection half_native_pass;
-					const bool half_ready = half_fb.is_valid() && half_color_tex.is_valid() && half_depth_fb.is_valid() && src_depth_tex.is_valid() &&
+					const bool half_ready = half_fb.is_valid() && half_color_tex.is_valid() && half_depth_tex.is_valid() && half_depth_fb.is_valid() && src_depth_tex.is_valid() &&
 							_select_native_pass(alpha_mode, 1, false, RD::get_singleton()->framebuffer_get_format(half_fb), 0, half_native_pass);
 					if (half_ready) {
 						LocalVector<AlphaDrawRun> alpha_runs;
@@ -1758,6 +1768,9 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 
 						bool half_depth_dirty = false;
+						const float bilateral_z_near = p_render_data->scene_data->cam_projection.get_z_near();
+						const float bilateral_z_far = p_render_data->scene_data->cam_projection.get_z_far();
+						const bool bilateral_is_ortho = p_render_data->scene_data->cam_orthogonal;
 						const uint32_t alpha_subpass = prepare_external_color ? 0 : RD::get_singleton()->draw_list_get_current_pass();
 						for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
 							const AlphaDrawRun &run = alpha_runs[ri];
@@ -1767,7 +1780,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 							if (run.use_half_res) {
 								RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles Run");
 								if (half_depth_dirty && !use_msaa) {
-									RID cur_depth_tex = rb->get_depth_texture();
+									_render_buffers_copy_depth_texture(p_render_data, false);
+									full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+											? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
+											: RID();
+									RID cur_depth_tex = full_back_depth_tex.is_valid() ? full_back_depth_tex : rb->get_depth_texture();
 									if (cur_depth_tex.is_valid()) {
 										copy_effects->copy_depth_to_fb(cur_depth_tex, half_depth_fb);
 									}
@@ -1784,7 +1801,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 								_render_list(draw_list, &half_params, 0, half_params.element_count);
 								RD::get_singleton()->draw_list_end();
 
-								copy_effects->composite_premul_to_fb(half_color_tex, framebuffer, p_render_data->render_region);
+								if (full_back_depth_tex.is_valid() && half_depth_tex.is_valid()) {
+									copy_effects->composite_premul_bilateral_to_fb(half_color_tex, half_depth_tex, full_back_depth_tex, half_size, bilateral_z_near, bilateral_z_far, bilateral_is_ortho, framebuffer, p_render_data->render_region);
+								} else {
+									copy_effects->composite_premul_to_fb(half_color_tex, framebuffer, p_render_data->render_region);
+								}
 								RD::get_singleton()->draw_command_end_label();
 							} else {
 								RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, run.start, !is_reflection_probe);

@@ -179,6 +179,7 @@ private:
 		COPY_TO_FB_COPY2,
 		COPY_TO_FB_SET_COLOR,
 		COPY_TO_FB_COPY_DEPTH,
+		COPY_TO_FB_BILATERAL_UPSAMPLE,
 
 		// These variants are disabled unless XR shaders are enabled.
 		// They should be listed last.
@@ -215,6 +216,7 @@ private:
 		RID shader_version;
 		PipelineCacheRD pipelines[COPY_TO_FB_MAX];
 		PipelineCacheRD premul_composite_pipeline;
+		PipelineCacheRD premul_bilateral_composite_pipeline;
 
 	} copy_to_fb;
 
@@ -375,6 +377,7 @@ public:
 	void copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y = false, bool p_force_luminance = false, bool p_alpha_to_zero = false, bool p_srgb = false, RID p_secondary = RID(), bool p_multiview = false, bool alpha_to_one = false, bool p_linear = false, bool p_normal = false, const Rect2 &p_src_rect = Rect2(), float p_linear_luminance_multiplier = 1.0, bool p_bilinear_filtering = true);
 	void copy_depth_to_fb(RID p_source_depth_texture, RID p_dest_depth_framebuffer);
 	void composite_premul_to_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect);
+	void composite_premul_bilateral_to_fb(RID p_source_color_texture, RID p_source_half_depth_texture, RID p_source_full_depth_texture, const Size2i &p_half_size, float p_z_near, float p_z_far, bool p_is_orthogonal, RID p_dest_framebuffer, const Rect2i &p_rect);
 	void warm_particle_depth_copy_pipeline();
 	void warm_half_res_alpha_pipelines(RD::FramebufferFormatID p_color_fb_format, RD::DataFormat p_depth_format);
 	void copy_to_atlas_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2 &p_uv_rect, RD::DrawListID p_draw_list, bool p_flip_y = false, bool p_panorama = false);

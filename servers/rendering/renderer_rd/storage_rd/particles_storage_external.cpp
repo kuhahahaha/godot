@@ -137,6 +137,118 @@ const ParticlesDecalBridgeRD *ParticlesStorage::get_decal_bridge_rd() const {
 		return _bdr_reg; \
 	}())
 
+#define BUILD_EXTERNAL_LIGHT_SLOT_REGISTRATION(p_owner_key, p_owner, p_slot_index) \
+	([&]() -> ParticlesMeshLightSortRD::ExternalLightSlotRegistration { \
+		using _BlrStorage = ExternalOutputStorage; \
+		const uint64_t _blr_owner_key = (p_owner_key); \
+		const ExternalOutputOwner &_blr_owner = (p_owner); \
+		const uint32_t _blr_slot_index = (p_slot_index); \
+		const ExternalOutputOwner::Slot &_blr_slot = _blr_owner.slots[_blr_slot_index]; \
+		ParticlesMeshLightSortRD::ExternalLightSlotRegistration _blr_reg; \
+		_blr_reg.owner_key = _blr_owner_key; \
+		_blr_reg.owner_ptr = &_blr_owner; \
+		_blr_reg.is_slot_live_fn = [](const ExternalOutputOwner *_blr_o, uint64_t _blr_gen, uint32_t _blr_s, uint64_t _blr_lease) -> bool { \
+			if (!_blr_o || !_blr_o->admits_work() || _blr_o->generation != _blr_gen || _blr_s >= _blr_o->slot_count) { \
+				return false; \
+			} \
+			const auto &_blr_live_slot = _blr_o->slots[_blr_s]; \
+			if (_blr_live_slot.publication_closed || _blr_live_slot.pass_uses_closed || _blr_live_slot.lease_serial != _blr_lease || \
+					_blr_live_slot.storage == nullptr || \
+					(_blr_live_slot.state != ExternalOutputOwner::LeaseState::ADOPTED && \
+							_blr_live_slot.state != ExternalOutputOwner::LeaseState::SEALED_RECORDED)) { \
+				return false; \
+			} \
+			if (_blr_live_slot.scene_cull_bound) { \
+				RendererSceneCull *_blr_scene = static_cast<RendererSceneCull *>(RSG::scene); \
+				RendererSceneCull::NativeParticleSceneFacts _blr_actual; \
+				const Error _blr_facts_err = _blr_scene ? _blr_scene->instance_get_committed_particle_scene_facts(_blr_live_slot.scene_cull_instance, _blr_live_slot.scene_cull_particles, _blr_actual) : ERR_UNAVAILABLE; \
+				if (_blr_facts_err == OK) { \
+					if (_blr_actual.scenario != _blr_live_slot.scene_cull_scenario) { \
+						return false; \
+					} \
+				} else if (_blr_facts_err != ERR_BUSY) { \
+					return false; \
+				} \
+				const RendererViewport::Viewport *_blr_vp = (RSG::viewport && _blr_live_slot.scene_cull_viewport.is_valid()) \
+						? RSG::viewport->viewport_owner.get_or_null(_blr_live_slot.scene_cull_viewport) \
+						: nullptr; \
+				if (!_blr_vp || _blr_vp->scenario != _blr_live_slot.scene_cull_scenario) { \
+					return false; \
+				} \
+			} \
+			return true; \
+		}; \
+		_blr_reg.is_slot_visible_fn = [](const ExternalOutputOwner *_blr_o, uint64_t _blr_gen, uint32_t _blr_s, uint64_t _blr_lease) -> bool { \
+			if (!_blr_o || _blr_o->generation != _blr_gen || _blr_s >= _blr_o->slot_count) { \
+				return false; \
+			} \
+			const auto &_blr_live_slot = _blr_o->slots[_blr_s]; \
+			if (_blr_live_slot.lease_serial != _blr_lease) { \
+				return false; \
+			} \
+			if (_blr_live_slot.scene_cull_bound) { \
+				RendererSceneCull *_blr_scene = static_cast<RendererSceneCull *>(RSG::scene); \
+				if (!_blr_scene || !_blr_scene->instance_is_visible(_blr_live_slot.scene_cull_instance)) { \
+					return false; \
+				} \
+			} \
+			return true; \
+		}; \
+		_blr_reg.generation = _blr_owner.generation; \
+		_blr_reg.slot_index = _blr_slot_index; \
+		_blr_reg.lease_serial = _blr_slot.lease_serial; \
+		_blr_reg.scenario_rid = _blr_slot.scene_cull_bound ? _blr_slot.scene_cull_scenario : RID(); \
+		_blr_reg.viewport_rid = _blr_slot.scene_cull_bound ? _blr_slot.scene_cull_viewport : RID(); \
+		const bool _blr_valid_cull_bounds = _blr_slot.scene_cull_bound && _blr_slot.scene_cull_world.is_finite() && \
+				_blr_slot.scene_cull_world.get_end().is_finite() && _blr_slot.scene_cull_world.has_volume(); \
+		_blr_reg.world_bounds = _blr_valid_cull_bounds ? _blr_slot.scene_cull_world : _blr_owner.config.bounds; \
+		_blr_reg.records_rid = _blr_slot.storage ? _blr_slot.storage->resources[_BlrStorage::CURRENT_RECORDS].rid : RID(); \
+		_blr_reg.meta_rid = _blr_slot.storage ? _blr_slot.storage->resources[_BlrStorage::OUTPUT_META].rid : RID(); \
+		_blr_reg.harvest_uniform_set = _blr_slot.guard_uniform_sets[0]; \
+		_blr_reg.capacity = _blr_owner.config.capacity; \
+		_blr_reg.present_seq = _blr_slot.request.common.present_seq; \
+		return _blr_reg; \
+	}())
+
+void ParticlesStorage::reregister_fallback_external_slot_if_live(RID p_particles, const ExternalOutputOwner &p_owner) {
+	if (p_owner.state != ExternalOutputOwner::GenerationState::ACTIVE) {
+		return;
+	}
+	if (p_owner.config.profile != ExternalOutputConfig::PARTICLE_LIGHT_64 &&
+			p_owner.config.profile != ExternalOutputConfig::PARTICLE_DECAL_128) {
+		return;
+	}
+	uint32_t fallback_slot = UINT32_MAX;
+	uint64_t fallback_seq = 0;
+	uint64_t fallback_lease = 0;
+	for (uint32_t s = 0; s < p_owner.slot_count; ++s) {
+		const ExternalOutputOwner::Slot &cand = p_owner.slots[s];
+		if ((cand.state != ExternalOutputOwner::LeaseState::ADOPTED &&
+					cand.state != ExternalOutputOwner::LeaseState::SEALED_RECORDED) ||
+				cand.publication_closed || cand.pass_uses_closed || !cand.storage) {
+			continue;
+		}
+		if (fallback_slot == UINT32_MAX || cand.request.common.present_seq > fallback_seq ||
+				(cand.request.common.present_seq == fallback_seq && cand.lease_serial > fallback_lease)) {
+			fallback_slot = s;
+			fallback_seq = cand.request.common.present_seq;
+			fallback_lease = cand.lease_serial;
+		}
+	}
+	if (fallback_slot == UINT32_MAX) {
+		return;
+	}
+	if (p_owner.config.profile == ExternalOutputConfig::PARTICLE_LIGHT_64) {
+		if (mesh_light_sort_rd) {
+			mesh_light_sort_rd->upsert_external_light_slot(
+					BUILD_EXTERNAL_LIGHT_SLOT_REGISTRATION(p_particles.get_id(), p_owner, fallback_slot));
+		}
+	} else if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
+		decal_bridge->upsert_external_decal_slot(
+				BUILD_EXTERNAL_DECAL_SLOT_REGISTRATION(p_particles.get_id(), p_owner, fallback_slot));
+	}
+}
+
 Error ExternalOutputOwner::validate_decal128_selection(const ExternalOutputConfig &p_config, uint32_t &r_surface_count) {
 	if (p_config.profile != ExternalOutputConfig::PARTICLE_DECAL_128 ||
 			p_config.capacity > ParticlesDecalBridgeRD::MAX_PARTICLE_DECALS ||
@@ -1134,37 +1246,14 @@ Error ParticlesStorage::_external_cancel_body(RID p_particles, const uint8_t *p_
 	for (uint32_t i = 0; i < owner.slot_count; ++i) {
 		if (token_matches(owner.slots[i].lease_token, p_lease)) {
 			const Error err = owner.cancel_slot(i);
-			if (err == OK && mesh_light_sort_rd) {
-				mesh_light_sort_rd->unregister_external_light_slot(p_particles.get_id(), owner.generation, i);
-			}
 			if (err == OK) {
+				if (mesh_light_sort_rd) {
+					mesh_light_sort_rd->unregister_external_light_slot(p_particles.get_id(), owner.generation, i);
+				}
 				if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
 					decal_bridge->unregister_external_decal_slot(p_particles.get_id(), owner.generation, i);
-					if (owner.config.profile == ExternalOutputConfig::PARTICLE_DECAL_128 &&
-							owner.state == ExternalOutputOwner::GenerationState::ACTIVE) {
-						uint32_t fallback_slot = UINT32_MAX;
-						uint64_t fallback_seq = 0;
-						uint64_t fallback_lease = 0;
-						for (uint32_t s = 0; s < owner.slot_count; ++s) {
-							const ExternalOutputOwner::Slot &cand = owner.slots[s];
-							if ((cand.state != ExternalOutputOwner::LeaseState::ADOPTED &&
-										cand.state != ExternalOutputOwner::LeaseState::SEALED_RECORDED) ||
-									cand.publication_closed || cand.pass_uses_closed || !cand.storage) {
-								continue;
-							}
-							if (fallback_slot == UINT32_MAX || cand.request.common.present_seq > fallback_seq ||
-									(cand.request.common.present_seq == fallback_seq && cand.lease_serial > fallback_lease)) {
-								fallback_slot = s;
-								fallback_seq = cand.request.common.present_seq;
-								fallback_lease = cand.lease_serial;
-							}
-						}
-						if (fallback_slot != UINT32_MAX) {
-							decal_bridge->register_sealed_external_decal_slot(
-									BUILD_EXTERNAL_DECAL_SLOT_REGISTRATION(p_particles.get_id(), owner, fallback_slot));
-						}
-					}
 				}
+				reregister_fallback_external_slot_if_live(p_particles, owner);
 			}
 			return err;
 		}
@@ -2795,14 +2884,10 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 				}
 			}
 		}
-		const AABB *updated_bounds = (slot.scene_cull_bound && slot.scene_cull_world.is_finite() &&
-												 slot.scene_cull_world.get_end().is_finite() && slot.scene_cull_world.has_volume())
-				? &slot.scene_cull_world
-				: nullptr;
 		if (owner.config.profile == ExternalOutputConfig::PARTICLE_LIGHT_64) {
 			if (mesh_light_sort_rd) {
-				mesh_light_sort_rd->update_external_light_slot_present_seq(
-						p_input->particles_rid, owner.generation, p_input->slot_index, slot.lease_serial, p_input->next_present_seq, updated_bounds);
+				mesh_light_sort_rd->upsert_external_light_slot(
+						BUILD_EXTERNAL_LIGHT_SLOT_REGISTRATION(p_input->particles_rid, owner, p_input->slot_index));
 			}
 		} else if (ParticlesDecalBridgeRD *decal_bridge = get_decal_bridge_rd()) {
 			decal_bridge->upsert_external_decal_slot(
@@ -3509,10 +3594,10 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 		}
 	};
 
-	ParticlesMeshLightSortRD::ExternalLightSlotPresentSeqUpdate inline_light_updates[INLINE_BATCH_CAPACITY];
-	LocalVector<ParticlesMeshLightSortRD::ExternalLightSlotPresentSeqUpdate> overflow_light_updates;
+	ParticlesMeshLightSortRD::ExternalLightSlotRegistration inline_light_updates[INLINE_BATCH_CAPACITY];
+	LocalVector<ParticlesMeshLightSortRD::ExternalLightSlotRegistration> overflow_light_updates;
 	uint32_t light_update_count = 0;
-	auto push_light_update = [&](const ParticlesMeshLightSortRD::ExternalLightSlotPresentSeqUpdate &p_upd) {
+	auto push_light_update = [&](const ParticlesMeshLightSortRD::ExternalLightSlotRegistration &p_upd) {
 		if (light_update_count < INLINE_BATCH_CAPACITY) {
 			inline_light_updates[light_update_count++] = p_upd;
 		} else {
@@ -3617,21 +3702,9 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					}
 				}
 			}
-			const bool valid_bounds = slot.scene_cull_bound && slot.scene_cull_world.is_finite() &&
-					slot.scene_cull_world.get_end().is_finite() && slot.scene_cull_world.has_volume();
 			if (owner.config.profile == ExternalOutputConfig::PARTICLE_LIGHT_64) {
 				if (mesh_light_sort_rd) {
-					ParticlesMeshLightSortRD::ExternalLightSlotPresentSeqUpdate upd;
-					upd.owner_key = in.particles_rid;
-					upd.generation = owner.generation;
-					upd.slot_index = in.slot_index;
-					upd.lease_serial = slot.lease_serial;
-					upd.next_present_seq = in.next_present_seq;
-					if (valid_bounds) {
-						upd.world_bounds = slot.scene_cull_world;
-						upd.has_world_bounds = true;
-					}
-					push_light_update(upd);
+					push_light_update(BUILD_EXTERNAL_LIGHT_SLOT_REGISTRATION(in.particles_rid, owner, in.slot_index));
 				}
 			} else {
 				push_decal_update(BUILD_EXTERNAL_DECAL_SLOT_REGISTRATION(in.particles_rid, owner, in.slot_index));
@@ -4198,9 +4271,9 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 	// Phase 4: Commit all PARTICLE_LIGHT_64 & PARTICLE_DECAL_128 present_seq updates in a single lock acquisition each.
 	if (light_update_count > 0 && mesh_light_sort_rd) {
 		if (light_update_count <= INLINE_BATCH_CAPACITY) {
-			mesh_light_sort_rd->update_external_light_slots_present_seq_batch(inline_light_updates, light_update_count);
+			mesh_light_sort_rd->upsert_external_light_slots_batch(inline_light_updates, light_update_count);
 		} else {
-			LocalVector<ParticlesMeshLightSortRD::ExternalLightSlotPresentSeqUpdate> combined;
+			LocalVector<ParticlesMeshLightSortRD::ExternalLightSlotRegistration> combined;
 			combined.reserve(light_update_count);
 			for (uint32_t i = 0; i < INLINE_BATCH_CAPACITY; ++i) {
 				combined.push_back(inline_light_updates[i]);
@@ -4208,7 +4281,7 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 			for (uint32_t i = 0; i < overflow_light_updates.size(); ++i) {
 				combined.push_back(overflow_light_updates[i]);
 			}
-			mesh_light_sort_rd->update_external_light_slots_present_seq_batch(combined.ptr(), combined.size());
+			mesh_light_sort_rd->upsert_external_light_slots_batch(combined.ptr(), combined.size());
 		}
 	}
 	if (decal_update_count > 0) {

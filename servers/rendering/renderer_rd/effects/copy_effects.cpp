@@ -120,6 +120,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		copy_modes.push_back("\n#define MODE_TWO_SOURCES\n"); // COPY_TO_FB_COPY2
 		copy_modes.push_back("\n#define MODE_SET_COLOR\n"); // COPY_TO_FB_SET_COLOR
 		copy_modes.push_back("\n#define MODE_COPY_DEPTH\n"); // COPY_TO_FB_COPY_DEPTH
+		copy_modes.push_back("\n#define MODE_BILATERAL_UPSAMPLE\n"); // COPY_TO_FB_BILATERAL_UPSAMPLE
 		copy_modes.push_back("\n#define USE_MULTIVIEW\n"); // COPY_TO_FB_MULTIVIEW
 		copy_modes.push_back("\n#define USE_MULTIVIEW\n#define MODE_TWO_SOURCES\n"); // COPY_TO_FB_MULTIVIEW_WITH_DEPTH
 
@@ -160,6 +161,7 @@ CopyEffects::CopyEffects(BitField<RasterEffects> p_raster_effects) {
 		premul_att.alpha_blend_op = RD::BLEND_OP_ADD;
 		premul_blend.attachments.push_back(premul_att);
 		copy_to_fb.premul_composite_pipeline.setup(copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, COPY_TO_FB_COPY), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), premul_blend, 0);
+		copy_to_fb.premul_bilateral_composite_pipeline.setup(copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, COPY_TO_FB_BILATERAL_UPSAMPLE), RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), premul_blend, 0);
 	}
 
 	{
@@ -675,6 +677,42 @@ void CopyEffects::composite_premul_to_fb(RID p_source_rd_texture, RID p_dest_fra
 	RD::get_singleton()->draw_list_end();
 }
 
+void CopyEffects::composite_premul_bilateral_to_fb(RID p_source_color_texture, RID p_source_half_depth_texture, RID p_source_full_depth_texture, const Size2i &p_half_size, float p_z_near, float p_z_far, bool p_is_orthogonal, RID p_dest_framebuffer, const Rect2i &p_rect) {
+	if (!p_source_half_depth_texture.is_valid() || !p_source_full_depth_texture.is_valid() || p_half_size.x <= 0 || p_half_size.y <= 0) {
+		composite_premul_to_fb(p_source_color_texture, p_dest_framebuffer, p_rect);
+		return;
+	}
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+
+	memset(&copy_to_fb.push_constant, 0, sizeof(CopyToFbPushConstant));
+	copy_to_fb.push_constant.section[0] = 1.0f / float(MAX(1, p_half_size.x));
+	copy_to_fb.push_constant.section[1] = 1.0f / float(MAX(1, p_half_size.y));
+	copy_to_fb.push_constant.section[2] = MAX(p_z_near, 1e-4f);
+	copy_to_fb.push_constant.section[3] = MAX(p_z_far, copy_to_fb.push_constant.section[2] + 1e-3f);
+	copy_to_fb.push_constant.pixel_size[0] = p_is_orthogonal ? 1.0f : 0.0f;
+	copy_to_fb.push_constant.pixel_size[1] = 0.08f; // Relative depth discontinuity threshold.
+	copy_to_fb.push_constant.luminance_multiplier = 1.0f;
+
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RD::Uniform u_source_color(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_sampler, p_source_color_texture }));
+	RD::Uniform u_source_half_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_sampler, p_source_half_depth_texture }));
+	RD::Uniform u_source_full_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, p_source_full_depth_texture }));
+
+	RID shader = copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, COPY_TO_FB_BILATERAL_UPSAMPLE);
+	ERR_FAIL_COND(shader.is_null());
+
+	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_rect);
+	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.premul_bilateral_composite_pipeline.get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer)));
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color, u_source_half_depth, u_source_full_depth), 0);
+	RD::get_singleton()->draw_list_bind_index_array(draw_list, material_storage->get_quad_index_array());
+	RD::get_singleton()->draw_list_set_push_constant(draw_list, &copy_to_fb.push_constant, sizeof(CopyToFbPushConstant));
+	RD::get_singleton()->draw_list_draw(draw_list, true);
+	RD::get_singleton()->draw_list_end();
+}
+
 void CopyEffects::warm_particle_depth_copy_pipeline() {
 	RD *rd = RD::get_singleton();
 	if (!rd || copy_to_fb.shader_version.is_null()) {
@@ -711,6 +749,7 @@ void CopyEffects::warm_half_res_alpha_pipelines(RD::FramebufferFormatID p_color_
 	}
 	if (p_color_fb_format != RD::INVALID_FORMAT_ID) {
 		(void)copy_to_fb.premul_composite_pipeline.get_render_pipeline(RD::INVALID_ID, p_color_fb_format);
+		(void)copy_to_fb.premul_bilateral_composite_pipeline.get_render_pipeline(RD::INVALID_ID, p_color_fb_format);
 	}
 }
 

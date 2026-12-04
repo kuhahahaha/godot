@@ -826,6 +826,7 @@ Error ParticlesStorage::_production_output_service(GDExtensionDeviceExit::Produc
 		if (ParticlesDecalBridgeRD *decal_bridge = storage->get_decal_bridge_rd()) {
 			decal_bridge->unregister_external_decal_slot(p_particles.get_id(), p_generation, p_slot);
 		}
+		storage->reregister_fallback_external_slot_if_live(p_particles, owner);
 	}
 	auto spend = [&]() {
 		if (r_usage.passes >= MIN(p_budget.passes, 64u) || r_usage.receipts >= MIN(p_budget.receipts, 128u) ||

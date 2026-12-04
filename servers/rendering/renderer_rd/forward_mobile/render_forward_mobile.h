@@ -110,7 +110,7 @@ private:
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
 
 		RID get_motion_vectors_fb();
-		RID ensure_half_res_alpha_fb(RID &r_color_texture, RID &r_depth_fb, Size2i &r_half_size);
+		RID ensure_half_res_alpha_fb(RID &r_color_texture, RID &r_depth_texture, RID &r_depth_fb, Size2i &r_half_size);
 
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;

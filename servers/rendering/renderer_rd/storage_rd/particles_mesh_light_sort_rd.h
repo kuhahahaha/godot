@@ -337,6 +337,7 @@ public:
 		AABB world_bounds;
 		uint32_t first_buffer_index = 0;
 		uint32_t count = 0;
+		bool is_gpu_topk = false;
 	};
 
 	struct GpuLightDispatchResult {
@@ -524,6 +525,8 @@ public:
 		bool has_world_bounds = false;
 	};
 	void register_sealed_external_light_slot(const ExternalLightSlotRegistration &p_slot);
+	void upsert_external_light_slot(const ExternalLightSlotRegistration &p_slot);
+	uint32_t upsert_external_light_slots_batch(const ExternalLightSlotRegistration *p_slots, uint32_t p_count);
 	bool update_external_light_slot_present_seq(uint64_t p_owner_key, uint64_t p_generation, uint32_t p_slot_index, uint64_t p_lease_serial, uint64_t p_next_present_seq, const AABB *p_world_bounds = nullptr);
 	uint32_t update_external_light_slots_present_seq_batch(const ExternalLightSlotPresentSeqUpdate *p_updates, uint32_t p_count);
 	void unregister_external_light_slot(uint64_t p_owner_key, uint64_t p_generation, uint32_t p_slot_index);
@@ -561,7 +564,8 @@ public:
 			uint32_t p_base_spot_index,
 			uint32_t p_max_spot_lights,
 			LocalVector<ReservedGpuLightBounds> &r_mobile_omni_bounds_out,
-			LocalVector<ReservedGpuLightBounds> &r_mobile_spot_bounds_out);
+			LocalVector<ReservedGpuLightBounds> &r_mobile_spot_bounds_out,
+			uint32_t p_mobile_max_per_mesh = 0u);
 	void begin_cluster_builder_frame(
 			const ClusterBuilderRD *p_builder,
 			const Transform3D &p_view_xform,
@@ -585,6 +589,7 @@ public:
 			uint32_t p_dst_element_offset,
 			uint32_t p_count);
 	void clear_cluster_builder_frame(const ClusterBuilderRD *p_builder);
+	bool is_cluster_context_active() const { return active_cluster_context.active; }
 	Error ensure_light_gpu_bridge(RenderingDevice *p_rd) { return _ensure_light_gpu_bridge(p_rd); }
 	RID get_light_harvest_shader() const { return light_harvest_shader; }
 	RID get_light_candidate_staging_buffer() const { return light_candidate_staging_buffer; }

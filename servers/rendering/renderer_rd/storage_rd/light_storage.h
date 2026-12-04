@@ -207,7 +207,14 @@ private:
 		Vector3 world_position;
 		float radius = 0.0f;
 		uint32_t buffer_index = 0;
+		float sort_weight = 1.0f;
+		bool is_gpu_topk = false;
 	};
+	static uint32_t _select_top_k_intersecting_particle_lights(
+			const LocalVector<ParticleOmniLightEntry> &p_lights,
+			const AABB &p_world_aabb,
+			uint32_t *r_out_indices,
+			uint32_t p_max_indices);
 	LocalVector<ParticleOmniLightEntry> frame_particle_omni_lights;
 	LocalVector<ParticleOmniLightEntry> frame_particle_spot_lights;
 

@@ -822,12 +822,47 @@ void ParticlesMeshLightSortRD::register_sealed_external_light_slot(const Externa
 	if (p_slot.owner_key == 0 || p_slot.capacity > MAX_PARTICLE_LIGHTS) {
 		return;
 	}
+	if (p_slot.owner_ptr != nullptr && p_slot.is_slot_live_fn != nullptr &&
+			!p_slot.is_slot_live_fn(p_slot.owner_ptr, p_slot.generation, p_slot.slot_index, p_slot.lease_serial)) {
+		return;
+	}
 	MutexLock lock(active_lights_mutex);
 	ExternalOwnerLightState &st = external_owner_lights[p_slot.owner_key];
 	if (!st.has_pending_rd_slot || p_slot.generation != st.pending_slot.generation || p_slot.present_seq >= st.pending_slot.present_seq) {
 		st.pending_slot = p_slot;
 		st.has_pending_rd_slot = true;
 	}
+}
+
+void ParticlesMeshLightSortRD::upsert_external_light_slot(const ExternalLightSlotRegistration &p_slot) {
+	register_sealed_external_light_slot(p_slot);
+}
+
+uint32_t ParticlesMeshLightSortRD::upsert_external_light_slots_batch(
+		const ExternalLightSlotRegistration *p_slots,
+		uint32_t p_count) {
+	if (!p_slots || p_count == 0) {
+		return 0;
+	}
+	uint32_t updated = 0;
+	MutexLock lock(active_lights_mutex);
+	for (uint32_t i = 0; i < p_count; ++i) {
+		const ExternalLightSlotRegistration &slot = p_slots[i];
+		if (slot.owner_key == 0 || slot.capacity > MAX_PARTICLE_LIGHTS) {
+			continue;
+		}
+		if (slot.owner_ptr != nullptr && slot.is_slot_live_fn != nullptr &&
+				!slot.is_slot_live_fn(slot.owner_ptr, slot.generation, slot.slot_index, slot.lease_serial)) {
+			continue;
+		}
+		ExternalOwnerLightState &st = external_owner_lights[slot.owner_key];
+		if (!st.has_pending_rd_slot || slot.generation != st.pending_slot.generation || slot.present_seq >= st.pending_slot.present_seq) {
+			st.pending_slot = slot;
+			st.has_pending_rd_slot = true;
+			++updated;
+		}
+	}
+	return updated;
 }
 
 bool ParticlesMeshLightSortRD::update_external_light_slot_present_seq(
@@ -1815,7 +1850,8 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 		uint32_t p_base_spot_index,
 		uint32_t p_max_spot_lights,
 		LocalVector<ReservedGpuLightBounds> &r_mobile_omni_bounds_out,
-		LocalVector<ReservedGpuLightBounds> &r_mobile_spot_bounds_out) {
+		LocalVector<ReservedGpuLightBounds> &r_mobile_spot_bounds_out,
+		uint32_t p_mobile_max_per_mesh) {
 	GpuLightDispatchResult result;
 	r_mobile_omni_bounds_out.clear();
 	r_mobile_spot_bounds_out.clear();
@@ -1922,11 +1958,10 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	for (uint32_t i = 0; i < matched_slots.size(); ++i) {
 		const ExternalLightSlotRegistration &reg = matched_slots[i];
 		RID uset;
-		if (reg.harvest_uniform_set.is_valid()) {
-			if (p_rd->uniform_set_is_valid(reg.harvest_uniform_set)) {
-				uset = reg.harvest_uniform_set;
-			}
-		} else {
+		if (reg.harvest_uniform_set.is_valid() && p_rd->uniform_set_is_valid(reg.harvest_uniform_set)) {
+			uset = reg.harvest_uniform_set;
+		}
+		if (uset.is_null()) {
 			RD::Uniform u[3];
 			u[0].uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
 			u[0].binding = 0;
@@ -1954,11 +1989,12 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	if (reserved_omni == 0u && reserved_spot == 0u) {
 		return result;
 	}
-	// When all visible emitters' capacities fit within a light-type's reserved budget, partition that buffer into
-	// exact per-emitter contiguous sub-ranges so Forward Mobile light culling uses tight per-emitter bounds.
-	// When total capacity overflows, run global Top-K across all candidates of that kind with conservative union bounds.
-	const bool partitioned_omni = (reserved_omni > 0u) && (total_valid_cap <= reserved_omni) && (valid_slots.size() <= 256u);
-	const bool partitioned_spot = (reserved_spot > 0u) && (total_valid_cap <= reserved_spot) && (valid_slots.size() <= 256u);
+	// [S-11]: On ForwardMobile (p_mobile_max_per_mesh > 0, typically MAX_RDL_CULL=8), if total declared
+	// emitter capacity exceeds the per-mesh cull budget, switch to global GPU Top-K active compaction
+	// instead of static per-emitter capacity partitioning so idle/0-live ghost slots never starve live lights.
+	const bool mobile_force_active_topk = (p_mobile_max_per_mesh > 0u) && (total_valid_cap > p_mobile_max_per_mesh);
+	const bool partitioned_omni = !mobile_force_active_topk && (reserved_omni > 0u) && (total_valid_cap <= reserved_omni) && (valid_slots.size() <= 256u);
+	const bool partitioned_spot = !mobile_force_active_topk && (reserved_spot > 0u) && (total_valid_cap <= reserved_spot) && (valid_slots.size() <= 256u);
 	const bool encode_emitter_offsets = partitioned_omni || partitioned_spot;
 
 	RD::Uniform emit_u[6];
@@ -2089,10 +2125,25 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 			return;
 		}
 		if (p_partitioned) {
-			for (uint32_t i = 0; i < valid_slots.size(); ++i) {
-				const ValidHarvestSlot &vs = valid_slots[i];
+			if (valid_slots.size() == 1u) {
+				const ValidHarvestSlot &vs = valid_slots[0];
 				if (vs.reg.world_bounds.size != Vector3()) {
-					r_out.push_back({ vs.reg.world_bounds, p_base_idx + vs.emitter_offset, vs.reg.capacity });
+					r_out.push_back({ vs.reg.world_bounds, p_base_idx + vs.emitter_offset, vs.reg.capacity, false });
+				}
+			} else {
+				uint32_t max_emitter_cap = 0u;
+				for (uint32_t i = 0; i < valid_slots.size(); ++i) {
+					if (valid_slots[i].reg.world_bounds.size != Vector3()) {
+						max_emitter_cap = MAX(max_emitter_cap, valid_slots[i].reg.capacity);
+					}
+				}
+				for (uint32_t rank = 0; rank < max_emitter_cap; ++rank) {
+					for (uint32_t i = 0; i < valid_slots.size(); ++i) {
+						const ValidHarvestSlot &vs = valid_slots[i];
+						if (rank < vs.reg.capacity && vs.reg.world_bounds.size != Vector3()) {
+							r_out.push_back({ vs.reg.world_bounds, p_base_idx + vs.emitter_offset + rank, 1u, false });
+						}
+					}
 				}
 			}
 		} else {
@@ -2105,7 +2156,7 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 				}
 			}
 			if (has_bounds) {
-				r_out.push_back({ union_world_bounds, p_base_idx, p_reserved });
+				r_out.push_back({ union_world_bounds, p_base_idx, p_reserved, true });
 			}
 		}
 	};
