@@ -222,15 +222,18 @@ TEST_CASE("[ExternalOutputGuard] source accessor and reserved header fields reje
 	}
 	for (int index = 0; index < 4; index++) {
 		malformed = proof;
-		malformed.options[index] = index <= 1 ? 2 : 1;
+		malformed.options[index] = (index == 2) ? 1 : 2;
 		rejects_unchanged(request, bindings, malformed);
 	}
 	for (uint32_t space : { 1u, 2u }) {
-		auto supported = proof;
-		supported.source_accessor[3] = space;
-		supported.options[0] = 1;
-		Guard::LayoutPlan plan;
-		CHECK(Guard::plan_layout(request, bindings, supported, UINT32_MAX, plan) == OK);
+		for (uint32_t soft_cull : { 0u, 1u }) {
+			auto supported = proof;
+			supported.source_accessor[3] = space;
+			supported.options[0] = 1;
+			supported.options[3] = soft_cull;
+			Guard::LayoutPlan plan;
+			CHECK(Guard::plan_layout(request, bindings, supported, UINT32_MAX, plan) == OK);
+		}
 	}
 }
 

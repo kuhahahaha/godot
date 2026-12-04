@@ -34,6 +34,7 @@
 #include "core/extension/gdextension_production_request.h"
 #include "servers/rendering/renderer_rd/effects/particles_external_guard.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
+#include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_config.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
@@ -2690,6 +2691,44 @@ TEST_CASE("[ExternalOutput][Block23][BUG-227] Forward Mobile external pipeline k
 
 TEST_CASE("[ExternalOutput][Block23][BUG-241B] plan_instance192 with motion disabled allocates 0 bytes for PREVIOUS_RECORDS and preserves sources[1] = sources[0] aliasing") {
 	RendererRD::ExternalLinkedOwnerTest::bug241b_plan_instance192_and_transforms_sources_no_motion();
+}
+
+TEST_CASE("[ExternalOutput][RouteA][A3] plan_order_preserving_alpha_runs preserves sorted order and bounds half-res passes") {
+	using Mobile = RendererSceneRenderImplementation::RenderForwardMobile;
+	// Case 1: Rear full-res shield (0), foreground half-res smoke (1, 1), front full-res spark (0).
+	// Must produce 3 contiguous runs [0..1) full, [1..3) half, [3..4) full — ZERO reordering!
+	const uint8_t flags1[4] = { 0u, 1u, 1u, 0u };
+	LocalVector<Mobile::AlphaDrawRun> runs;
+	Mobile::plan_order_preserving_alpha_runs(flags1, 4u, 3u, runs);
+	REQUIRE(runs.size() == 3u);
+	CHECK(runs[0].start == 0u);
+	CHECK(runs[0].count == 1u);
+	CHECK_FALSE(runs[0].use_half_res);
+	CHECK(runs[1].start == 1u);
+	CHECK(runs[1].count == 2u);
+	CHECK(runs[1].use_half_res);
+	CHECK(runs[2].start == 3u);
+	CHECK(runs[2].count == 1u);
+	CHECK_FALSE(runs[2].use_half_res);
+
+	// Case 2: 4 alternating half-res runs with cap = 2 -> demote the two smallest half runs and coalesce!
+	const uint8_t flags2[11] = { 1u, 1u, 1u, 0u, 1u, 0u, 1u, 1u, 0u, 1u, 0u };
+	// Initial runs: H(0,3), F(3,1), H(4,1), F(5,1), H(6,2), F(8,1), H(9,1), F(10,1)
+	// Demoting smallest (H(4,1) and H(9,1)) -> H(0,3), F(3,3), H(6,2), F(8,3)
+	Mobile::plan_order_preserving_alpha_runs(flags2, 11u, 2u, runs);
+	REQUIRE(runs.size() == 4u);
+	CHECK(runs[0].start == 0u);
+	CHECK(runs[0].count == 3u);
+	CHECK(runs[0].use_half_res);
+	CHECK(runs[1].start == 3u);
+	CHECK(runs[1].count == 3u);
+	CHECK_FALSE(runs[1].use_half_res);
+	CHECK(runs[2].start == 6u);
+	CHECK(runs[2].count == 2u);
+	CHECK(runs[2].use_half_res);
+	CHECK(runs[3].start == 8u);
+	CHECK(runs[3].count == 3u);
+	CHECK_FALSE(runs[3].use_half_res);
 }
 
 } // namespace TestExternalOutputBlock23

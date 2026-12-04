@@ -819,6 +819,7 @@ Error ParticlesStorage::_production_output_service(GDExtensionDeviceExit::Produc
 	if (owner.device && owner.device == RenderingDevice::get_singleton() && owner.device->native_immutable_is_render_thread()) {
 		owner.device->production_output_fast_refresh.remove_owner(&owner, p_slot);
 		slot.release_fast_refresh_resources(owner.device);
+		storage->flush_deferred_fast_refresh_guard_sets(owner.device, &owner, p_slot, false);
 		if (storage->mesh_light_sort_rd) {
 			storage->mesh_light_sort_rd->unregister_external_light_slot(p_particles.get_id(), p_generation, p_slot);
 		}

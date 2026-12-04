@@ -229,7 +229,7 @@ Error ParticlesExternalGuard::plan_layout(const PushConstant &p_request, const B
 	const uint32_t mesh_variant_count = p_proof.options[2];
 	if (p_proof.options[0] > 1 || p_proof.options[1] > 1 || (p_request.capacity == 0 && p_proof.options[1] != 0) ||
 			(mesh_variant_count != 0 && (mesh_variant_count < 2 || mesh_variant_count > MAX_MESH_VARIANTS || p_request.surface_count < mesh_variant_count)) ||
-			p_proof.options[3] != 0) {
+			(p_proof.options[3] & ~1u) != 0) {
 		return ERR_INVALID_PARAMETER;
 	}
 	const uint64_t records_bytes = uint64_t(p_request.capacity) * 192;

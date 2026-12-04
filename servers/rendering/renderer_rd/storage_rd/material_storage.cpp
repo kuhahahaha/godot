@@ -985,7 +985,11 @@ void MaterialStorage::MaterialData::update_textures(const HashMap<StringName, Va
 				RID rd_texture;
 
 				if (tex) {
-					rd_texture = (srgb && tex->rd_texture_srgb.is_valid()) ? tex->rd_texture_srgb : tex->rd_texture;
+					if (srgb && tex->rd_texture_srgb.is_valid() && RD::get_singleton()->texture_is_valid(tex->rd_texture_srgb)) {
+						rd_texture = tex->rd_texture_srgb;
+					} else if (tex->rd_texture.is_valid() && RD::get_singleton()->texture_is_valid(tex->rd_texture)) {
+						rd_texture = tex->rd_texture;
+					}
 #ifdef TOOLS_ENABLED
 					if (tex->detect_3d_callback && p_3d_material) {
 						tex->detect_3d_callback(tex->detect_3d_callback_ud);
@@ -1007,7 +1011,7 @@ void MaterialStorage::MaterialData::update_textures(const HashMap<StringName, Va
 						render_target_cache.push_back(tex->render_target);
 					}
 				}
-				if (rd_texture.is_null()) {
+				if (rd_texture.is_null() || !RD::get_singleton()->texture_is_valid(rd_texture)) {
 					if (rd_default.is_null()) {
 						rd_default = get_default_texture_id(p_texture_uniforms[i].type, p_texture_uniforms[i].hint);
 					}

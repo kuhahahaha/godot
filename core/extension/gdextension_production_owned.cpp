@@ -1519,7 +1519,8 @@ Error Registry::production_create_execute_locked(ProductionRequest &request, Ren
 							break;
 						}
 						const Ref<RendererRD::ParticlesCollisionSceneRD::DepthSnapshotGeneration> gen = acquired_leases[d]->get_generation();
-						if (gen.is_null() || gen->meta_buffer.is_null() || gen->depth_texture.is_null()) {
+						if (gen.is_null() || gen->meta_buffer.is_null() || gen->depth_texture.is_null() ||
+								!rd.texture_is_valid(gen->depth_texture)) {
 							acq_err = ERR_CANT_CREATE;
 							break;
 						}

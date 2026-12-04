@@ -1556,10 +1556,33 @@ Error ParticlesMeshLightSortRD::_ensure_light_gpu_bridge(RenderingDevice *p_rd) 
 	return OK;
 }
 
+void ParticlesMeshLightSortRD::_flush_evicted_light_uniform_sets(RenderingDevice *p_rd, bool p_force) {
+	if (!p_rd || pending_evicted_light_uniform_sets.is_empty()) {
+		return;
+	}
+	uint32_t write_idx = 0;
+	for (uint32_t i = 0; i < pending_evicted_light_uniform_sets.size(); ++i) {
+		const EvictedLightUniformSet &entry = pending_evicted_light_uniform_sets[i];
+		const bool mature = p_force || (light_uniform_set_epoch > entry.retire_epoch + 1u);
+		if (mature) {
+			if (entry.uniform_set.is_valid() && p_rd->uniform_set_is_valid(entry.uniform_set)) {
+				p_rd->free_rid(entry.uniform_set);
+			}
+		} else {
+			if (write_idx != i) {
+				pending_evicted_light_uniform_sets[write_idx] = entry;
+			}
+			++write_idx;
+		}
+	}
+	pending_evicted_light_uniform_sets.resize(write_idx);
+}
+
 void ParticlesMeshLightSortRD::_release_light_gpu_bridge(RenderingDevice *p_rd) {
 	if (!p_rd || light_gpu_bridge_rd != p_rd) {
 		return;
 	}
+	_flush_evicted_light_uniform_sets(p_rd, true);
 	for (uint32_t i = 0; i < UNIFORM_SET_CACHE_CAPACITY; ++i) {
 		if (light_uniform_set_cache[i].uniform_set.is_valid() && p_rd->uniform_set_is_valid(light_uniform_set_cache[i].uniform_set)) {
 			p_rd->free_rid(light_uniform_set_cache[i].uniform_set);
@@ -1601,7 +1624,7 @@ RID ParticlesMeshLightSortRD::_acquire_cached_uniform_set(RenderingDevice *p_rd,
 	}
 	++light_uniform_set_tick;
 	uint32_t free_idx = UINT32_MAX;
-	uint32_t oldest_idx = 0;
+	uint32_t oldest_idx = UINT32_MAX;
 	uint64_t oldest_tick = UINT64_MAX;
 	for (uint32_t i = 0; i < UNIFORM_SET_CACHE_CAPACITY; ++i) {
 		CachedLightUniformSet &entry = light_uniform_set_cache[i];
@@ -1622,7 +1645,8 @@ RID ParticlesMeshLightSortRD::_acquire_cached_uniform_set(RenderingDevice *p_rd,
 			entry.last_used_tick = light_uniform_set_tick;
 			return entry.uniform_set;
 		}
-		if (entry.last_used_tick < oldest_tick) {
+		// Never evict an entry pinned during the current dispatch/frame (S-08 UAF fix).
+		if (entry.last_used_tick < light_uniform_set_pin_tick && entry.last_used_tick < oldest_tick) {
 			oldest_tick = entry.last_used_tick;
 			oldest_idx = i;
 		}
@@ -1638,8 +1662,13 @@ RID ParticlesMeshLightSortRD::_acquire_cached_uniform_set(RenderingDevice *p_rd,
 		return RID();
 	}
 	const uint32_t slot = (free_idx != UINT32_MAX) ? free_idx : oldest_idx;
+	if (slot == UINT32_MAX) {
+		// All cache entries are pinned in the current dispatch; defer freeing `created` safely.
+		pending_evicted_light_uniform_sets.push_back(EvictedLightUniformSet{ created, light_uniform_set_epoch });
+		return created;
+	}
 	if (light_uniform_set_cache[slot].uniform_set.is_valid() && p_rd->uniform_set_is_valid(light_uniform_set_cache[slot].uniform_set)) {
-		p_rd->free_rid(light_uniform_set_cache[slot].uniform_set);
+		pending_evicted_light_uniform_sets.push_back(EvictedLightUniformSet{ light_uniform_set_cache[slot].uniform_set, light_uniform_set_epoch });
 	}
 	light_uniform_set_cache[slot].shader = p_shader;
 	for (uint32_t i = 0; i < MAX_CACHED_UNIFORM_RIDS; ++i) {
@@ -1877,6 +1906,9 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	if (_ensure_light_gpu_bridge(p_rd) != OK) {
 		return result;
 	}
+	++light_uniform_set_epoch;
+	_flush_evicted_light_uniform_sets(p_rd, false);
+	light_uniform_set_pin_tick = light_uniform_set_tick + 1u;
 
 	// Pre-resolve uniform sets before opening the single compute encoder (BUG-195D-2).
 	struct ValidHarvestSlot {

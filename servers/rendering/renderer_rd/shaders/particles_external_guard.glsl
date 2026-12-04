@@ -49,7 +49,7 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 #ifndef MODE_EMPTY
-layout(set = 0, binding = 0, std430) restrict readonly buffer CurrentRecords {
+layout(set = 0, binding = 0, std430) restrict buffer CurrentRecords {
 	uint words[];
 }
 current_records;
@@ -470,11 +470,12 @@ void initialize_guard() {
 		initial_fault |= META_FAULT;
 	}
 #endif
+	const uint SOFT_BOUNDS_CULL_FLAG = 1u;
 	bool multi_mesh_invalid = mesh_variant_count != 0u &&
 			(mesh_variant_count < 2u || mesh_variant_count > MAX_MESH_VARIANTS ||
 					params.surface_count < mesh_variant_count || uint(scratch.words.length()) < 32u);
 	if (proof.source_accessor.y != 0u || proof.source_accessor.z != 0u || proof.source_accessor.w < 1u || proof.source_accessor.w > 2u ||
-			proof.options.x > 1u || proof.options.y > 1u || multi_mesh_invalid || proof.options.w != 0u ||
+			proof.options.x > 1u || proof.options.y > 1u || multi_mesh_invalid || (proof.options.w & ~SOFT_BOUNDS_CULL_FLAG) != 0u ||
 			!bounds_shape(proof.current_decl_min, proof.current_decl_max, true) ||
 			(proof.options.x != 0u && !bounds_shape(proof.previous_decl_min, proof.previous_decl_max, true)) || !bounds_shape(proof.cull_min, proof.cull_max, true)) {
 		initial_fault |= META_FAULT;
@@ -585,6 +586,31 @@ void main() {
 			first_failure = min(first_failure, previous_failure);
 		}
 #endif
+	}
+	const uint SOFT_BOUNDS_CULL_FLAG = 1u;
+	if ((proof.options.w & SOFT_BOUNDS_CULL_FLAG) != 0u && bits == BOUNDS_FAULT) {
+		// S-01/S-02: Soft-cull ONLY this outlier particle in-place (zero 3x3 basis + safe cull
+		// center origin + clear motion history flag) instead of zeroing the entire emitter.
+		// Record soft-rejected count in scratch.words[13] for diagnostics.
+		uint base = ordinal * RECORD_WORDS;
+		float safe_x = 0.5 * (proof.cull_min.x + proof.cull_max.x);
+		float safe_y = 0.5 * (proof.cull_min.y + proof.cull_max.y);
+		float safe_z = 0.5 * (proof.cull_min.z + proof.cull_max.z);
+		current_records.words[base + 0u] = 0u;
+		current_records.words[base + 1u] = 0u;
+		current_records.words[base + 2u] = 0u;
+		current_records.words[base + 3u] = floatBitsToUint(safe_x);
+		current_records.words[base + 4u] = 0u;
+		current_records.words[base + 5u] = 0u;
+		current_records.words[base + 6u] = 0u;
+		current_records.words[base + 7u] = floatBitsToUint(safe_y);
+		current_records.words[base + 8u] = 0u;
+		current_records.words[base + 9u] = 0u;
+		current_records.words[base + 10u] = 0u;
+		current_records.words[base + 11u] = floatBitsToUint(safe_z);
+		current_records.words[base + 46u] = flags & ~2u;
+		atomicAdd(scratch.words[13], 1u);
+		bits = 0u;
 	}
 	if (bits != 0u) {
 		fault(bits, first_failure);

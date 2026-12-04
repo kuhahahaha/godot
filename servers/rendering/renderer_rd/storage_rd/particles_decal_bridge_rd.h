@@ -145,7 +145,7 @@ public:
 private:
 	static constexpr uint32_t DECAL_DATA_WORD_STRIDE = 60u; // sizeof(TextureStorage::DecalData) == 240B
 	static constexpr uint32_t CLUSTER_ELEMENT_WORD_STRIDE = 20u; // sizeof(ClusterBuilderRD::RenderElementData) == 80B
-	static constexpr uint32_t UNIFORM_SET_CACHE_CAPACITY = 64u;
+	static constexpr uint32_t UNIFORM_SET_CACHE_CAPACITY = 320u;
 
 	struct ExternalOwnerDecalState {
 		ExternalDecalSlotRegistration pending_slot;
@@ -184,13 +184,21 @@ private:
 	RID decal_cluster_elements_buffer;
 	RID decal_emit_params_ubo;
 	RID decal_emitter_atlas_rects_buffer;
+	struct EvictedDecalUniformSet {
+		RID uniform_set;
+		uint64_t retire_epoch = 0;
+	};
 	CachedDecalUniformSet decal_uniform_set_cache[UNIFORM_SET_CACHE_CAPACITY];
 	uint64_t decal_uniform_set_tick = 0;
+	uint64_t decal_uniform_set_pin_tick = 0;
+	uint64_t decal_uniform_set_epoch = 0;
+	LocalVector<EvictedDecalUniformSet> pending_evicted_decal_uniform_sets;
 	uint32_t last_dispatch_barrier_count = 0;
 	ClusterFrameContext active_cluster_context;
 
 	Error _ensure_decal_gpu_bridge(RenderingDevice *p_rd);
 	void _release_decal_gpu_bridge(RenderingDevice *p_rd);
+	void _flush_evicted_decal_uniform_sets(RenderingDevice *p_rd, bool p_force = false);
 	RID _acquire_cached_uniform_set(RenderingDevice *p_rd, RID p_shader, const RD::Uniform *p_uniforms, uint32_t p_count);
 
 public:

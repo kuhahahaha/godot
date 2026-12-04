@@ -348,7 +348,7 @@ private:
 	static constexpr uint32_t LIGHT_DATA_WORD_STRIDE = 56u; // sizeof(LightStorage::LightData) == 224B
 	static constexpr uint32_t CLUSTER_ELEMENT_WORD_STRIDE = 20u; // sizeof(ClusterBuilderRD::RenderElementData) == 80B
 	static constexpr uint32_t MAX_CACHED_UNIFORM_RIDS = 6u;
-	static constexpr uint32_t UNIFORM_SET_CACHE_CAPACITY = 64u;
+	static constexpr uint32_t UNIFORM_SET_CACHE_CAPACITY = 320u;
 
 	struct SortKey {
 		float view_depth = 0.0f;
@@ -402,9 +402,17 @@ private:
 	RID light_spot_cluster_elements_buffer;
 	RID light_dummy_light_buffer;
 	RID light_emit_params_ubo;
+	struct EvictedLightUniformSet {
+		RID uniform_set;
+		uint64_t retire_epoch = 0;
+	};
 	CachedLightUniformSet light_uniform_set_cache[UNIFORM_SET_CACHE_CAPACITY];
 	uint64_t light_uniform_set_tick = 0;
+	uint64_t light_uniform_set_pin_tick = 0;
+	uint64_t light_uniform_set_epoch = 0;
+	LocalVector<EvictedLightUniformSet> pending_evicted_light_uniform_sets;
 	uint32_t last_dispatch_barrier_count = 0;
+	void _flush_evicted_light_uniform_sets(RenderingDevice *p_rd, bool p_force = false);
 	ClusterFrameContext active_cluster_context;
 	ParticlesTranslucentSeedUnlitShaderRD *translucent_shader = nullptr;
 	RID translucent_shader_version;

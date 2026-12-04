@@ -238,6 +238,7 @@ ParticlesStorage::~ParticlesStorage() {
 		return;
 	}
 #endif
+	flush_deferred_fast_refresh_guard_sets(RD::get_singleton(), nullptr, UINT32_MAX, true);
 	for (int i = 0; i <= ParticlesShader::MAX_USERDATAS; i++) {
 		for (int j = 0; j < ParticlesShader::COPY_MODE_MAX; j++) {
 			particles_shader.copy_pipelines[i][j].free();
@@ -1670,7 +1671,7 @@ bool ParticlesStorage::_particles_process(Particles *p_particles, double p_delta
 				RD::Uniform u;
 				u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 				u.binding = 1;
-				if (collision_heightmap_texture.is_valid()) {
+				if (collision_heightmap_texture.is_valid() && RD::get_singleton()->texture_is_valid(collision_heightmap_texture)) {
 					u.append_id(collision_heightmap_texture);
 				} else {
 					u.append_id(texture_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK));
@@ -2238,6 +2239,9 @@ void ParticlesStorage::_particles_update_buffers(Particles *particles) {
 	}
 }
 void ParticlesStorage::update_particles() {
+	if (RenderingDevice *rd = RD::get_singleton()) {
+		flush_deferred_fast_refresh_guard_sets(rd, nullptr, UINT32_MAX, false);
+	}
 	if (!particle_update_list.first()) {
 		return;
 	}

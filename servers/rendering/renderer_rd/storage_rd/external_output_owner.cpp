@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/external_output_packet.h"
 #include "servers/rendering/renderer_rd/storage_rd/external_output_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_ribbon_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_scene_cull.h"
 
@@ -174,6 +175,11 @@ void ExternalOutputOwner::withdraw() {
 		} else {
 			slots[i].fast_refresh_active = false;
 			slots[i].clear_cached_transforms_sets();
+		}
+	}
+	if (rd) {
+		if (ParticlesStorage *storage = ParticlesStorage::get_singleton()) {
+			storage->flush_deferred_fast_refresh_guard_sets(rd, this, UINT32_MAX, false);
 		}
 	}
 	if (state == GenerationState::RELEASED || state == GenerationState::FAULTED_RETIRING || state == GenerationState::WITHDRAWING || state == GenerationState::RETIRING) {
@@ -1264,6 +1270,9 @@ Error ExternalOutputOwner::cancel_slot(uint32_t p_slot) {
 	}
 	if (rd) {
 		cell.release_fast_refresh_resources(rd);
+		if (ParticlesStorage *storage = ParticlesStorage::get_singleton()) {
+			storage->flush_deferred_fast_refresh_guard_sets(rd, this, p_slot, false);
+		}
 	} else {
 		cell.fast_refresh_active = false;
 		cell.clear_cached_transforms_sets();

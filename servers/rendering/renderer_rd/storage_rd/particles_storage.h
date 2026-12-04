@@ -593,7 +593,18 @@ private:
 
 	mutable RID_Owner<ParticlesCollisionInstance> particles_collision_instance_owner;
 
+	struct DeferredFastRefreshGuardSet {
+		RenderingDevice *rd = nullptr;
+		const ExternalOutputOwner *owner = nullptr;
+		uint32_t slot_index = UINT32_MAX;
+		RID uniform_set;
+		uint64_t retire_frame = 0;
+	};
+	LocalVector<DeferredFastRefreshGuardSet> deferred_fast_refresh_guard_sets;
+
 public:
+	void defer_fast_refresh_guard_set(RenderingDevice *p_rd, const ExternalOutputOwner *p_owner, uint32_t p_slot_index, RID p_set);
+	void flush_deferred_fast_refresh_guard_sets(RenderingDevice *p_rd = nullptr, const ExternalOutputOwner *p_owner_filter = nullptr, uint32_t p_slot_filter = UINT32_MAX, bool p_force_all = false);
 	static ParticlesStorage *get_singleton();
 	// True means the original managed path handled this source, not capture success.
 	bool particles_collision_capture_scene_candidate(RendererSceneRenderRD &p_renderer, RID p_instance, const PagedArray<RenderGeometryInstance *> &p_geometry);

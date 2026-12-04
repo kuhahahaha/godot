@@ -1229,26 +1229,16 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		const bool warm_ext_screen_tex = !is_reflection_probe && global_surface_data.screen_texture_used && !external_screen_texture_warmed;
 		const bool warm_ext_depth_tex = !is_reflection_probe && global_surface_data.depth_texture_used && !external_depth_texture_warmed;
 
-		// Horizon 2 [B-091]: Check if any external volumetric particle surface is eligible for
-		// half-resolution transparent offload (signaled via owner->force_alpha <= 0.55f).
-		// Only MIX / PREMULTIPLIED_ALPHA surfaces without screen-texture reads can share the
-		// premultiplied half-res target; BLEND_MODE_ADD / refraction must stay full-res.
-		auto is_half_res_external_surface = [](const GeometryInstanceSurfaceDataCache *el) -> bool {
-			if (!el || el->external_surface_index == UINT32_MAX || !el->owner || el->owner->force_alpha > 0.55f) {
-				return false;
-			}
-			if (!el->shader || el->shader->uses_screen_texture) {
-				return false;
-			}
-			const int bm = el->shader->blend_mode;
-			return bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_MIX ||
-					bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA;
-		};
+		// Horizon 2 [B-091] / Route A [A3]: Check if any external volumetric particle surface is
+		// eligible for half-resolution transparent offload (signaled via owner->force_alpha <= 0.55f).
+		// Gate on empty render_region so half-res depth/composite UV alignment stays exact.
 		bool has_half_res_external_alpha = false;
-		if (!is_reflection_probe && !is_multiview && rb_data.is_valid() && p_render_data->scene_data->view_count == 1) {
+		const bool can_use_half_res_alpha = !is_reflection_probe && !is_multiview && rb_data.is_valid() &&
+				p_render_data->scene_data->view_count == 1 && p_render_data->render_region == Rect2();
+		if (can_use_half_res_alpha) {
 			const uint32_t alpha_count = render_list[RENDER_LIST_ALPHA].elements.size();
 			for (uint32_t ai = 0; ai < alpha_count; ++ai) {
-				if (is_half_res_external_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
+				if (_is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
 					has_half_res_external_alpha = true;
 					break;
 				}
@@ -1708,51 +1698,29 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				RD::get_singleton()->draw_command_begin_label("Render Transparent Pass");
 				RENDER_TIMESTAMP("Render Transparent");
 
-				// Horizon 2 [B-091]: Partition any eligible half-res routed external volumetric particle
-				// surfaces (MIX / PREMULTIPLIED_ALPHA, no screen-texture reads, force_alpha <= 0.55f)
-				// into [0, half_res_count) with zero cost at nominal load (count == 0).
-				// BLEND_MODE_ADD surfaces write non-zero alpha and must stay full-res so premultiplied
-				// compositing never darkens the background scene.
-				uint32_t half_res_count = 0;
+				// Route A [A3]: Preserve exact sorted (render_priority, reverse_depth) order
+				// across RENDER_LIST_ALPHA with ZERO element reordering. Only contiguous eligible
+				// half-res segments offload to the premultiplied half-res target (bounded to
+				// max_half_res_passes = 3; smallest excess runs demote cleanly back to full-res).
 				const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
-				auto is_half_res_alpha_surface = [](const GeometryInstanceSurfaceDataCache *el) -> bool {
-					if (!el || el->external_surface_index == UINT32_MAX || !el->owner || el->owner->force_alpha > 0.55f) {
-						return false;
-					}
-					if (!el->shader || el->shader->uses_screen_texture) {
-						return false;
-					}
-					const int bm = el->shader->blend_mode;
-					return bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_MIX ||
-							bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA;
-				};
-				if (prepare_external_color && !is_reflection_probe && !is_multiview && rb_data.is_valid() && p_render_data->scene_data->view_count == 1) {
+				const bool opaque_render_buffers = p_render_data->render_buffers.is_valid();
+				const bool can_use_half_res = prepare_external_color && !is_reflection_probe && !is_multiview &&
+						rb_data.is_valid() && p_render_data->scene_data->view_count == 1 &&
+						p_render_data->render_region == Rect2();
+
+				uint32_t half_res_count = 0;
+				LocalVector<uint8_t> half_flags;
+				if (can_use_half_res) {
 					for (uint32_t ai = 0; ai < alpha_total; ++ai) {
-						if (is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
+						if (_is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
 							++half_res_count;
 						}
 					}
 					if (half_res_count > 0) {
-						LocalVector<GeometryInstanceSurfaceDataCache *> half_elems;
-						LocalVector<GeometryInstanceSurfaceDataCache *> full_elems;
-						half_elems.reserve(half_res_count);
-						full_elems.reserve(alpha_total - half_res_count);
+						half_flags.resize(alpha_total);
 						for (uint32_t ai = 0; ai < alpha_total; ++ai) {
-							GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ai];
-							if (is_half_res_alpha_surface(el)) {
-								half_elems.push_back(el);
-							} else {
-								full_elems.push_back(el);
-							}
+							half_flags[ai] = _is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai]) ? 1u : 0u;
 						}
-						uint32_t out_idx = 0;
-						for (uint32_t hi = 0; hi < half_elems.size(); ++hi) {
-							render_list[RENDER_LIST_ALPHA].elements[out_idx++] = half_elems[hi];
-						}
-						for (uint32_t fi = 0; fi < full_elems.size(); ++fi) {
-							render_list[RENDER_LIST_ALPHA].elements[out_idx++] = full_elems[fi];
-						}
-						_fill_instance_data(RENDER_LIST_ALPHA);
 					}
 				}
 
@@ -1765,7 +1733,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				}
 				const PassMode alpha_mode = prepare_external_color ? PASS_MODE_COLOR_TRANSPARENT : PASS_MODE_COLOR;
 
-				uint32_t full_res_start = 0;
+				bool executed_order_preserving_runs = false;
 				if (half_res_count > 0) {
 					RID half_color_tex;
 					RID half_depth_fb;
@@ -1774,39 +1742,76 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 					RID src_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
 							? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
 							: rb->get_depth_texture();
-					if (half_fb.is_valid() && half_color_tex.is_valid() && half_depth_fb.is_valid() && src_depth_tex.is_valid()) {
-						RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles");
+					NativePassSelection half_native_pass;
+					const bool half_ready = half_fb.is_valid() && half_color_tex.is_valid() && half_depth_fb.is_valid() && src_depth_tex.is_valid() &&
+							_select_native_pass(alpha_mode, 1, false, RD::get_singleton()->framebuffer_get_format(half_fb), 0, half_native_pass);
+					if (half_ready) {
+						LocalVector<AlphaDrawRun> alpha_runs;
+						constexpr uint32_t kMaxHalfResPasses = 3u;
+						plan_order_preserving_alpha_runs(half_flags.ptr(), alpha_total, kMaxHalfResPasses, alpha_runs);
+
 						copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
-						_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, false);
+						_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, opaque_render_buffers);
 						RID half_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
+						// Restore full-res environment UBO slice (MultiUmaBuffer gives half_rp_uniform_set its own slice).
+						_setup_environment(p_render_data, false, screen_size, screen_size, p_default_bg_color, opaque_render_buffers);
+						rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 
-						const RD::FramebufferFormatID half_fb_format = RD::get_singleton()->framebuffer_get_format(half_fb);
-						RenderListParameters half_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), half_res_count, reverse_cull, alpha_mode, half_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, true);
-						if (_select_native_pass(half_params.pass_mode, half_params.view_count, half_params.defer_opaque_fog, half_fb_format, 0, half_params.native_pass)) {
-							half_params.external_prepared_render_data = p_render_data;
-							_prepare_external_color(half_params);
+						bool half_depth_dirty = false;
+						const uint32_t alpha_subpass = prepare_external_color ? 0 : RD::get_singleton()->draw_list_get_current_pass();
+						for (uint32_t ri = 0; ri < alpha_runs.size(); ++ri) {
+							const AlphaDrawRun &run = alpha_runs[ri];
+							if (run.count == 0) {
+								continue;
+							}
+							if (run.use_half_res) {
+								RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles Run");
+								if (half_depth_dirty && !use_msaa) {
+									RID cur_depth_tex = rb->get_depth_texture();
+									if (cur_depth_tex.is_valid()) {
+										copy_effects->copy_depth_to_fb(cur_depth_tex, half_depth_fb);
+									}
+									half_depth_dirty = false;
+								}
+								RenderListParameters half_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, half_rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, run.start, true);
+								half_params.native_pass = half_native_pass;
+								half_params.external_prepared_render_data = p_render_data;
+								_prepare_external_color(half_params);
 
-							Vector<Color> clear_transparent;
-							clear_transparent.push_back(Color(0.0f, 0.0f, 0.0f, 0.0f));
-							draw_list = RD::get_singleton()->draw_list_begin(half_fb, RD::DRAW_CLEAR_COLOR_0, clear_transparent, 1.0f, 0, Rect2(), breadcrumb);
-							_render_list(draw_list, &half_params, 0, half_params.element_count);
-							RD::get_singleton()->draw_list_end();
+								Vector<Color> clear_transparent;
+								clear_transparent.push_back(Color(0.0f, 0.0f, 0.0f, 0.0f));
+								draw_list = RD::get_singleton()->draw_list_begin(half_fb, RD::DRAW_CLEAR_COLOR_0, clear_transparent, 1.0f, 0, Rect2(), breadcrumb);
+								_render_list(draw_list, &half_params, 0, half_params.element_count);
+								RD::get_singleton()->draw_list_end();
 
-							_setup_environment(p_render_data, false, screen_size, screen_size, p_default_bg_color, false);
-							rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
-							copy_effects->composite_premul_to_fb(half_color_tex, framebuffer, p_render_data->render_region);
-							full_res_start = half_res_count;
-						} else {
-							_setup_environment(p_render_data, false, screen_size, screen_size, p_default_bg_color, false);
-							rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
+								copy_effects->composite_premul_to_fb(half_color_tex, framebuffer, p_render_data->render_region);
+								RD::get_singleton()->draw_command_end_label();
+							} else {
+								RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + run.start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + run.start, run.count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, run.start, !is_reflection_probe);
+								ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, alpha_subpass, render_list_params.native_pass), "Invalid native pass selection");
+								if (prepare_external_color) {
+									render_list_params.external_prepared_render_data = p_render_data;
+									_prepare_external_color(render_list_params);
+								}
+								draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
+								_render_list(draw_list, &render_list_params, 0, render_list_params.element_count);
+								RD::get_singleton()->draw_list_end();
+
+								for (uint32_t ei = run.start; ei < run.start + run.count; ++ei) {
+									const GeometryInstanceSurfaceDataCache *el = render_list[RENDER_LIST_ALPHA].elements[ei];
+									if (el && el->shader && el->shader->depth_draw == SceneShaderForwardMobile::ShaderData::DEPTH_DRAW_ALWAYS) {
+										half_depth_dirty = true;
+										break;
+									}
+								}
+							}
 						}
-						RD::get_singleton()->draw_command_end_label();
+						executed_order_preserving_runs = true;
 					}
 				}
 
-				if (full_res_start < alpha_total) {
-					const uint32_t rem_count = alpha_total - full_res_start;
-					RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr() + full_res_start, render_list[RENDER_LIST_ALPHA].element_info.ptr() + full_res_start, rem_count, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, full_res_start, !is_reflection_probe);
+				if (!executed_order_preserving_runs) {
+					RenderListParameters render_list_params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), alpha_total, reverse_cull, alpha_mode, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, !is_reflection_probe);
 					// The exact prepared key starts at subpass zero of this new list.
 					const uint32_t alpha_subpass = prepare_external_color ? 0 : RD::get_singleton()->draw_list_get_current_pass();
 					ERR_FAIL_COND_MSG(!_select_native_pass(render_list_params.pass_mode, render_list_params.view_count, render_list_params.defer_opaque_fog, fb_format, alpha_subpass, render_list_params.native_pass), "Invalid native pass selection");
@@ -5663,4 +5668,75 @@ RendererRD::ParticlesMeshLightSortRD *RenderForwardMobile::get_particles_mesh_li
 RendererRD::ParticlesCollisionSceneRD *RenderForwardMobile::get_particles_collision_scene_rd() const {
 	RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
 	return ps ? ps->get_collision_scene_rd() : nullptr;
+}
+
+bool RenderForwardMobile::_is_half_res_alpha_surface(const GeometryInstanceSurfaceDataCache *p_el) {
+	if (!p_el || p_el->external_surface_index == UINT32_MAX || !p_el->owner || p_el->owner->force_alpha > 0.55f) {
+		return false;
+	}
+	if (!p_el->shader || p_el->shader->uses_screen_texture) {
+		return false;
+	}
+	const int bm = p_el->shader->blend_mode;
+	return bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_MIX ||
+			bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA;
+}
+
+void RenderForwardMobile::plan_order_preserving_alpha_runs(const uint8_t *p_half_flags, uint32_t p_count, uint32_t p_max_half_res_passes, LocalVector<AlphaDrawRun> &r_runs) {
+	r_runs.clear();
+	if (!p_half_flags || p_count == 0) {
+		return;
+	}
+
+	// Step 1: Coalesce contiguous runs strictly preserving the sorted element order.
+	for (uint32_t i = 0; i < p_count; ++i) {
+		const bool want_half = (p_max_half_res_passes > 0u) && (p_half_flags[i] != 0u);
+		if (!r_runs.is_empty() && r_runs[r_runs.size() - 1].use_half_res == want_half) {
+			r_runs[r_runs.size() - 1].count += 1u;
+		} else {
+			AlphaDrawRun run;
+			run.start = i;
+			run.count = 1u;
+			run.use_half_res = want_half;
+			r_runs.push_back(run);
+		}
+	}
+
+	// Step 2: Enforce bounded half-res pass count by demoting the smallest half-res runs to
+	// full-res and coalescing adjacent full-res runs (zero element reordering).
+	auto count_half_runs = [&]() -> uint32_t {
+		uint32_t c = 0u;
+		for (uint32_t r = 0; r < r_runs.size(); ++r) {
+			if (r_runs[r].use_half_res) {
+				++c;
+			}
+		}
+		return c;
+	};
+
+	while (count_half_runs() > p_max_half_res_passes) {
+		uint32_t victim = UINT32_MAX;
+		for (uint32_t r = 0; r < r_runs.size(); ++r) {
+			if (!r_runs[r].use_half_res) {
+				continue;
+			}
+			if (victim == UINT32_MAX || r_runs[r].count < r_runs[victim].count) {
+				victim = r;
+			}
+		}
+		if (victim == UINT32_MAX) {
+			break;
+		}
+		r_runs[victim].use_half_res = false;
+
+		uint32_t write = 0u;
+		for (uint32_t r = 0; r < r_runs.size(); ++r) {
+			if (write > 0u && r_runs[write - 1u].use_half_res == r_runs[r].use_half_res) {
+				r_runs[write - 1u].count += r_runs[r].count;
+			} else {
+				r_runs[write++] = r_runs[r];
+			}
+		}
+		r_runs.resize(write);
+	}
 }

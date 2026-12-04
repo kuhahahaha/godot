@@ -575,6 +575,7 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix(GDExtensionProducti
 	proof.source_accessor[0] = p_source_words[0];
 	proof.source_accessor[3] = p_source_space;
 	proof.options[1] = slot.storage->resources[ExternalOutputStorage::INSTANCE_AUX_PARAMS].bytes != 0 ? 1u : 0u;
+	proof.options[3] = 1u; // S-01/S-02: Soft-cull individual spatial outlier particles instead of zeroing emitter.
 	error = Guard::configure_multi_mesh_proof(proof, owner.generation_mesh_count);
 	if (error != OK) {
 		return error;
@@ -788,6 +789,7 @@ Error ParticlesStorage::_external_guard_prepare_owned_prefix_indexed144(GDExtens
 	proof.source_accessor[0] = p_source_words[0];
 	proof.source_accessor[3] = p_source_space;
 	proof.options[0] = owner.config.motion == ExternalOutputConfig::REQUIRED ? 1u : 0u;
+	proof.options[3] = 1u; // S-01/S-02: Soft-cull individual spatial outlier ribbon segments instead of zeroing ribbon.
 
 	auto role_for_binding = [](uint32_t p_binding) -> uint32_t {
 		switch (p_binding) {
@@ -2335,6 +2337,45 @@ bool fast_refresh_validate_begin_v2(const GDExtensionFastRefreshBeginInputV2 &p_
 
 } // namespace
 
+void ParticlesStorage::defer_fast_refresh_guard_set(RenderingDevice *p_rd, const ExternalOutputOwner *p_owner, uint32_t p_slot_index, RID p_set) {
+	if (!p_rd || p_set.is_null()) {
+		return;
+	}
+	DeferredFastRefreshGuardSet entry;
+	entry.rd = p_rd;
+	entry.owner = p_owner;
+	entry.slot_index = p_slot_index;
+	entry.uniform_set = p_set;
+	entry.retire_frame = RSG::rasterizer ? RSG::rasterizer->get_frame_number() : 0u;
+	deferred_fast_refresh_guard_sets.push_back(entry);
+}
+
+void ParticlesStorage::flush_deferred_fast_refresh_guard_sets(RenderingDevice *p_rd, const ExternalOutputOwner *p_owner_filter, uint32_t p_slot_filter, bool p_force_all) {
+	if (deferred_fast_refresh_guard_sets.is_empty()) {
+		return;
+	}
+	const uint64_t current_frame = RSG::rasterizer ? RSG::rasterizer->get_frame_number() : UINT64_MAX;
+	uint32_t write_idx = 0;
+	for (uint32_t i = 0; i < deferred_fast_refresh_guard_sets.size(); ++i) {
+		const DeferredFastRefreshGuardSet &entry = deferred_fast_refresh_guard_sets[i];
+		const bool rd_match = (!p_rd || entry.rd == p_rd);
+		const bool owner_match = (p_owner_filter != nullptr && entry.owner == p_owner_filter &&
+				(p_slot_filter == UINT32_MAX || entry.slot_index == p_slot_filter));
+		const bool frame_mature = (p_owner_filter == nullptr) && (current_frame > entry.retire_frame);
+		if (rd_match && (p_force_all || owner_match || frame_mature)) {
+			if (entry.rd && entry.uniform_set.is_valid() && entry.rd->uniform_set_is_valid(entry.uniform_set)) {
+				entry.rd->free_rid(entry.uniform_set);
+			}
+		} else {
+			if (write_idx != i) {
+				deferred_fast_refresh_guard_sets[write_idx] = entry;
+			}
+			++write_idx;
+		}
+	}
+	deferred_fast_refresh_guard_sets.resize(write_idx);
+}
+
 uint32_t ParticlesStorage::particles_external_select_fast_refresh_slot(const ExternalOutputOwner &p_owner, const FastRefreshViewFilter &p_filter) {
 	if (p_owner.config.max_inflight == 0 || p_owner.config.max_views == 0) {
 		return UINT32_MAX;
@@ -2486,18 +2527,20 @@ Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 		p_rd->production_output_fast_refresh.set_single(scope_entry);
 	}
 
-	if (p_has_host_affine) {
-		slot.current_host = fast_refresh_decode_transform(p_current_host_affine);
-		slot.previous_host = fast_refresh_decode_transform(p_previous_host_affine);
-		// Refresh committed scene cull bounds for ALL profiles (including PARTICLE_LIGHT_64,
-		// which has no GEOMETRY_PROOF buffer) so moving light emitters keep fresh world_bounds.
-		bool cull_updated = false;
-		if (slot.scene_cull_bound) {
-			if (auto *scene = static_cast<RendererSceneCull *>(RSG::scene)) {
-				RendererSceneCull::NativeParticleSceneFacts actual;
-				if (scene->instance_get_committed_particle_scene_facts(slot.scene_cull_instance, slot.scene_cull_particles, actual) == OK &&
-						actual.scenario == slot.scene_cull_scenario &&
-						actual.world_aabb.is_finite() && actual.world_aabb.get_end().is_finite() && actual.world_aabb.has_volume()) {
+	flush_deferred_fast_refresh_guard_sets(p_rd, nullptr, UINT32_MAX, false);
+
+	// Refresh committed scene cull bounds for ALL profiles (even when p_has_host_affine == false
+	// for world-space moving emitters whose custom_aabb was recentered, S-01 / Route A A2).
+	bool cull_updated = false;
+	bool cull_world_changed = false;
+	if (slot.scene_cull_bound) {
+		if (auto *scene = static_cast<RendererSceneCull *>(RSG::scene)) {
+			RendererSceneCull::NativeParticleSceneFacts actual;
+			if (scene->instance_get_committed_particle_scene_facts(slot.scene_cull_instance, slot.scene_cull_particles, actual) == OK &&
+					actual.scenario == slot.scene_cull_scenario &&
+					actual.world_aabb.is_finite() && actual.world_aabb.get_end().is_finite() && actual.world_aabb.has_volume()) {
+				cull_world_changed = (actual.world_aabb != slot.scene_cull_world);
+				if (p_has_host_affine || actual.version != slot.scene_cull_version || cull_world_changed) {
 					slot.scene_cull_version = actual.version;
 					slot.scene_cull_local = actual.local_aabb;
 					slot.scene_cull_world = actual.world_aabb;
@@ -2505,19 +2548,43 @@ Error ParticlesStorage::_particles_external_prepare_fast_refresh_slot(
 				}
 			}
 		}
+	}
+
+	if (p_has_host_affine) {
+		slot.current_host = fast_refresh_decode_transform(p_current_host_affine);
+		slot.previous_host = fast_refresh_decode_transform(p_previous_host_affine);
+	}
+
+	if (p_has_host_affine || cull_updated) {
 		const RID proof_rid = slot.storage->resources[ExternalOutputStorage::GEOMETRY_PROOF].rid;
 		if (slot.guard_proof_payload != nullptr &&
 				slot.guard_proof_bytes >= sizeof(ParticlesExternalGuard::GeometryProofHeader) &&
 				proof_rid.is_valid()) {
 			ParticlesExternalGuard::GeometryProofHeader header;
 			memcpy(&header, slot.guard_proof_payload, sizeof(header));
-			memcpy(header.current_host_inverse_rows, cur_inv, sizeof(cur_inv));
-			memcpy(header.previous_host_inverse_rows, prev_inv, sizeof(prev_inv));
+			if (p_has_host_affine) {
+				memcpy(header.current_host_inverse_rows, cur_inv, sizeof(cur_inv));
+				memcpy(header.previous_host_inverse_rows, prev_inv, sizeof(prev_inv));
+			}
 			if (cull_updated) {
 				const Vector3 end = slot.scene_cull_world.get_end();
 				for (uint32_t axis = 0; axis < 3; ++axis) {
 					header.cull_min[axis] = float(slot.scene_cull_world.position[axis]);
 					header.cull_max[axis] = float(end[axis]);
+				}
+				// For world-space emitters (source_accessor[3] == 1u), synchronize declaration bounds
+				// with the recentered scene cull world AABB so >128m moving emitters stay valid.
+				if (header.source_accessor[3] == 1u && cull_world_changed) {
+					if (header.options[0] != 0u) {
+						for (uint32_t axis = 0; axis < 3; ++axis) {
+							header.previous_decl_min[axis] = MIN(header.previous_decl_min[axis], header.current_decl_min[axis]);
+							header.previous_decl_max[axis] = MAX(header.previous_decl_max[axis], header.current_decl_max[axis]);
+						}
+					}
+					for (uint32_t axis = 0; axis < 3; ++axis) {
+						header.current_decl_min[axis] = header.cull_min[axis];
+						header.current_decl_max[axis] = header.cull_max[axis];
+					}
 				}
 			}
 			if (memcmp(slot.guard_proof_payload, &header, sizeof(header)) != 0) {
@@ -2857,23 +2924,20 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 				}
 			}
 			if (!cache_hit) {
-				for (uint32_t m = 0; m < ExternalOutputOwner::GUARD_MODE_CAPACITY; ++m) {
-					if (slot.fast_refresh_guard_sets[bank][m].is_valid()) {
-						if (rd->uniform_set_is_valid(slot.fast_refresh_guard_sets[bank][m])) {
-							rd->free_rid(slot.fast_refresh_guard_sets[bank][m]);
-						}
-						slot.fast_refresh_guard_sets[bank][m] = RID();
-					}
-				}
-				slot.fast_refresh_source_count_rid[bank] = 0;
-				for (uint32_t g = 0; g < 4; ++g) {
-					slot.fast_refresh_source_gate_rids[bank][g] = 0;
-				}
+				// S-09: Create replacement uniform sets before retiring old ones, and defer-free
+				// the old sets to avoid same-frame UAF across slab rotation.
+				RID created_sets[ExternalOutputOwner::GUARD_MODE_CAPACITY];
 				const Guard::Mode active_modes[3] = { init_mode, push.capacity ? validate_mode : finalize_mode, finalize_mode };
 				for (uint32_t i = 0; i < mode_count; ++i) {
 					const Guard::Mode mode = active_modes[i];
 					const RID shader = external_guard->get_shader(mode);
 					if (shader.is_null()) {
+						for (uint32_t j = 0; j < i; ++j) {
+							const Guard::Mode prev_mode = active_modes[j];
+							if (created_sets[prev_mode].is_valid()) {
+								rd->free_rid(created_sets[prev_mode]);
+							}
+						}
 						return int32_t(ERR_UNAVAILABLE);
 					}
 					const RID created = rd->uniform_set_create(plan.uniforms, shader, 0);
@@ -2881,14 +2945,19 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 						const Error create_err = rd->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
 						for (uint32_t j = 0; j < i; ++j) {
 							const Guard::Mode prev_mode = active_modes[j];
-							if (slot.fast_refresh_guard_sets[bank][prev_mode].is_valid()) {
-								rd->free_rid(slot.fast_refresh_guard_sets[bank][prev_mode]);
-								slot.fast_refresh_guard_sets[bank][prev_mode] = RID();
+							if (created_sets[prev_mode].is_valid()) {
+								rd->free_rid(created_sets[prev_mode]);
 							}
 						}
 						return int32_t(create_err);
 					}
-					slot.fast_refresh_guard_sets[bank][mode] = created;
+					created_sets[mode] = created;
+				}
+				for (uint32_t m = 0; m < ExternalOutputOwner::GUARD_MODE_CAPACITY; ++m) {
+					if (slot.fast_refresh_guard_sets[bank][m].is_valid()) {
+						defer_fast_refresh_guard_set(rd, &owner, p_input->slot_index, slot.fast_refresh_guard_sets[bank][m]);
+					}
+					slot.fast_refresh_guard_sets[bank][m] = created_sets[m];
 				}
 				slot.fast_refresh_source_count_rid[bank] = p_input->source_count_rid;
 				for (uint32_t g = 0; g < 4; ++g) {
@@ -3081,23 +3150,19 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 				}
 			}
 			if (!cache_hit) {
-				for (uint32_t m = 0; m < ExternalOutputOwner::GUARD_MODE_CAPACITY; ++m) {
-					if (slot.fast_refresh_guard_sets[bank][m].is_valid()) {
-						if (rd->uniform_set_is_valid(slot.fast_refresh_guard_sets[bank][m])) {
-							rd->free_rid(slot.fast_refresh_guard_sets[bank][m]);
-						}
-						slot.fast_refresh_guard_sets[bank][m] = RID();
-					}
-				}
-				slot.fast_refresh_source_count_rid[bank] = 0;
-				for (uint32_t g = 0; g < 4; ++g) {
-					slot.fast_refresh_source_gate_rids[bank][g] = 0;
-				}
+				// S-09: Create replacement uniform sets before retiring old ones, and defer-free old sets.
+				RID created_sets[ExternalOutputOwner::GUARD_MODE_CAPACITY];
 				const Guard::Mode active_modes[3] = { init_mode, push.capacity ? validate_mode : finalize_mode, finalize_mode };
 				for (uint32_t i = 0; i < mode_count; ++i) {
 					const Guard::Mode mode = active_modes[i];
 					const RID shader = external_guard_indexed144->get_shader(mode);
 					if (shader.is_null()) {
+						for (uint32_t j = 0; j < i; ++j) {
+							const Guard::Mode prev_mode = active_modes[j];
+							if (created_sets[prev_mode].is_valid()) {
+								rd->free_rid(created_sets[prev_mode]);
+							}
+						}
 						return int32_t(ERR_UNAVAILABLE);
 					}
 					const RID created = rd->uniform_set_create(plan.uniforms, shader, 0);
@@ -3105,14 +3170,19 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_v1(const GDExtensi
 						const Error create_err = rd->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
 						for (uint32_t j = 0; j < i; ++j) {
 							const Guard::Mode prev_mode = active_modes[j];
-							if (slot.fast_refresh_guard_sets[bank][prev_mode].is_valid()) {
-								rd->free_rid(slot.fast_refresh_guard_sets[bank][prev_mode]);
-								slot.fast_refresh_guard_sets[bank][prev_mode] = RID();
+							if (created_sets[prev_mode].is_valid()) {
+								rd->free_rid(created_sets[prev_mode]);
 							}
 						}
 						return int32_t(create_err);
 					}
-					slot.fast_refresh_guard_sets[bank][mode] = created;
+					created_sets[mode] = created;
+				}
+				for (uint32_t m = 0; m < ExternalOutputOwner::GUARD_MODE_CAPACITY; ++m) {
+					if (slot.fast_refresh_guard_sets[bank][m].is_valid()) {
+						defer_fast_refresh_guard_set(rd, &owner, p_input->slot_index, slot.fast_refresh_guard_sets[bank][m]);
+					}
+					slot.fast_refresh_guard_sets[bank][m] = created_sets[m];
 				}
 				slot.fast_refresh_source_count_rid[bank] = p_input->source_count_rid;
 				for (uint32_t g = 0; g < 4; ++g) {
@@ -3200,12 +3270,14 @@ int32_t ParticlesStorage::particles_external_release_fast_refresh_v1(uint64_t p_
 		for (uint32_t i = 0; i < owner.slot_count; ++i) {
 			owner.slots[i].release_fast_refresh_resources(rd);
 		}
+		flush_deferred_fast_refresh_guard_sets(rd, &owner, UINT32_MAX, false);
 		return int32_t(OK);
 	}
 	if (p_slot_index >= owner.slot_count) {
 		return int32_t(ERR_INVALID_PARAMETER);
 	}
 	owner.slots[p_slot_index].release_fast_refresh_resources(rd);
+	flush_deferred_fast_refresh_guard_sets(rd, &owner, p_slot_index, false);
 	return int32_t(OK);
 }
 
@@ -3708,18 +3780,8 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					}
 				}
 				if (!cache_hit) {
-					for (uint32_t m = 0; m < ExternalOutputOwner::GUARD_MODE_CAPACITY; ++m) {
-						if (slot.fast_refresh_guard_sets[bank][m].is_valid()) {
-							if (rd->uniform_set_is_valid(slot.fast_refresh_guard_sets[bank][m])) {
-								rd->free_rid(slot.fast_refresh_guard_sets[bank][m]);
-							}
-							slot.fast_refresh_guard_sets[bank][m] = RID();
-						}
-					}
-					slot.fast_refresh_source_count_rid[bank] = 0;
-					for (uint32_t g = 0; g < 4; ++g) {
-						slot.fast_refresh_source_gate_rids[bank][g] = 0;
-					}
+					// S-09: Create replacement uniform sets before retiring old ones, and defer-free old sets.
+					RID created_sets[ExternalOutputOwner::GUARD_MODE_CAPACITY];
 					const Guard::Mode active_modes[3] = { init_mode, push.capacity ? validate_mode : finalize_mode, finalize_mode };
 					Error create_err = OK;
 					for (uint32_t i = 0; i < mode_count; ++i) {
@@ -3732,15 +3794,14 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 							if (created.is_null()) {
 								create_err = rd->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
 							} else {
-								slot.fast_refresh_guard_sets[bank][mode] = created;
+								created_sets[mode] = created;
 							}
 						}
 						if (create_err != OK) {
 							for (uint32_t j = 0; j < i; ++j) {
 								const Guard::Mode prev_mode = active_modes[j];
-								if (slot.fast_refresh_guard_sets[bank][prev_mode].is_valid()) {
-									rd->free_rid(slot.fast_refresh_guard_sets[bank][prev_mode]);
-									slot.fast_refresh_guard_sets[bank][prev_mode] = RID();
+								if (created_sets[prev_mode].is_valid()) {
+									rd->free_rid(created_sets[prev_mode]);
 								}
 							}
 							break;
@@ -3749,6 +3810,12 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					if (create_err != OK) {
 						set_item_result(idx, create_err);
 						continue;
+					}
+					for (uint32_t m = 0; m < ExternalOutputOwner::GUARD_MODE_CAPACITY; ++m) {
+						if (slot.fast_refresh_guard_sets[bank][m].is_valid()) {
+							defer_fast_refresh_guard_set(rd, &owner, in.slot_index, slot.fast_refresh_guard_sets[bank][m]);
+						}
+						slot.fast_refresh_guard_sets[bank][m] = created_sets[m];
 					}
 					slot.fast_refresh_source_count_rid[bank] = in.source_count_rid;
 					for (uint32_t g = 0; g < 4; ++g) {
@@ -3935,18 +4002,8 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					}
 				}
 				if (!cache_hit) {
-					for (uint32_t m = 0; m < ExternalOutputOwner::GUARD_MODE_CAPACITY; ++m) {
-						if (slot.fast_refresh_guard_sets[bank][m].is_valid()) {
-							if (rd->uniform_set_is_valid(slot.fast_refresh_guard_sets[bank][m])) {
-								rd->free_rid(slot.fast_refresh_guard_sets[bank][m]);
-							}
-							slot.fast_refresh_guard_sets[bank][m] = RID();
-						}
-					}
-					slot.fast_refresh_source_count_rid[bank] = 0;
-					for (uint32_t g = 0; g < 4; ++g) {
-						slot.fast_refresh_source_gate_rids[bank][g] = 0;
-					}
+					// S-09: Create replacement uniform sets before retiring old ones, and defer-free old sets.
+					RID created_sets[ExternalOutputOwner::GUARD_MODE_CAPACITY];
 					const Guard::Mode active_modes[3] = { init_mode, push.capacity ? validate_mode : finalize_mode, finalize_mode };
 					Error create_err = OK;
 					for (uint32_t i = 0; i < mode_count; ++i) {
@@ -3959,15 +4016,14 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 							if (created.is_null()) {
 								create_err = rd->get_last_uniform_set_create_error() == ERR_BUSY ? ERR_BUSY : ERR_CANT_CREATE;
 							} else {
-								slot.fast_refresh_guard_sets[bank][mode] = created;
+								created_sets[mode] = created;
 							}
 						}
 						if (create_err != OK) {
 							for (uint32_t j = 0; j < i; ++j) {
 								const Guard::Mode prev_mode = active_modes[j];
-								if (slot.fast_refresh_guard_sets[bank][prev_mode].is_valid()) {
-									rd->free_rid(slot.fast_refresh_guard_sets[bank][prev_mode]);
-									slot.fast_refresh_guard_sets[bank][prev_mode] = RID();
+								if (created_sets[prev_mode].is_valid()) {
+									rd->free_rid(created_sets[prev_mode]);
 								}
 							}
 							break;
@@ -3976,6 +4032,12 @@ int32_t ParticlesStorage::particles_external_end_fast_refresh_batch_v1(
 					if (create_err != OK) {
 						set_item_result(idx, create_err);
 						continue;
+					}
+					for (uint32_t m = 0; m < ExternalOutputOwner::GUARD_MODE_CAPACITY; ++m) {
+						if (slot.fast_refresh_guard_sets[bank][m].is_valid()) {
+							defer_fast_refresh_guard_set(rd, &owner, in.slot_index, slot.fast_refresh_guard_sets[bank][m]);
+						}
+						slot.fast_refresh_guard_sets[bank][m] = created_sets[m];
 					}
 					slot.fast_refresh_source_count_rid[bank] = in.source_count_rid;
 					for (uint32_t g = 0; g < 4; ++g) {

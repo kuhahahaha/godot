@@ -916,10 +916,33 @@ Error ParticlesDecalBridgeRD::_ensure_decal_gpu_bridge(RenderingDevice *p_rd) {
 	return OK;
 }
 
+void ParticlesDecalBridgeRD::_flush_evicted_decal_uniform_sets(RenderingDevice *p_rd, bool p_force) {
+	if (!p_rd || pending_evicted_decal_uniform_sets.is_empty()) {
+		return;
+	}
+	uint32_t write_idx = 0;
+	for (uint32_t i = 0; i < pending_evicted_decal_uniform_sets.size(); ++i) {
+		const EvictedDecalUniformSet &entry = pending_evicted_decal_uniform_sets[i];
+		const bool mature = p_force || (decal_uniform_set_epoch > entry.retire_epoch + 1u);
+		if (mature) {
+			if (entry.uniform_set.is_valid() && p_rd->uniform_set_is_valid(entry.uniform_set)) {
+				p_rd->free_rid(entry.uniform_set);
+			}
+		} else {
+			if (write_idx != i) {
+				pending_evicted_decal_uniform_sets[write_idx] = entry;
+			}
+			++write_idx;
+		}
+	}
+	pending_evicted_decal_uniform_sets.resize(write_idx);
+}
+
 void ParticlesDecalBridgeRD::_release_decal_gpu_bridge(RenderingDevice *p_rd) {
 	if (!p_rd || decal_gpu_bridge_rd != p_rd) {
 		return;
 	}
+	_flush_evicted_decal_uniform_sets(p_rd, true);
 	for (uint32_t i = 0; i < UNIFORM_SET_CACHE_CAPACITY; ++i) {
 		if (decal_uniform_set_cache[i].uniform_set.is_valid() && p_rd->uniform_set_is_valid(decal_uniform_set_cache[i].uniform_set)) {
 			p_rd->free_rid(decal_uniform_set_cache[i].uniform_set);
@@ -960,7 +983,7 @@ RID ParticlesDecalBridgeRD::_acquire_cached_uniform_set(RenderingDevice *p_rd, R
 	}
 	++decal_uniform_set_tick;
 	uint32_t free_idx = UINT32_MAX;
-	uint32_t oldest_idx = 0;
+	uint32_t oldest_idx = UINT32_MAX;
 	uint64_t oldest_tick = UINT64_MAX;
 	for (uint32_t i = 0; i < UNIFORM_SET_CACHE_CAPACITY; ++i) {
 		CachedDecalUniformSet &entry = decal_uniform_set_cache[i];
@@ -978,7 +1001,8 @@ RID ParticlesDecalBridgeRD::_acquire_cached_uniform_set(RenderingDevice *p_rd, R
 			entry.last_used_tick = decal_uniform_set_tick;
 			return entry.uniform_set;
 		}
-		if (entry.last_used_tick < oldest_tick) {
+		// Never evict an entry pinned during the current dispatch/frame (S-08 UAF fix).
+		if (entry.last_used_tick < decal_uniform_set_pin_tick && entry.last_used_tick < oldest_tick) {
 			oldest_tick = entry.last_used_tick;
 			oldest_idx = i;
 		}
@@ -994,8 +1018,13 @@ RID ParticlesDecalBridgeRD::_acquire_cached_uniform_set(RenderingDevice *p_rd, R
 		return RID();
 	}
 	const uint32_t slot = (free_idx != UINT32_MAX) ? free_idx : oldest_idx;
+	if (slot == UINT32_MAX) {
+		// All cache entries are pinned in the current dispatch; defer freeing `created` safely.
+		pending_evicted_decal_uniform_sets.push_back(EvictedDecalUniformSet{ created, decal_uniform_set_epoch });
+		return created;
+	}
 	if (decal_uniform_set_cache[slot].uniform_set.is_valid() && p_rd->uniform_set_is_valid(decal_uniform_set_cache[slot].uniform_set)) {
-		p_rd->free_rid(decal_uniform_set_cache[slot].uniform_set);
+		pending_evicted_decal_uniform_sets.push_back(EvictedDecalUniformSet{ decal_uniform_set_cache[slot].uniform_set, decal_uniform_set_epoch });
 	}
 	decal_uniform_set_cache[slot].shader = p_shader;
 	for (uint32_t i = 0; i < 5u; ++i) {
@@ -1161,6 +1190,9 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 	if (_ensure_decal_gpu_bridge(p_rd) != OK) {
 		return 0u;
 	}
+	++decal_uniform_set_epoch;
+	_flush_evicted_decal_uniform_sets(p_rd, false);
+	decal_uniform_set_pin_tick = decal_uniform_set_tick + 1u;
 
 	struct ValidHarvestSlot {
 		ExternalDecalSlotRegistration reg;

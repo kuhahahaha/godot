@@ -902,6 +902,14 @@ public:
 	RendererRD::ParticlesMeshLightSortRD *get_particles_mesh_light_sort_rd() const;
 	RendererRD::ParticlesCollisionSceneRD *get_particles_collision_scene_rd() const;
 
+	struct AlphaDrawRun {
+		uint32_t start = 0;
+		uint32_t count = 0;
+		bool use_half_res = false;
+	};
+	static bool _is_half_res_alpha_surface(const GeometryInstanceSurfaceDataCache *p_el);
+	static void plan_order_preserving_alpha_runs(const uint8_t *p_half_flags, uint32_t p_count, uint32_t p_max_half_res_passes, LocalVector<AlphaDrawRun> &r_runs);
+
 	RenderForwardMobile();
 	~RenderForwardMobile();
 };

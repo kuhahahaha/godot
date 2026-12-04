@@ -70,7 +70,7 @@ layout(set = 0, binding = 2, std430) restrict readonly buffer VertexHistoryValid
 vertex_history_validity;
 #endif
 
-layout(set = 0, binding = 3, std430) restrict readonly buffer IndexStaging {
+layout(set = 0, binding = 3, std430) restrict buffer IndexStaging {
 	uint words[];
 }
 index_staging;
@@ -415,8 +415,9 @@ void initialize_guard() {
 	if (proof.source_gate_words.w >= uint(source_instance_gate.words.length()) || source_instance_gate.words[proof.source_gate_words.w] != 0u) {
 		initial_fault |= SOURCE_FAULT;
 	}
+	const uint SOFT_BOUNDS_CULL_FLAG = 1u;
 	if (proof.source_accessor.y != 0u || proof.source_accessor.z != 0u || proof.source_accessor.w < 1u || proof.source_accessor.w > 2u ||
-			proof.options.x > 1u || any(notEqual(proof.options.yzw, uvec3(0u))) ||
+			proof.options.x > 1u || proof.options.y != 0u || proof.options.z != 0u || (proof.options.w & ~SOFT_BOUNDS_CULL_FLAG) != 0u ||
 			!bounds_shape(proof.current_decl_min, proof.current_decl_max, true) ||
 			(proof.options.x == 1u && !bounds_shape(proof.previous_decl_min, proof.previous_decl_max, true)) ||
 			!bounds_shape(proof.cull_min, proof.cull_max, true)) {
@@ -486,14 +487,16 @@ void main() {
 		return;
 	}
 
-	uint bits = 0u;
+	uint index_oob_fault = 0u;
+	uint vertex_bits = 0u;
 	uint first_failure = 0xffffffffu;
 
-	// Validate all 6 quad indices in [0, active_vertices).
+	// Validate all 6 quad indices in [0, active_vertices). Index OOB is memory-safety critical
+	// and ALWAYS hard-faults with BOUNDS_FAULT.
 	for (uint m = 0u; m < INDICES_PER_SEGMENT; m++) {
 		uint idx_val = index_staging.words[seg_ordinal * INDICES_PER_SEGMENT + m];
 		if (idx_val >= active_vertices) {
-			bits |= BOUNDS_FAULT;
+			index_oob_fault |= BOUNDS_FAULT;
 			first_failure = min(first_failure, failure_ordinal(seg_ordinal, false));
 		}
 	}
@@ -502,23 +505,23 @@ void main() {
 	for (uint k = 0u; k < VERTICES_PER_SEGMENT; k++) {
 		uint v_index = seg_ordinal * VERTICES_PER_SEGMENT + k;
 		uint cur_fail;
-		bits |= validate_vertex(v_index, false, seg_ordinal, cur_fail);
+		vertex_bits |= validate_vertex(v_index, false, seg_ordinal, cur_fail);
 		first_failure = min(first_failure, cur_fail);
 
 #ifndef MOTION_DISABLED
 		if (proof.options.x == 1u) {
 			if (v_index >= uint(vertex_history_validity.words.length()) ||
 					(v_index + 1u) * VERTEX_WORDS > uint(previous_vertices.words.length())) {
-				bits |= HISTORY_FAULT;
+				vertex_bits |= HISTORY_FAULT;
 				first_failure = min(first_failure, failure_ordinal(seg_ordinal, true));
 			} else {
 				uint h_flag = vertex_history_validity.words[v_index];
 				if (h_flag > 1u) {
-					bits |= HISTORY_FAULT;
+					vertex_bits |= HISTORY_FAULT;
 					first_failure = min(first_failure, failure_ordinal(seg_ordinal, true));
 				} else if (h_flag == 1u) {
 					uint prev_fail;
-					bits |= validate_vertex(v_index, true, seg_ordinal, prev_fail);
+					vertex_bits |= validate_vertex(v_index, true, seg_ordinal, prev_fail);
 					first_failure = min(first_failure, prev_fail);
 				}
 			}
@@ -526,6 +529,19 @@ void main() {
 #endif
 	}
 
+	const uint SOFT_BOUNDS_CULL_FLAG = 1u;
+	if ((proof.options.w & SOFT_BOUNDS_CULL_FLAG) != 0u && index_oob_fault == 0u && vertex_bits == BOUNDS_FAULT) {
+		// S-01/S-02: Soft-cull ONLY this outlier ribbon segment by collapsing its 6 indices to
+		// a degenerate valid vertex instead of zeroing the entire ribbon emitter.
+		uint safe_v = seg_ordinal * VERTICES_PER_SEGMENT;
+		for (uint m = 0u; m < INDICES_PER_SEGMENT; m++) {
+			index_staging.words[seg_ordinal * INDICES_PER_SEGMENT + m] = safe_v;
+		}
+		atomicAdd(scratch.words[13], 1u);
+		vertex_bits = 0u;
+	}
+
+	uint bits = index_oob_fault | vertex_bits;
 	if (bits != 0u) {
 		fault(bits, first_failure);
 	}

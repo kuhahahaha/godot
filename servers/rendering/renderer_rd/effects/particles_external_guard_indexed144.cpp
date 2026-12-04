@@ -204,7 +204,7 @@ Error ParticlesExternalGuardIndexed144::plan_layout(
 			p_max_groups_x == 0) {
 		return ERR_INVALID_PARAMETER;
 	}
-	if (p_proof.options[0] > 1 || p_proof.options[1] != 0 || p_proof.options[2] != 0 || p_proof.options[3] != 0) {
+	if (p_proof.options[0] > 1 || p_proof.options[1] != 0 || p_proof.options[2] != 0 || (p_proof.options[3] & ~1u) != 0) {
 		return ERR_INVALID_PARAMETER;
 	}
 
