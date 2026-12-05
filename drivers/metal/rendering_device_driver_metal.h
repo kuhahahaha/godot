@@ -148,8 +148,8 @@ protected:
 	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 32ull * 1024ull * 1024ull;
 	static constexpr uint64_t ARCHIVE_MAX_DISK_BYTES = ARCHIVE_MAX_BYTES_DEFAULT;
 	static constexpr uint32_t ARCHIVE_MAX_ENTRIES = 4096;
-	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 8;
-	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 16ull * 1024ull * 1024ull;
+	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 256;
+	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 64ull * 1024ull * 1024ull;
 	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 2;
 	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 6;
 
