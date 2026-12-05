@@ -57,6 +57,8 @@
 
 #ifdef __APPLE__
 #include <malloc/malloc.h>
+#include <pwd.h>
+#include <unistd.h>
 #endif
 
 thread_local LocalVector<RenderingDeviceDriverMetal::CompletionRecord *> *RenderingDeviceDriverMetal::active_completion_records = nullptr;
@@ -2507,11 +2509,24 @@ void RenderingDeviceDriverMetal::command_bind_push_constants(CommandBufferID p_c
 
 // ----- CACHE -----
 
-String RenderingDeviceDriverMetal::_pipeline_get_cache_path() const {
+static String _resolve_persistent_metal_cache_base_dir() {
 	String base_dir = OS::get_singleton()->get_environment("ANGE_SHADER_CACHE_DIR");
-	if (base_dir.is_empty()) {
-		base_dir = OS::get_singleton()->get_user_data_dir();
+	if (!base_dir.is_empty()) {
+		return base_dir;
 	}
+	base_dir = OS::get_singleton()->get_user_data_dir();
+#ifdef __APPLE__
+	if (base_dir.is_empty() || base_dir.contains("ange_test_") || base_dir.contains("godot_home")) {
+		if (struct passwd *pw = ::getpwuid(::getuid()); pw != nullptr && pw->pw_dir != nullptr && pw->pw_dir[0] != '\0') {
+			return String::utf8(pw->pw_dir).path_join("Library/Caches/ANGE");
+		}
+	}
+#endif
+	return base_dir;
+}
+
+String RenderingDeviceDriverMetal::_pipeline_get_cache_path() const {
+	String base_dir = _resolve_persistent_metal_cache_base_dir();
 	String filename = "pipelines." + context_device.name.validate_filename().replace_char(' ', '_').to_lower();
 	if (Engine::get_singleton()->is_editor_hint()) {
 		filename += ".editor";
@@ -2536,10 +2551,7 @@ String RenderingDeviceDriverMetal::_pipeline_get_cache_path() const {
 }
 
 String RenderingDeviceDriverMetal::_pipeline_get_compute_cache_path() const {
-	String base_dir = OS::get_singleton()->get_environment("ANGE_SHADER_CACHE_DIR");
-	if (base_dir.is_empty()) {
-		base_dir = OS::get_singleton()->get_user_data_dir();
-	}
+	String base_dir = _resolve_persistent_metal_cache_base_dir();
 	String filename = "compute_pipelines." + context_device.name.validate_filename().replace_char(' ', '_').to_lower();
 	if (Engine::get_singleton()->is_editor_hint()) {
 		filename += ".editor";
