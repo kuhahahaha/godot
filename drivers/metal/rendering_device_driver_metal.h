@@ -467,7 +467,7 @@ protected:
 	 * To prevent unbounded growth of the cache, cache entries are automatically freed when
 	 * there are no more references to the MDLibrary associated with the cache entry.
 	 */
-	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 16u;
+	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 64u;
 	HashMap<SHA256Digest, ShaderCacheEntry *> _shader_cache;
 	HashMap<SHA256Digest, std::shared_ptr<MDLibrary>> _prewarmed_libraries;
 	LocalVector<SHA256Digest> _prewarmed_order;
@@ -897,7 +897,7 @@ public:
 	static uint64_t get_total_compute_pso_cache_misses() { return total_compute_pso_cache_misses.load(std::memory_order_relaxed); }
 	static uint64_t get_total_compute_pso_cache_evictions() { return total_compute_pso_cache_evictions.load(std::memory_order_relaxed); }
 	static constexpr uint32_t LAZY_LIB_IDLE_FRAMES = 4u;
-	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES = 16u;
+	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES = 64u;
 	static constexpr uint32_t RENDER_LAZY_LIB_IDLE_FRAMES = 8u;
 	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES = 16u;
 	static uint64_t get_total_compute_libraries_released() { return total_compute_libraries_released.load(std::memory_order_relaxed); }
