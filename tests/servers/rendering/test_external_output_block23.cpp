@@ -1317,7 +1317,7 @@ TEST_CASE("[ExternalOutput][Metal][BUG-248] MDLazyLibrary deferred idle eviction
 	uint32_t frame_num = metal_driver->frames_drawn();
 
 	CHECK(RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES == 4u);
-	CHECK(RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES == 16u);
+	CHECK(RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES == 64u);
 	CHECK(RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES == 8u);
 	CHECK(RenderingDeviceDriverMetal::MAX_WARM_RENDER_LAZY_LIBRARIES == 16u);
 
@@ -1521,7 +1521,7 @@ TEST_CASE("[ExternalOutput][Metal][BUG-248] MDLazyLibrary deferred idle eviction
 
 TEST_CASE("[ExternalOutput][Metal][R15] Render MDLazyLibrary queue is isolated from compute FIFO eviction and short idle sweep") {
 	CHECK(RenderingDeviceDriverMetal::LAZY_LIB_IDLE_FRAMES == 4u);
-	CHECK(RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES == 16u);
+	CHECK(RenderingDeviceDriverMetal::MAX_WARM_LAZY_LIBRARIES == 64u);
 	CHECK(RenderingDeviceDriverMetal::RENDER_LAZY_LIB_IDLE_FRAMES == 8u);
 	CHECK(RenderingDeviceDriverMetal::MAX_WARM_RENDER_LAZY_LIBRARIES == 16u);
 
@@ -1877,11 +1877,13 @@ TEST_CASE("[ExternalOutput][Metal][BUG-195D-2] PARTICLE_LIGHT_64 single-encoder 
 	rd.buffer_clear(omni_buf, 0, kEmitters * kCapPerEmitter * 224u);
 
 	// 1. Non-overflowing partitioned mode: 8 emitters x 4 = 32 <= 32.
+	// M3 S-11 emits one per-slot bound (count=1) so ForwardMobile Top-K light selection
+	// never starves adjacent meshes with empty capacity slots.
 	LocalVector<Lane::ReservedGpuLightBounds> bounds;
 	const uint32_t reserved = lane.dispatch_registered_external_lights_gpu(&rd, vp_rid, scen_rid, false, Transform3D(), 1.0f, omni_buf, 0u, 32u, bounds);
 	REQUIRE(reserved == 32u);
 	CHECK(lane.get_last_dispatch_barrier_count() == 1u);
-	REQUIRE(bounds.size() == kEmitters);
+	REQUIRE(bounds.size() == kEmitters * kCapPerEmitter);
 
 	rd.submit();
 	rd.sync();
@@ -1894,10 +1896,15 @@ TEST_CASE("[ExternalOutput][Metal][BUG-195D-2] PARTICLE_LIGHT_64 single-encoder 
 	for (uint32_t ei = 0; ei < kEmitters; ++ei) {
 		const float cx = -100.0f + float(ei) * 30.0f;
 		const uint32_t base = ei * kCapPerEmitter;
-		CHECK(bounds[ei].first_buffer_index == base);
-		CHECK(bounds[ei].count == kCapPerEmitter);
-		CHECK(bounds[ei].world_bounds.position.is_equal_approx(emitter_bounds[ei].position));
-		CHECK(bounds[ei].world_bounds.size.is_equal_approx(emitter_bounds[ei].size));
+		for (uint32_t s = 0; s < kCapPerEmitter; ++s) {
+			// S-11 interleaves per-slot bounds by rank (slot 0 of all emitters first, then slot 1, ...)
+			// so idle tail slots of earlier emitters never starve rank-0 lights of later emitters.
+			const uint32_t bound_idx = s * kEmitters + ei;
+			CHECK(bounds[bound_idx].first_buffer_index == base + s);
+			CHECK(bounds[bound_idx].count == 1u);
+			CHECK(bounds[bound_idx].world_bounds.position.is_equal_approx(emitter_bounds[ei].position));
+			CHECK(bounds[bound_idx].world_bounds.size.is_equal_approx(emitter_bounds[ei].size));
+		}
 		// Higher-importance light (cx + 1) lands at base + 0, lower-importance (cx - 1) at base + 1, unused zeroed.
 		CHECK(Math::is_equal_approx(omni_f[(base + 0u) * 56u + 0u], cx + 1.0f));
 		CHECK(omni_u[(base + 0u) * 56u + 49u] == 0xFFFFFFFFu);
