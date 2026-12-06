@@ -1100,4 +1100,136 @@ TEST_CASE("[particle_mesh_subuv_light] O-01 singular and non-finite rejection on
 #endif
 }
 
+TEST_CASE("[particle_mesh_subuv_light] R4 attenuation_exp zero preservation and separated omni/spot caps") {
+	using Lane = RendererRD::ParticlesMeshLightSortRD;
+	using LightRec = RendererRD::ParticleLightRecord64;
+
+	// CPU validation: attenuation_exp == 0.0f is valid for both omni and spot particle lights:
+	LightRec omni_zero = {};
+	omni_zero.position_world[0] = 1.0f;
+	omni_zero.radius = 5.0f;
+	omni_zero.color_hdr[0] = 1.0f;
+	omni_zero.attenuation_exp = 0.0f;
+	omni_zero.id_index = 1u;
+	omni_zero.id_acquire_tag = 1u;
+	omni_zero.flags = LightRec::FLAG_ACTIVE;
+	omni_zero.screen_importance_q16 = 1000u;
+	omni_zero.specular_scale = 1.0f;
+	omni_zero.diffuse_scale = 1.0f;
+	omni_zero.volumetric_scattering = 1.0f;
+	CHECK(LightRec::is_valid_record(omni_zero));
+
+	LightRec spot_zero = omni_zero;
+	spot_zero.set_spot_cone_and_direction(Vector3(0.0f, -1.0f, 0.0f), 0.2f, 0.6f);
+	CHECK(LightRec::is_valid_record(spot_zero));
+
+#if defined(METAL_ENABLED) && defined(MACOS_ENABLED)
+	RenderingContextDriverMetal context;
+	REQUIRE(context.initialize() == OK);
+	RenderingDevice rd;
+	REQUIRE(rd.initialize(&context) == OK);
+
+	Lane lane;
+	REQUIRE(lane.ensure_light_gpu_bridge(&rd) == OK);
+
+	LightRec omni_recs[4] = {};
+	for (uint32_t i = 0; i < 3u; ++i) {
+		omni_recs[i] = omni_zero;
+		omni_recs[i].position_world[0] = float(i + 1u); // x = 1, 2, 3
+		omni_recs[i].id_index = 10u + i;
+		omni_recs[i].screen_importance_q16 = (i == 1u) ? 3000u : ((i == 2u) ? 2000u : 1000u);
+	}
+	LightRec spot_recs[4] = {};
+	for (uint32_t i = 0; i < 2u; ++i) {
+		spot_recs[i] = spot_zero;
+		spot_recs[i].position_world[0] = float(10u + i); // x = 10, 11
+		spot_recs[i].id_index = 20u + i;
+		spot_recs[i].screen_importance_q16 = (i == 1u) ? 4500u : 1500u;
+	}
+
+	auto make_meta = [](uint32_t p_live, uint32_t p_cap, uint32_t p_seq) {
+		const uint32_t m[8] = { p_live, 0u, 0u, 0u, p_cap, uint32_t(RendererRD::ExternalOutputConfig::PARTICLE_LIGHT_64), p_seq, 0u };
+		Vector<uint8_t> b;
+		b.resize(32);
+		std::memcpy(b.ptrw(), m, 32);
+		return b;
+	};
+	Vector<uint8_t> omni_b;
+	omni_b.resize(sizeof(omni_recs));
+	std::memcpy(omni_b.ptrw(), omni_recs, sizeof(omni_recs));
+	Vector<uint8_t> spot_b;
+	spot_b.resize(sizeof(spot_recs));
+	std::memcpy(spot_b.ptrw(), spot_recs, sizeof(spot_recs));
+
+	const RID omni_meta = rd.storage_buffer_create(32u, make_meta(3u, 4u, 31u));
+	const RID omni_recs_rid = rd.storage_buffer_create(omni_b.size(), omni_b);
+	const RID spot_meta = rd.storage_buffer_create(32u, make_meta(2u, 4u, 32u));
+	const RID spot_recs_rid = rd.storage_buffer_create(spot_b.size(), spot_b);
+	const RID omni_out = rd.storage_buffer_create(4u * 224u);
+	const RID spot_out = rd.storage_buffer_create(4u * 224u);
+	rd.buffer_clear(omni_out, 0, 4u * 224u);
+	rd.buffer_clear(spot_out, 0, 4u * 224u);
+
+	const RID vp = RID::from_uint64(0x4111u);
+	const RID scen = RID::from_uint64(0x4AAAu);
+
+	Lane::ExternalLightSlotRegistration reg;
+	reg.owner_key = 0xB100u;
+	reg.generation = 1u;
+	reg.slot_index = 0u;
+	reg.lease_serial = 1u;
+	reg.viewport_rid = vp;
+	reg.scenario_rid = scen;
+	reg.world_bounds = AABB(Vector3(-20, -20, -20), Vector3(40, 40, 40));
+	reg.meta_rid = omni_meta;
+	reg.records_rid = omni_recs_rid;
+	reg.capacity = 4u;
+	reg.present_seq = 31u;
+	reg.light_kind_mask = Lane::ExternalLightSlotRegistration::LIGHT_KIND_OMNI;
+	lane.register_sealed_external_light_slot(reg);
+
+	reg.owner_key = 0xB101u;
+	reg.meta_rid = spot_meta;
+	reg.records_rid = spot_recs_rid;
+	reg.present_seq = 32u;
+	reg.light_kind_mask = Lane::ExternalLightSlotRegistration::LIGHT_KIND_SPOT;
+	lane.register_sealed_external_light_slot(reg);
+
+	LocalVector<Lane::ReservedGpuLightBounds> mob_omni;
+	LocalVector<Lane::ReservedGpuLightBounds> mob_spot;
+	// Separated caps: max_omni = 2, max_spot = 1:
+	const Lane::GpuLightDispatchResult res = lane.dispatch_registered_external_lights_gpu(
+			&rd, vp, scen, false, Transform3D(), 1.0f, omni_out, 0u, 2u, spot_out, 0u, 1u, mob_omni, mob_spot, 0u);
+	CHECK(res.reserved_omni == 2u);
+	CHECK(res.reserved_spot == 1u);
+
+	const Vector<uint8_t> omni_rb = rd.buffer_get_data(omni_out);
+	const float *of = reinterpret_cast<const float *>(omni_rb.ptr());
+	const uint32_t *ou = reinterpret_cast<const uint32_t *>(omni_rb.ptr());
+	CHECK(ou[0 * 56 + 49] == 0xFFFFFFFFu);
+	CHECK(Math::is_equal_approx(of[0 * 56 + 0], 2.0f)); // importance 3000 -> x=2
+	CHECK(of[0 * 56 + 11] == 0.0f); // attenuation_exp == 0.0f preserved
+	CHECK(ou[1 * 56 + 49] == 0xFFFFFFFFu);
+	CHECK(Math::is_equal_approx(of[1 * 56 + 0], 3.0f)); // importance 2000 -> x=3
+	CHECK(of[1 * 56 + 11] == 0.0f);
+
+	const Vector<uint8_t> spot_rb = rd.buffer_get_data(spot_out);
+	const float *sf = reinterpret_cast<const float *>(spot_rb.ptr());
+	const uint32_t *su = reinterpret_cast<const uint32_t *>(spot_rb.ptr());
+	CHECK(su[0 * 56 + 49] == 0xFFFFFFFFu);
+	CHECK(Math::is_equal_approx(sf[0 * 56 + 0], 11.0f)); // importance 4500 -> x=11
+	CHECK(sf[0 * 56 + 11] == 0.0f); // attenuation_exp == 0.0f preserved
+
+	lane.unregister_external_light_owner(0xB100u);
+	lane.unregister_external_light_owner(0xB101u);
+	lane.release_light_gpu_bridge(&rd);
+	rd.free_rid(spot_out);
+	rd.free_rid(omni_out);
+	rd.free_rid(spot_recs_rid);
+	rd.free_rid(spot_meta);
+	rd.free_rid(omni_recs_rid);
+	rd.free_rid(omni_meta);
+#endif
+}
+
 } // namespace TestParticleMeshSubuvLight

@@ -372,6 +372,20 @@ public:
 			}
 		}
 	}
+
+	static void external_particles_force_alpha_exemption() {
+		using Renderer = RenderForwardClustered;
+		Renderer::GeometryInstanceForwardClustered owner;
+		Renderer::GeometryInstanceForwardClustered::Data data;
+		owner.data = &data;
+		owner.force_alpha = 0.25f;
+
+		data.base_type = RSE::INSTANCE_PARTICLES;
+		CHECK(Renderer::_effective_force_alpha(&owner) == 1.0f);
+
+		data.base_type = RSE::INSTANCE_MESH;
+		CHECK(Renderer::_effective_force_alpha(&owner) == 0.25f);
+	}
 };
 
 } // namespace RendererSceneRenderImplementation
@@ -410,4 +424,8 @@ TEST_CASE("[B4][ClusteredNativePassSelection] invalid native selection leaves th
 
 TEST_CASE("[ExternalOutput][ClusteredNativePassSelection] BUG-84 INDEXED_144 preserves hardware face culling on mirrored host scale") {
 	RendererSceneRenderImplementation::TestClusteredNativePassSelection::external_indexed144_mirror_reverse_cull();
+}
+
+TEST_CASE("[ExternalOutput][ClusteredNativePassSelection] R4 INSTANCE_PARTICLES exempts force_alpha fade routing") {
+	RendererSceneRenderImplementation::TestClusteredNativePassSelection::external_particles_force_alpha_exemption();
 }

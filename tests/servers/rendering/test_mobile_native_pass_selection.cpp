@@ -36,6 +36,10 @@
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 #include "tests/test_macros.h"
 
+#if defined(METAL_ENABLED) && defined(MACOS_ENABLED)
+#include "drivers/metal/rendering_context_driver_metal.h"
+#endif
+
 #include <cstdio>
 
 TEST_FORCE_LINK(test_mobile_native_pass_selection)
@@ -861,6 +865,98 @@ public:
 			}
 		}
 	}
+
+	static void half_res_alpha_surface_gates() {
+		using Renderer = RenderForwardMobile;
+		using ShaderData = SceneShaderForwardMobile::ShaderData;
+
+		ShaderData shader(ShaderData::NativeValuePlanTestTag{});
+		shader.blend_mode = ShaderData::BLEND_MODE_MIX;
+		shader.depth_draw = ShaderData::DEPTH_DRAW_DISABLED;
+		shader.stencil_enabled = false;
+		shader.uses_screen_texture = false;
+
+		Renderer::GeometryInstanceForwardMobile owner;
+		owner.force_alpha = 0.5f;
+
+		Renderer::GeometryInstanceSurfaceDataCache surf;
+		surf.owner = &owner;
+		surf.shader = &shader;
+		surf.external_surface_index = 0u;
+
+		CHECK(Renderer::_is_half_res_alpha_surface(&surf));
+
+		// R4: DEPTH_DRAW_ALWAYS and stencil-enabled surfaces must reject half-res routing:
+		shader.depth_draw = ShaderData::DEPTH_DRAW_ALWAYS;
+		CHECK_FALSE(Renderer::_is_half_res_alpha_surface(&surf));
+
+		shader.depth_draw = ShaderData::DEPTH_DRAW_DISABLED;
+		shader.stencil_enabled = true;
+		CHECK_FALSE(Renderer::_is_half_res_alpha_surface(&surf));
+
+		shader.stencil_enabled = false;
+		owner.force_alpha = 0.8f;
+		CHECK_FALSE(Renderer::_is_half_res_alpha_surface(&surf));
+	}
+
+	static void particle_depth_slice_lru_4_slots() {
+		CHECK(RendererSceneRenderRD::PARTICLE_DEPTH_SLICE_CACHE_SIZE == 4u);
+#if defined(METAL_ENABLED) && defined(MACOS_ENABLED)
+		RenderingContextDriverMetal context;
+		REQUIRE(context.initialize() == OK);
+		RenderingDevice rd;
+		REQUIRE(rd.initialize(&context) == OK);
+
+		RD::TextureFormat tf;
+		tf.format = RD::DATA_FORMAT_D32_SFLOAT_S8_UINT;
+		tf.texture_type = RD::TEXTURE_TYPE_2D;
+		tf.width = 16;
+		tf.height = 16;
+		tf.depth = 1;
+		tf.array_layers = 1;
+		tf.mipmaps = 1;
+		tf.samples = RD::TEXTURE_SAMPLES_1;
+		tf.usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+
+		RID src_tex[5];
+		for (int i = 0; i < 5; ++i) {
+			src_tex[i] = rd.texture_create(tf, RD::TextureView());
+			REQUIRE(src_tex[i].is_valid());
+		}
+
+		RendererSceneRenderRD::CachedParticleDepthSlice slots[RendererSceneRenderRD::PARTICLE_DEPTH_SLICE_CACHE_SIZE];
+		uint64_t tick = 0;
+		RID slices[4];
+		for (int i = 0; i < 4; ++i) {
+			slices[i] = RendererSceneRenderRD::_acquire_particle_depth_slice_from_cache(
+					&rd, slots, RendererSceneRenderRD::PARTICLE_DEPTH_SLICE_CACHE_SIZE, tick, src_tex[i], tf);
+			REQUIRE(slices[i].is_valid());
+		}
+		// Touch slot 0 so slot 1 becomes the LRU victim:
+		const RID hit0 = RendererSceneRenderRD::_acquire_particle_depth_slice_from_cache(
+				&rd, slots, RendererSceneRenderRD::PARTICLE_DEPTH_SLICE_CACHE_SIZE, tick, src_tex[0], tf);
+		CHECK(hit0 == slices[0]);
+
+		// Acquiring 5th texture evicts slot 1 (LRU), preserving slot 0:
+		const RID slice4 = RendererSceneRenderRD::_acquire_particle_depth_slice_from_cache(
+				&rd, slots, RendererSceneRenderRD::PARTICLE_DEPTH_SLICE_CACHE_SIZE, tick, src_tex[4], tf);
+		REQUIRE(slice4.is_valid());
+		CHECK(slots[0].source_texture == src_tex[0]);
+		CHECK(slots[1].source_texture == src_tex[4]);
+		CHECK(slots[2].source_texture == src_tex[2]);
+		CHECK(slots[3].source_texture == src_tex[3]);
+		CHECK_FALSE(rd.texture_is_valid(slices[1]));
+
+		for (uint32_t i = 0; i < RendererSceneRenderRD::PARTICLE_DEPTH_SLICE_CACHE_SIZE; ++i) {
+			if (slots[i].slice_texture.is_valid() && rd.texture_is_valid(slots[i].slice_texture)) {
+				rd.free_rid(slots[i].slice_texture);
+			}
+		}
+		for (int i = 0; i < 5; ++i) {
+			rd.free_rid(src_tex[i]);
+		}
+#endif
+	}
 };
 
 } // namespace RendererSceneRenderImplementation
@@ -927,6 +1023,14 @@ TEST_CASE("[ExternalOutput][MobileNativePassSelection] BUG-84 INDEXED_144 preser
 
 TEST_CASE("[V55-A][MobileNativePassSelection] external pipeline warm key deduplicates across all 7 dimensions") {
 	RendererSceneRenderImplementation::TestMobileNativePassSelection::external_pipeline_warm_key_dedup();
+}
+
+TEST_CASE("[MobileNativePassSelection][R4] _is_half_res_alpha_surface rejects DEPTH_DRAW_ALWAYS and stencil") {
+	RendererSceneRenderImplementation::TestMobileNativePassSelection::half_res_alpha_surface_gates();
+}
+
+TEST_CASE("[MobileNativePassSelection][R4] particle depth slice cache preserves 4 slots with LRU eviction") {
+	RendererSceneRenderImplementation::TestMobileNativePassSelection::particle_depth_slice_lru_4_slots();
 }
 
 #if defined(MACOS_ENABLED) && defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED)

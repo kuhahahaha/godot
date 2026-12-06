@@ -203,6 +203,56 @@ void main() {
 }
 )GLSL";
 
+static const char *kDecalClearComputeGLSL = R"GLSL(#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform EmitParams {
+	vec4 cam_xform_col0;
+	vec4 cam_xform_col1;
+	vec4 cam_xform_col2;
+	vec4 cam_origin;
+	vec4 cam_inv_row0;
+	vec4 cam_inv_row1;
+	vec4 cam_inv_row2;
+	vec4 cluster_view_row0;
+	vec4 cluster_view_row1;
+	vec4 cluster_view_row2;
+	vec4 misc_floats;
+	uvec4 counts;
+} params;
+
+layout(set = 0, binding = 1, std430) buffer DecalsOut {
+	uint words[];
+} decals_out;
+
+layout(set = 0, binding = 2, std430) buffer ClusterElements {
+	uint words[];
+} cluster_elements;
+
+void main() {
+	uint tid = gl_LocalInvocationID.x;
+	uint base_decal = params.counts.x;
+	uint reserved = params.counts.y;
+
+	for (uint s = tid; s < reserved; s += 256u) {
+		uint dbase = (base_decal + s) * 60u;
+		for (uint i = 0u; i < 60u; ++i) {
+			decals_out.words[dbase + i] = 0u;
+		}
+		uint elem_base = s * 20u;
+		for (uint i = 0u; i < 20u; ++i) {
+			cluster_elements.words[elem_base + i] = 0u;
+		}
+		cluster_elements.words[elem_base + 0u] = 3u; // ELEMENT_TYPE_DECAL
+		cluster_elements.words[elem_base + 3u] = base_decal + s;
+		cluster_elements.words[elem_base + 4u] = floatBitsToUint(1.0);
+		cluster_elements.words[elem_base + 9u] = floatBitsToUint(1.0);
+		cluster_elements.words[elem_base + 14u] = floatBitsToUint(1.0);
+		cluster_elements.words[elem_base + 15u] = floatBitsToUint(params.misc_floats.x + 16.0);
+	}
+}
+)GLSL";
+
 static const char *kDecalTopKEmitComputeGLSL = R"GLSL(#version 450
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -272,294 +322,274 @@ void write_vec4(uint base, vec4 v) {
 
 void main() {
 	uint tid = gl_LocalInvocationID.x;
+	uint my_idx = gl_GlobalInvocationID.x;
 	uint base_decal = params.counts.x;
 	uint reserved = params.counts.y;
 
 	if (tid == 0u) {
 		s_total_candidates = min(staging.words[0], params.counts.z);
 	}
-
-	if (tid < reserved) {
-		uint dbase = (base_decal + tid) * 60u;
-		for (uint i = 0u; i < 60u; ++i) {
-			decals_out.words[dbase + i] = 0u;
-		}
-		uint elem_base = tid * 20u;
-		for (uint i = 0u; i < 20u; ++i) {
-			cluster_elements.words[elem_base + i] = 0u;
-		}
-		cluster_elements.words[elem_base + 0u] = 3u; // ELEMENT_TYPE_DECAL
-		cluster_elements.words[elem_base + 3u] = base_decal + tid;
-		cluster_elements.words[elem_base + 4u] = floatBitsToUint(1.0);
-		cluster_elements.words[elem_base + 9u] = floatBitsToUint(1.0);
-		cluster_elements.words[elem_base + 14u] = floatBitsToUint(1.0);
-		cluster_elements.words[elem_base + 15u] = floatBitsToUint(params.misc_floats.x + 16.0);
-	}
-	memoryBarrierBuffer();
 	barrier();
 
 	uint N = s_total_candidates;
-	if (N == 0u || reserved == 0u) {
+	if (N == 0u || reserved == 0u || (gl_WorkGroupID.x * 256u) >= N) {
 		return;
 	}
 	bool camera_orthogonal = (params.counts.w & 1u) != 0u;
 	bool partitioned_mode = (params.counts.w & 2u) != 0u;
 
-	for (uint outer_base = 0u; outer_base < N; outer_base += 256u) {
-		uint my_idx = outer_base + tid;
-		uvec4 my_key = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+	uvec4 my_key = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+	if (my_idx < N) {
+		uint cbase = 4u + my_idx * 32u;
+		my_key = uvec4(staging.words[cbase + 23u], staging.words[cbase + 21u], staging.words[cbase + 20u], staging.words[cbase + 31u]);
+	}
+	uint my_owner = (my_key.w >> 8u) & 0xFFu;
+	uint rank = 0u;
+	for (uint tile_base = 0u; tile_base < N; tile_base += 256u) {
+		uint load_idx = tile_base + tid;
+		if (load_idx < N) {
+			uint lbase = 4u + load_idx * 32u;
+			s_keys[tid] = uvec4(staging.words[lbase + 23u], staging.words[lbase + 21u], staging.words[lbase + 20u], staging.words[lbase + 31u]);
+		} else {
+			s_keys[tid] = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+		}
+		barrier();
+
 		if (my_idx < N) {
-			uint cbase = 4u + my_idx * 32u;
-			my_key = uvec4(staging.words[cbase + 23u], staging.words[cbase + 21u], staging.words[cbase + 20u], staging.words[cbase + 31u]);
-		}
-		uint my_owner = (my_key.w >> 8u) & 0xFFu;
-		uint rank = 0u;
-		for (uint tile_base = 0u; tile_base < N; tile_base += 256u) {
-			uint load_idx = tile_base + tid;
-			if (load_idx < N) {
-				uint lbase = 4u + load_idx * 32u;
-				s_keys[tid] = uvec4(staging.words[lbase + 23u], staging.words[lbase + 21u], staging.words[lbase + 20u], staging.words[lbase + 31u]);
-			} else {
-				s_keys[tid] = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
-			}
-			barrier();
-
-			if (my_idx < N) {
-				uint tile_cnt = min(256u, N - tile_base);
-				if (partitioned_mode) {
-					for (uint j = 0u; j < tile_cnt; ++j) {
-						if (((s_keys[j].w >> 8u) & 0xFFu) == my_owner && beats(s_keys[j], my_key)) {
-							rank++;
-						}
+			uint tile_cnt = min(256u, N - tile_base);
+			if (partitioned_mode) {
+				for (uint j = 0u; j < tile_cnt; ++j) {
+					if (((s_keys[j].w >> 8u) & 0xFFu) == my_owner && beats(s_keys[j], my_key)) {
+						rank++;
 					}
+				}
+			} else {
+				for (uint j = 0u; j < tile_cnt; ++j) {
+					if (beats(s_keys[j], my_key)) {
+						rank++;
+					}
+				}
+			}
+		}
+		barrier();
+	}
+
+	uint out_slot = partitioned_mode ? (((my_key.w >> 16u) & 0xFFu) + rank) : rank;
+	if (my_idx < N && out_slot < reserved) {
+		uint cbase = 4u + my_idx * 32u;
+		vec3 world_pos = vec3(
+				uintBitsToFloat(staging.words[cbase + 0u]),
+				uintBitsToFloat(staging.words[cbase + 1u]),
+				uintBitsToFloat(staging.words[cbase + 2u]));
+		float albedo_mix = uintBitsToFloat(staging.words[cbase + 3u]);
+		vec4 q = vec4(
+				uintBitsToFloat(staging.words[cbase + 4u]),
+				uintBitsToFloat(staging.words[cbase + 5u]),
+				uintBitsToFloat(staging.words[cbase + 6u]),
+				uintBitsToFloat(staging.words[cbase + 7u]));
+		q *= inversesqrt(max(dot(q, q), 1e-12));
+
+		vec3 size_world = max(vec3(1e-4), vec3(
+				uintBitsToFloat(staging.words[cbase + 8u]),
+				uintBitsToFloat(staging.words[cbase + 9u]),
+				uintBitsToFloat(staging.words[cbase + 10u])));
+		float emission_energy = uintBitsToFloat(staging.words[cbase + 11u]);
+		vec4 color_rgba = vec4(
+				uintBitsToFloat(staging.words[cbase + 12u]),
+				uintBitsToFloat(staging.words[cbase + 13u]),
+				uintBitsToFloat(staging.words[cbase + 14u]),
+				uintBitsToFloat(staging.words[cbase + 15u]));
+		float upper_fade = uintBitsToFloat(staging.words[cbase + 16u]);
+		float lower_fade = uintBitsToFloat(staging.words[cbase + 17u]);
+		float normal_fade = uintBitsToFloat(staging.words[cbase + 18u]);
+		uint cull_mask = staging.words[cbase + 19u];
+		uint flags = staging.words[cbase + 22u];
+		vec4 uv_subrect = vec4(
+				uintBitsToFloat(staging.words[cbase + 24u]),
+				uintBitsToFloat(staging.words[cbase + 25u]),
+				uintBitsToFloat(staging.words[cbase + 26u]),
+				uintBitsToFloat(staging.words[cbase + 27u]));
+		float fade_begin = uintBitsToFloat(staging.words[cbase + 28u]);
+		float fade_length = uintBitsToFloat(staging.words[cbase + 29u]);
+
+		float fade = 1.0;
+		if (fade_begin > 0.0 && fade_length > 0.0) {
+			float dist = length(world_pos - params.cam_origin.xyz);
+			if (dist > fade_begin) {
+				if (dist >= fade_begin + fade_length) {
+					fade = 0.0;
 				} else {
-					for (uint j = 0u; j < tile_cnt; ++j) {
-						if (beats(s_keys[j], my_key)) {
-							rank++;
-						}
-					}
+					fade = smoothstep(0.0, 1.0, 1.0 - (dist - fade_begin) / fade_length);
 				}
 			}
-			barrier();
 		}
 
-		uint out_slot = partitioned_mode ? (((my_key.w >> 16u) & 0xFFu) + rank) : rank;
-		if (my_idx < N && out_slot < reserved) {
-			uint cbase = 4u + my_idx * 32u;
-			vec3 world_pos = vec3(
-					uintBitsToFloat(staging.words[cbase + 0u]),
-					uintBitsToFloat(staging.words[cbase + 1u]),
-					uintBitsToFloat(staging.words[cbase + 2u]));
-			float albedo_mix = uintBitsToFloat(staging.words[cbase + 3u]);
-			vec4 q = vec4(
-					uintBitsToFloat(staging.words[cbase + 4u]),
-					uintBitsToFloat(staging.words[cbase + 5u]),
-					uintBitsToFloat(staging.words[cbase + 6u]),
-					uintBitsToFloat(staging.words[cbase + 7u]));
-			q *= inversesqrt(max(dot(q, q), 1e-12));
-
-			vec3 size_world = max(vec3(1e-4), vec3(
-					uintBitsToFloat(staging.words[cbase + 8u]),
-					uintBitsToFloat(staging.words[cbase + 9u]),
-					uintBitsToFloat(staging.words[cbase + 10u])));
-			float emission_energy = uintBitsToFloat(staging.words[cbase + 11u]);
-			vec4 color_rgba = vec4(
-					uintBitsToFloat(staging.words[cbase + 12u]),
-					uintBitsToFloat(staging.words[cbase + 13u]),
-					uintBitsToFloat(staging.words[cbase + 14u]),
-					uintBitsToFloat(staging.words[cbase + 15u]));
-			float upper_fade = uintBitsToFloat(staging.words[cbase + 16u]);
-			float lower_fade = uintBitsToFloat(staging.words[cbase + 17u]);
-			float normal_fade = uintBitsToFloat(staging.words[cbase + 18u]);
-			uint cull_mask = staging.words[cbase + 19u];
-			uint flags = staging.words[cbase + 22u];
-			vec4 uv_subrect = vec4(
-					uintBitsToFloat(staging.words[cbase + 24u]),
-					uintBitsToFloat(staging.words[cbase + 25u]),
-					uintBitsToFloat(staging.words[cbase + 26u]),
-					uintBitsToFloat(staging.words[cbase + 27u]));
-			float fade_begin = uintBitsToFloat(staging.words[cbase + 28u]);
-			float fade_length = uintBitsToFloat(staging.words[cbase + 29u]);
-
-			float fade = 1.0;
-			if (fade_begin > 0.0 && fade_length > 0.0) {
-				float dist = length(world_pos - params.cam_origin.xyz);
-				if (dist > fade_begin) {
-					if (dist >= fade_begin + fade_length) {
-						fade = 0.0;
-					} else {
-						fade = smoothstep(0.0, 1.0, 1.0 - (dist - fade_begin) / fade_length);
-					}
-				}
-			}
-
-			if (fade <= 0.0) {
-				continue;
-			}
-
-			bool has_subuv = (flags & 2u) != 0u;
-			uint atlas_base = my_owner * 4u;
-			vec4 albedo_rect = compose_atlas_rect(emitter_atlas.rects[atlas_base + 0u], uv_subrect, has_subuv);
-			vec4 normal_rect = compose_atlas_rect(emitter_atlas.rects[atlas_base + 1u], uv_subrect, has_subuv);
-			vec4 orm_rect = compose_atlas_rect(emitter_atlas.rects[atlas_base + 2u], uv_subrect, has_subuv);
-			vec4 emission_rect = compose_atlas_rect(emitter_atlas.rects[atlas_base + 3u], uv_subrect, has_subuv);
-
-			// Unit quaternion (x, y, z, w) -> orthonormal rotation matrix R columns:
-			float xx = q.x * q.x;
-			float yy = q.y * q.y;
-			float zz = q.z * q.z;
-			float xy = q.x * q.y;
-			float xz = q.x * q.z;
-			float yz = q.y * q.z;
-			float wx = q.w * q.x;
-			float wy = q.w * q.y;
-			float wz = q.w * q.z;
-
-			vec3 r_col0 = vec3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy));
-			vec3 r_col1 = vec3(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx));
-			vec3 r_col2 = vec3(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy));
-
-			// Exact analytic to_decal_xform = inv(uv_xform) * inv(scale_xform) * inv(xform) * cam_xform:
-			// inv(uv_xform) * inv(scale_xform) = [ diag(1/sx, 2/sy, 1/sz) | (0.5, 0.0, 0.5) ]
-			vec3 inv_s = vec3(1.0 / size_world.x, 2.0 / size_world.y, 1.0 / size_world.z);
-			vec3 c0 = params.cam_xform_col0.xyz;
-			vec3 c1 = params.cam_xform_col1.xyz;
-			vec3 c2 = params.cam_xform_col2.xyz;
-			vec3 delta = params.cam_origin.xyz - world_pos;
-
-			vec4 xform_col0 = vec4(
-					inv_s.x * dot(r_col0, c0),
-					inv_s.y * dot(r_col1, c0),
-					inv_s.z * dot(r_col2, c0),
-					0.0);
-			vec4 xform_col1 = vec4(
-					inv_s.x * dot(r_col0, c1),
-					inv_s.y * dot(r_col1, c1),
-					inv_s.z * dot(r_col2, c1),
-					0.0);
-			vec4 xform_col2 = vec4(
-					inv_s.x * dot(r_col0, c2),
-					inv_s.y * dot(r_col1, c2),
-					inv_s.z * dot(r_col2, c2),
-					0.0);
-			vec4 xform_col3 = vec4(
-					inv_s.x * dot(r_col0, delta) + 0.5,
-					inv_s.y * dot(r_col1, delta),
-					inv_s.z * dot(r_col2, delta) + 0.5,
-					1.0);
-
-			// normal_xform = cam_inv_basis * R (3x4 column-major):
-			vec3 nx_col0 = vec3(
-					dot(params.cam_inv_row0.xyz, r_col0),
-					dot(params.cam_inv_row1.xyz, r_col0),
-					dot(params.cam_inv_row2.xyz, r_col0));
-			vec3 nx_col1 = vec3(
-					dot(params.cam_inv_row0.xyz, r_col1),
-					dot(params.cam_inv_row1.xyz, r_col1),
-					dot(params.cam_inv_row2.xyz, r_col1));
-			vec3 nx_col2 = vec3(
-					dot(params.cam_inv_row0.xyz, r_col2),
-					dot(params.cam_inv_row1.xyz, r_col2),
-					dot(params.cam_inv_row2.xyz, r_col2));
-
-			uint decal_idx = base_decal + out_slot;
-			uint dbase = decal_idx * 60u;
-			write_vec4(dbase + 0u, xform_col0);
-			write_vec4(dbase + 4u, xform_col1);
-			write_vec4(dbase + 8u, xform_col2);
-			write_vec4(dbase + 12u, xform_col3);
-			decals_out.words[dbase + 16u] = floatBitsToUint(2.0 / size_world.x);
-			decals_out.words[dbase + 17u] = floatBitsToUint(2.0 / size_world.y);
-			decals_out.words[dbase + 18u] = floatBitsToUint(2.0 / size_world.z);
-			decals_out.words[dbase + 19u] = floatBitsToUint(albedo_mix);
-			write_vec4(dbase + 20u, albedo_rect);
-			write_vec4(dbase + 24u, normal_rect);
-			write_vec4(dbase + 28u, orm_rect);
-			write_vec4(dbase + 32u, emission_rect);
-			write_vec4(dbase + 36u, vec4(color_rgba.rgb, color_rgba.a * fade));
-			decals_out.words[dbase + 40u] = floatBitsToUint(emission_energy * fade);
-			decals_out.words[dbase + 41u] = cull_mask;
-			decals_out.words[dbase + 42u] = floatBitsToUint(upper_fade);
-			decals_out.words[dbase + 43u] = floatBitsToUint(lower_fade);
-			write_vec4(dbase + 44u, vec4(nx_col0, 0.0));
-			write_vec4(dbase + 48u, vec4(nx_col1, 0.0));
-			write_vec4(dbase + 52u, vec4(nx_col2, 0.0));
-			decals_out.words[dbase + 56u] = floatBitsToUint(nx_col1.x);
-			decals_out.words[dbase + 57u] = floatBitsToUint(nx_col1.y);
-			decals_out.words[dbase + 58u] = floatBitsToUint(nx_col1.z);
-			decals_out.words[dbase + 59u] = floatBitsToUint(normal_fade);
-
-			// ClusterBuilderRD::RenderElementData for ELEMENT_TYPE_DECAL (3u), matching add_box():
-			vec3 bx_origin = vec3(
-					dot(params.cluster_view_row0.xyz, world_pos) + params.cluster_view_row0.w,
-					dot(params.cluster_view_row1.xyz, world_pos) + params.cluster_view_row1.w,
-					dot(params.cluster_view_row2.xyz, world_pos) + params.cluster_view_row2.w);
-			vec3 bx_row0 = vec3(
-					dot(params.cluster_view_row0.xyz, r_col0),
-					dot(params.cluster_view_row0.xyz, r_col1),
-					dot(params.cluster_view_row0.xyz, r_col2));
-			vec3 bx_row1 = vec3(
-					dot(params.cluster_view_row1.xyz, r_col0),
-					dot(params.cluster_view_row1.xyz, r_col1),
-					dot(params.cluster_view_row1.xyz, r_col2));
-			vec3 bx_row2 = vec3(
-					dot(params.cluster_view_row2.xyz, r_col0),
-					dot(params.cluster_view_row2.xyz, r_col1),
-					dot(params.cluster_view_row2.xyz, r_col2));
-
-			vec3 box_scale = size_world * 0.5;
-			float s0 = length(bx_row0);
-			if (s0 > 1e-6) {
-				box_scale.x *= s0;
-				bx_row0 /= s0;
-			}
-			float s1 = length(bx_row1);
-			if (s1 > 1e-6) {
-				box_scale.y *= s1;
-				bx_row1 /= s1;
-			}
-			float s2 = length(bx_row2);
-			if (s2 > 1e-6) {
-				box_scale.z *= s2;
-				bx_row2 /= s2;
-			}
-
-			float box_depth = dot(abs(bx_row2), box_scale);
-			float depth = -bx_origin.z;
-			bool touches_near = false;
-			if (camera_orthogonal) {
-				touches_near = (depth - box_depth) < params.misc_floats.x;
-			} else {
-				vec3 bx_col0 = vec3(bx_row0.x, bx_row1.x, bx_row2.x);
-				vec3 bx_col1 = vec3(bx_row0.y, bx_row1.y, bx_row2.y);
-				vec3 bx_col2 = vec3(bx_row0.z, bx_row1.z, bx_row2.z);
-				vec3 inside = abs(vec3(dot(bx_col0, bx_origin), dot(bx_col1, bx_origin), dot(bx_col2, bx_origin)));
-				touches_near = inside.x < box_scale.x && inside.y < box_scale.y && inside.z < box_scale.z;
-			}
-			bool touches_far = (depth + box_depth) > params.misc_floats.y;
-
-			uint ebase = out_slot * 20u;
-			cluster_elements.words[ebase + 0u] = 3u; // ELEMENT_TYPE_DECAL
-			cluster_elements.words[ebase + 1u] = touches_near ? 1u : 0u;
-			cluster_elements.words[ebase + 2u] = touches_far ? 1u : 0u;
-			cluster_elements.words[ebase + 3u] = decal_idx;
-			cluster_elements.words[ebase + 4u] = floatBitsToUint(bx_row0.x);
-			cluster_elements.words[ebase + 5u] = floatBitsToUint(bx_row0.y);
-			cluster_elements.words[ebase + 6u] = floatBitsToUint(bx_row0.z);
-			cluster_elements.words[ebase + 7u] = floatBitsToUint(bx_origin.x);
-			cluster_elements.words[ebase + 8u] = floatBitsToUint(bx_row1.x);
-			cluster_elements.words[ebase + 9u] = floatBitsToUint(bx_row1.y);
-			cluster_elements.words[ebase + 10u] = floatBitsToUint(bx_row1.z);
-			cluster_elements.words[ebase + 11u] = floatBitsToUint(bx_origin.y);
-			cluster_elements.words[ebase + 12u] = floatBitsToUint(bx_row2.x);
-			cluster_elements.words[ebase + 13u] = floatBitsToUint(bx_row2.y);
-			cluster_elements.words[ebase + 14u] = floatBitsToUint(bx_row2.z);
-			cluster_elements.words[ebase + 15u] = floatBitsToUint(bx_origin.z);
-			cluster_elements.words[ebase + 16u] = floatBitsToUint(box_scale.x);
-			cluster_elements.words[ebase + 17u] = floatBitsToUint(box_scale.y);
-			cluster_elements.words[ebase + 18u] = floatBitsToUint(box_scale.z);
-			cluster_elements.words[ebase + 19u] = 0u;
+		if (fade <= 0.0) {
+			return;
 		}
+
+		bool has_subuv = (flags & 2u) != 0u;
+		uint atlas_base = my_owner * 4u;
+		vec4 albedo_rect = compose_atlas_rect(emitter_atlas.rects[atlas_base + 0u], uv_subrect, has_subuv);
+		vec4 normal_rect = compose_atlas_rect(emitter_atlas.rects[atlas_base + 1u], uv_subrect, has_subuv);
+		vec4 orm_rect = compose_atlas_rect(emitter_atlas.rects[atlas_base + 2u], uv_subrect, has_subuv);
+		vec4 emission_rect = compose_atlas_rect(emitter_atlas.rects[atlas_base + 3u], uv_subrect, has_subuv);
+
+		// Unit quaternion (x, y, z, w) -> orthonormal rotation matrix R columns:
+		float xx = q.x * q.x;
+		float yy = q.y * q.y;
+		float zz = q.z * q.z;
+		float xy = q.x * q.y;
+		float xz = q.x * q.z;
+		float yz = q.y * q.z;
+		float wx = q.w * q.x;
+		float wy = q.w * q.y;
+		float wz = q.w * q.z;
+
+		vec3 r_col0 = vec3(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy));
+		vec3 r_col1 = vec3(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx));
+		vec3 r_col2 = vec3(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy));
+
+		// Exact analytic to_decal_xform = inv(uv_xform) * inv(scale_xform) * inv(xform) * cam_xform:
+		// inv(uv_xform) * inv(scale_xform) = [ diag(1/sx, 2/sy, 1/sz) | (0.5, 0.0, 0.5) ]
+		vec3 inv_s = vec3(1.0 / size_world.x, 2.0 / size_world.y, 1.0 / size_world.z);
+		vec3 c0 = params.cam_xform_col0.xyz;
+		vec3 c1 = params.cam_xform_col1.xyz;
+		vec3 c2 = params.cam_xform_col2.xyz;
+		vec3 delta = params.cam_origin.xyz - world_pos;
+
+		vec4 xform_col0 = vec4(
+				inv_s.x * dot(r_col0, c0),
+				inv_s.y * dot(r_col1, c0),
+				inv_s.z * dot(r_col2, c0),
+				0.0);
+		vec4 xform_col1 = vec4(
+				inv_s.x * dot(r_col0, c1),
+				inv_s.y * dot(r_col1, c1),
+				inv_s.z * dot(r_col2, c1),
+				0.0);
+		vec4 xform_col2 = vec4(
+				inv_s.x * dot(r_col0, c2),
+				inv_s.y * dot(r_col1, c2),
+				inv_s.z * dot(r_col2, c2),
+				0.0);
+		vec4 xform_col3 = vec4(
+				inv_s.x * dot(r_col0, delta) + 0.5,
+				inv_s.y * dot(r_col1, delta),
+				inv_s.z * dot(r_col2, delta) + 0.5,
+				1.0);
+
+		// normal_xform = cam_inv_basis * R (3x4 column-major):
+		vec3 nx_col0 = vec3(
+				dot(params.cam_inv_row0.xyz, r_col0),
+				dot(params.cam_inv_row1.xyz, r_col0),
+				dot(params.cam_inv_row2.xyz, r_col0));
+		vec3 nx_col1 = vec3(
+				dot(params.cam_inv_row0.xyz, r_col1),
+				dot(params.cam_inv_row1.xyz, r_col1),
+				dot(params.cam_inv_row2.xyz, r_col1));
+		vec3 nx_col2 = vec3(
+				dot(params.cam_inv_row0.xyz, r_col2),
+				dot(params.cam_inv_row1.xyz, r_col2),
+				dot(params.cam_inv_row2.xyz, r_col2));
+
+		uint decal_idx = base_decal + out_slot;
+		uint dbase = decal_idx * 60u;
+		write_vec4(dbase + 0u, xform_col0);
+		write_vec4(dbase + 4u, xform_col1);
+		write_vec4(dbase + 8u, xform_col2);
+		write_vec4(dbase + 12u, xform_col3);
+		decals_out.words[dbase + 16u] = floatBitsToUint(2.0 / size_world.x);
+		decals_out.words[dbase + 17u] = floatBitsToUint(2.0 / size_world.y);
+		decals_out.words[dbase + 18u] = floatBitsToUint(2.0 / size_world.z);
+		decals_out.words[dbase + 19u] = floatBitsToUint(albedo_mix);
+		write_vec4(dbase + 20u, albedo_rect);
+		write_vec4(dbase + 24u, normal_rect);
+		write_vec4(dbase + 28u, orm_rect);
+		write_vec4(dbase + 32u, emission_rect);
+		write_vec4(dbase + 36u, vec4(color_rgba.rgb, color_rgba.a * fade));
+		decals_out.words[dbase + 40u] = floatBitsToUint(emission_energy * fade);
+		decals_out.words[dbase + 41u] = cull_mask;
+		decals_out.words[dbase + 42u] = floatBitsToUint(upper_fade);
+		decals_out.words[dbase + 43u] = floatBitsToUint(lower_fade);
+		write_vec4(dbase + 44u, vec4(nx_col0, 0.0));
+		write_vec4(dbase + 48u, vec4(nx_col1, 0.0));
+		write_vec4(dbase + 52u, vec4(nx_col2, 0.0));
+		decals_out.words[dbase + 56u] = floatBitsToUint(nx_col1.x);
+		decals_out.words[dbase + 57u] = floatBitsToUint(nx_col1.y);
+		decals_out.words[dbase + 58u] = floatBitsToUint(nx_col1.z);
+		decals_out.words[dbase + 59u] = floatBitsToUint(normal_fade);
+
+		// ClusterBuilderRD::RenderElementData for ELEMENT_TYPE_DECAL (3u), matching add_box():
+		vec3 bx_origin = vec3(
+				dot(params.cluster_view_row0.xyz, world_pos) + params.cluster_view_row0.w,
+				dot(params.cluster_view_row1.xyz, world_pos) + params.cluster_view_row1.w,
+				dot(params.cluster_view_row2.xyz, world_pos) + params.cluster_view_row2.w);
+		vec3 bx_row0 = vec3(
+				dot(params.cluster_view_row0.xyz, r_col0),
+				dot(params.cluster_view_row0.xyz, r_col1),
+				dot(params.cluster_view_row0.xyz, r_col2));
+		vec3 bx_row1 = vec3(
+				dot(params.cluster_view_row1.xyz, r_col0),
+				dot(params.cluster_view_row1.xyz, r_col1),
+				dot(params.cluster_view_row1.xyz, r_col2));
+		vec3 bx_row2 = vec3(
+				dot(params.cluster_view_row2.xyz, r_col0),
+				dot(params.cluster_view_row2.xyz, r_col1),
+				dot(params.cluster_view_row2.xyz, r_col2));
+
+		vec3 box_scale = size_world * 0.5;
+		float s0 = length(bx_row0);
+		if (s0 > 1e-6) {
+			box_scale.x *= s0;
+			bx_row0 /= s0;
+		}
+		float s1 = length(bx_row1);
+		if (s1 > 1e-6) {
+			box_scale.y *= s1;
+			bx_row1 /= s1;
+		}
+		float s2 = length(bx_row2);
+		if (s2 > 1e-6) {
+			box_scale.z *= s2;
+			bx_row2 /= s2;
+		}
+
+		float box_depth = dot(abs(bx_row2), box_scale);
+		float depth = -bx_origin.z;
+		bool touches_near = false;
+		if (camera_orthogonal) {
+			touches_near = (depth - box_depth) < params.misc_floats.x;
+		} else {
+			vec3 bx_col0 = vec3(bx_row0.x, bx_row1.x, bx_row2.x);
+			vec3 bx_col1 = vec3(bx_row0.y, bx_row1.y, bx_row2.y);
+			vec3 bx_col2 = vec3(bx_row0.z, bx_row1.z, bx_row2.z);
+			vec3 inside = abs(vec3(dot(bx_col0, bx_origin), dot(bx_col1, bx_origin), dot(bx_col2, bx_origin)));
+			touches_near = inside.x < box_scale.x && inside.y < box_scale.y && inside.z < box_scale.z;
+		}
+		bool touches_far = (depth + box_depth) > params.misc_floats.y;
+
+		uint ebase = out_slot * 20u;
+		cluster_elements.words[ebase + 0u] = 3u; // ELEMENT_TYPE_DECAL
+		cluster_elements.words[ebase + 1u] = touches_near ? 1u : 0u;
+		cluster_elements.words[ebase + 2u] = touches_far ? 1u : 0u;
+		cluster_elements.words[ebase + 3u] = decal_idx;
+		cluster_elements.words[ebase + 4u] = floatBitsToUint(bx_row0.x);
+		cluster_elements.words[ebase + 5u] = floatBitsToUint(bx_row0.y);
+		cluster_elements.words[ebase + 6u] = floatBitsToUint(bx_row0.z);
+		cluster_elements.words[ebase + 7u] = floatBitsToUint(bx_origin.x);
+		cluster_elements.words[ebase + 8u] = floatBitsToUint(bx_row1.x);
+		cluster_elements.words[ebase + 9u] = floatBitsToUint(bx_row1.y);
+		cluster_elements.words[ebase + 10u] = floatBitsToUint(bx_row1.z);
+		cluster_elements.words[ebase + 11u] = floatBitsToUint(bx_origin.y);
+		cluster_elements.words[ebase + 12u] = floatBitsToUint(bx_row2.x);
+		cluster_elements.words[ebase + 13u] = floatBitsToUint(bx_row2.y);
+		cluster_elements.words[ebase + 14u] = floatBitsToUint(bx_row2.z);
+		cluster_elements.words[ebase + 15u] = floatBitsToUint(bx_origin.z);
+		cluster_elements.words[ebase + 16u] = floatBitsToUint(box_scale.x);
+		cluster_elements.words[ebase + 17u] = floatBitsToUint(box_scale.y);
+		cluster_elements.words[ebase + 18u] = floatBitsToUint(box_scale.z);
+		cluster_elements.words[ebase + 19u] = 0u;
 	}
 }
 )GLSL";
@@ -874,7 +904,7 @@ Error ParticlesDecalBridgeRD::_ensure_decal_gpu_bridge(RenderingDevice *p_rd) {
 	if (!p_rd) {
 		return ERR_UNAVAILABLE;
 	}
-	if (decal_gpu_bridge_rd == p_rd && decal_harvest_pipeline.is_valid() && decal_topk_emit_pipeline.is_valid() && decal_cluster_blit_pipeline.is_valid()) {
+	if (decal_gpu_bridge_rd == p_rd && decal_harvest_pipeline.is_valid() && decal_clear_pipeline.is_valid() && decal_topk_emit_pipeline.is_valid() && decal_cluster_blit_pipeline.is_valid()) {
 		return OK;
 	}
 	if (decal_gpu_bridge_rd != nullptr && decal_gpu_bridge_rd != p_rd) {
@@ -882,6 +912,7 @@ Error ParticlesDecalBridgeRD::_ensure_decal_gpu_bridge(RenderingDevice *p_rd) {
 			decal_uniform_set_cache[i] = CachedDecalUniformSet{};
 		}
 		decal_harvest_shader = decal_harvest_pipeline = RID();
+		decal_clear_shader = decal_clear_pipeline = RID();
 		decal_topk_emit_shader = decal_topk_emit_pipeline = RID();
 		decal_cluster_blit_shader = decal_cluster_blit_pipeline = RID();
 		decal_candidate_staging_buffer = decal_cluster_elements_buffer = decal_emit_params_ubo = decal_emitter_atlas_rects_buffer = RID();
@@ -889,6 +920,9 @@ Error ParticlesDecalBridgeRD::_ensure_decal_gpu_bridge(RenderingDevice *p_rd) {
 	}
 
 	Error err = compile_decal_bridge_compute_pipeline(*p_rd, kDecalHarvestComputeGLSL, "particle_decal128_harvest", decal_harvest_shader, decal_harvest_pipeline);
+	if (err == OK) {
+		err = compile_decal_bridge_compute_pipeline(*p_rd, kDecalClearComputeGLSL, "particle_decal128_clear", decal_clear_shader, decal_clear_pipeline);
+	}
 	if (err == OK) {
 		err = compile_decal_bridge_compute_pipeline(*p_rd, kDecalTopKEmitComputeGLSL, "particle_decal128_topk_emit", decal_topk_emit_shader, decal_topk_emit_pipeline);
 	}
@@ -952,6 +986,8 @@ void ParticlesDecalBridgeRD::_release_decal_gpu_bridge(RenderingDevice *p_rd) {
 	const RID to_free[] = {
 		decal_harvest_pipeline,
 		decal_harvest_shader,
+		decal_clear_pipeline,
+		decal_clear_shader,
 		decal_topk_emit_pipeline,
 		decal_topk_emit_shader,
 		decal_cluster_blit_pipeline,
@@ -967,6 +1003,7 @@ void ParticlesDecalBridgeRD::_release_decal_gpu_bridge(RenderingDevice *p_rd) {
 		}
 	}
 	decal_harvest_pipeline = decal_harvest_shader = RID();
+	decal_clear_pipeline = decal_clear_shader = RID();
 	decal_topk_emit_pipeline = decal_topk_emit_shader = RID();
 	decal_cluster_blit_pipeline = decal_cluster_blit_shader = RID();
 	decal_candidate_staging_buffer = decal_cluster_elements_buffer = decal_emit_params_ubo = decal_emitter_atlas_rects_buffer = RID();
@@ -1109,7 +1146,8 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 		uint32_t p_max_decals,
 		AtlasRectLookupFn p_atlas_rect_lookup,
 		void *p_atlas_rect_ctx,
-		LocalVector<ReservedGpuDecalBounds> &r_mobile_bounds_out) {
+		LocalVector<ReservedGpuDecalBounds> &r_mobile_bounds_out,
+		uint32_t p_mobile_max_per_mesh) {
 	r_mobile_bounds_out.clear();
 	last_dispatch_barrier_count = 0u;
 	if (active_cluster_context.active) {
@@ -1234,7 +1272,8 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 	if (reserved_decals == 0u) {
 		return 0u;
 	}
-	const bool partitioned_mode = (total_valid_cap <= reserved_decals) && (valid_slots.size() <= MAX_DISPATCH_EMITTERS);
+	const bool mobile_force_active_topk = (p_mobile_max_per_mesh > 0u) && (total_valid_cap > p_mobile_max_per_mesh);
+	const bool partitioned_mode = !mobile_force_active_topk && (total_valid_cap <= reserved_decals) && (valid_slots.size() <= MAX_DISPATCH_EMITTERS);
 
 	RD::Uniform emit_u[5];
 	emit_u[0].uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
@@ -1254,6 +1293,17 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 	emit_u[4].append_id(decal_emitter_atlas_rects_buffer);
 	const RID emit_uset = _acquire_cached_uniform_set(p_rd, decal_topk_emit_shader, emit_u, 5u);
 	if (emit_uset.is_null()) {
+		return 0u;
+	}
+	RD::Uniform clear_u[3];
+	clear_u[0] = emit_u[3];
+	clear_u[0].binding = 0;
+	clear_u[1] = emit_u[1];
+	clear_u[1].binding = 1;
+	clear_u[2] = emit_u[2];
+	clear_u[2].binding = 2;
+	const RID clear_uset = _acquire_cached_uniform_set(p_rd, decal_clear_shader, clear_u, 3u);
+	if (clear_uset.is_null()) {
 		return 0u;
 	}
 
@@ -1331,6 +1381,13 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 
 	{
 		RD::ComputeListID cl = p_rd->compute_list_begin();
+		// Bind and dispatch clear (0-byte push constant) BEFORE harvest (16-byte push constant)
+		// so compute_list_add_barrier(cl) replays a 16-byte push-constant pipeline and never
+		// triggers DEBUG_ENABLED mismatch on a 0-byte pipeline. Clear writes decals_out and
+		// cluster_elements while harvest writes candidate staging, so they are disjoint.
+		p_rd->compute_list_bind_compute_pipeline(cl, decal_clear_pipeline);
+		p_rd->compute_list_bind_uniform_set(cl, clear_uset, 0);
+		p_rd->compute_list_dispatch(cl, 1u, 1u, 1u);
 		p_rd->compute_list_bind_compute_pipeline(cl, decal_harvest_pipeline);
 		for (uint32_t i = 0; i < valid_slots.size(); ++i) {
 			const ValidHarvestSlot &vs = valid_slots[i];
@@ -1347,9 +1404,11 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 		}
 		p_rd->compute_list_add_barrier(cl);
 		last_dispatch_barrier_count = 1u;
+		const uint32_t max_candidates = MIN(total_valid_cap, MAX_STAGED_DECAL_CANDIDATES);
+		const uint32_t emit_groups = MAX(1u, (max_candidates + 255u) / 256u);
 		p_rd->compute_list_bind_compute_pipeline(cl, decal_topk_emit_pipeline);
 		p_rd->compute_list_bind_uniform_set(cl, emit_uset, 0);
-		p_rd->compute_list_dispatch(cl, 1u, 1u, 1u);
+		p_rd->compute_list_dispatch(cl, emit_groups, 1u, 1u);
 		p_rd->compute_list_end();
 	}
 
@@ -1360,7 +1419,7 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 		if (valid_slots.size() == 1u) {
 			const ValidHarvestSlot &vs = valid_slots[0];
 			if (vs.reg.world_bounds.size != Vector3()) {
-				r_mobile_bounds_out.push_back({ vs.reg.world_bounds, p_base_decal_index + vs.emitter_offset, vs.reg.capacity });
+				r_mobile_bounds_out.push_back({ vs.reg.world_bounds, p_base_decal_index + vs.emitter_offset, vs.reg.capacity, false });
 			}
 		} else {
 			// Round-robin rank interleaving across partitioned emitters ensures that
@@ -1376,10 +1435,43 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 				for (uint32_t i = 0; i < valid_slots.size(); ++i) {
 					const ValidHarvestSlot &vs = valid_slots[i];
 					if (rank < vs.reg.capacity && vs.reg.world_bounds.size != Vector3()) {
-						r_mobile_bounds_out.push_back({ vs.reg.world_bounds, p_base_decal_index + vs.emitter_offset + rank, 1u });
+						r_mobile_bounds_out.push_back({ vs.reg.world_bounds, p_base_decal_index + vs.emitter_offset + rank, 1u, false });
 					}
 				}
 			}
+		}
+	} else if (p_mobile_max_per_mesh > 0u) {
+		auto aabb_half_area = [](const AABB &p_b) -> real_t {
+			return p_b.size.x * p_b.size.y + p_b.size.y * p_b.size.z + p_b.size.z * p_b.size.x;
+		};
+		LocalVector<AABB> clusters;
+		clusters.reserve(valid_slots.size());
+		for (uint32_t i = 0; i < valid_slots.size(); ++i) {
+			if (valid_slots[i].reg.world_bounds.size != Vector3()) {
+				clusters.push_back(valid_slots[i].reg.world_bounds);
+			}
+		}
+		while (clusters.size() > p_mobile_max_per_mesh) {
+			uint32_t best_a = 0u;
+			uint32_t best_b = 1u;
+			real_t best_cost = INFINITY;
+			for (uint32_t a = 0; a < clusters.size(); ++a) {
+				const real_t area_a = aabb_half_area(clusters[a]);
+				for (uint32_t b = a + 1u; b < clusters.size(); ++b) {
+					const AABB merged = clusters[a].merge(clusters[b]);
+					const real_t cost = aabb_half_area(merged) - area_a - aabb_half_area(clusters[b]);
+					if (cost < best_cost) {
+						best_cost = cost;
+						best_a = a;
+						best_b = b;
+					}
+				}
+			}
+			clusters[best_a] = clusters[best_a].merge(clusters[best_b]);
+			clusters.remove_at_unordered(best_b);
+		}
+		for (uint32_t ci = 0; ci < clusters.size(); ++ci) {
+			r_mobile_bounds_out.push_back({ clusters[ci], p_base_decal_index, reserved_decals, true });
 		}
 	} else {
 		AABB union_world_bounds;
@@ -1391,7 +1483,7 @@ uint32_t ParticlesDecalBridgeRD::dispatch_registered_external_decals_gpu(
 			}
 		}
 		if (has_bounds) {
-			r_mobile_bounds_out.push_back({ union_world_bounds, p_base_decal_index, reserved_decals });
+			r_mobile_bounds_out.push_back({ union_world_bounds, p_base_decal_index, reserved_decals, true });
 		}
 	}
 	return reserved_decals;

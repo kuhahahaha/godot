@@ -2005,11 +2005,13 @@ void RendererSceneRenderRD::init() {
 }
 
 RendererSceneRenderRD::~RendererSceneRenderRD() {
-	if (cached_particle_depth_slice.slice_texture.is_valid()) {
-		if (RD *rd = RD::get_singleton(); rd && rd->texture_is_valid(cached_particle_depth_slice.slice_texture)) {
-			rd->free_rid(cached_particle_depth_slice.slice_texture);
+	if (RD *rd = RD::get_singleton()) {
+		for (uint32_t i = 0; i < PARTICLE_DEPTH_SLICE_CACHE_SIZE; ++i) {
+			if (cached_particle_depth_slices[i].slice_texture.is_valid() && rd->texture_is_valid(cached_particle_depth_slices[i].slice_texture)) {
+				rd->free_rid(cached_particle_depth_slices[i].slice_texture);
+			}
+			cached_particle_depth_slices[i] = CachedParticleDepthSlice();
 		}
-		cached_particle_depth_slice = CachedParticleDepthSlice();
 	}
 	if (forward_id_storage) {
 		memdelete(forward_id_storage);
@@ -2070,6 +2072,70 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 	cull_argument.reset(); //avoid exit error
 }
 
+RID RendererSceneRenderRD::_acquire_particle_depth_slice_from_cache(
+		RD *p_rd,
+		CachedParticleDepthSlice *p_slots,
+		uint32_t p_slot_count,
+		uint64_t &r_cache_tick,
+		RID p_src_depth,
+		const RD::TextureFormat &p_src_fmt) {
+	if (!p_rd || !p_slots || p_slot_count == 0u || p_src_depth.is_null()) {
+		return RID();
+	}
+	++r_cache_tick;
+	uint32_t hit_idx = UINT32_MAX;
+	uint32_t free_idx = UINT32_MAX;
+	uint32_t lru_idx = 0;
+	uint64_t lru_tick = UINT64_MAX;
+	for (uint32_t i = 0; i < p_slot_count; ++i) {
+		CachedParticleDepthSlice &entry = p_slots[i];
+		if (entry.slice_texture.is_valid() && !p_rd->texture_is_valid(entry.slice_texture)) {
+			entry = CachedParticleDepthSlice();
+		}
+		if (entry.slice_texture.is_null()) {
+			if (free_idx == UINT32_MAX) {
+				free_idx = i;
+			}
+			continue;
+		}
+		if (entry.source_texture == p_src_depth &&
+				entry.width == p_src_fmt.width &&
+				entry.height == p_src_fmt.height &&
+				entry.format == p_src_fmt.format &&
+				entry.texture_type == p_src_fmt.texture_type &&
+				entry.array_layers == p_src_fmt.array_layers) {
+			hit_idx = i;
+			break;
+		}
+		if (entry.last_used_tick < lru_tick) {
+			lru_tick = entry.last_used_tick;
+			lru_idx = i;
+		}
+	}
+	if (hit_idx == UINT32_MAX) {
+		const uint32_t target_idx = (free_idx != UINT32_MAX) ? free_idx : lru_idx;
+		CachedParticleDepthSlice &slot = p_slots[target_idx];
+		if (slot.slice_texture.is_valid() && p_rd->texture_is_valid(slot.slice_texture)) {
+			p_rd->free_rid(slot.slice_texture);
+		}
+		slot = CachedParticleDepthSlice();
+		const RID slice = p_rd->texture_create_shared_from_slice(RD::TextureView(), p_src_depth, 0u, 0u, 1u, RD::TEXTURE_SLICE_2D);
+		if (slice.is_null()) {
+			return RID();
+		}
+		slot.source_texture = p_src_depth;
+		slot.slice_texture = slice;
+		slot.width = p_src_fmt.width;
+		slot.height = p_src_fmt.height;
+		slot.format = p_src_fmt.format;
+		slot.texture_type = p_src_fmt.texture_type;
+		slot.array_layers = p_src_fmt.array_layers;
+		hit_idx = target_idx;
+	}
+	p_slots[hit_idx].last_used_tick = r_cache_tick;
+	return p_slots[hit_idx].slice_texture;
+}
+
 void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, const RenderDataRD *p_render_data, bool p_is_reflection_probe) {
 	if (!p_rd || !p_render_data || p_is_reflection_probe || p_render_data->render_buffers.is_null() || !copy_effects) {
 		return;
@@ -2122,32 +2188,16 @@ void RendererSceneRenderRD::capture_particle_scene_depth_snapshot(RD *p_rd, cons
 			src_fmt.format == RD::DATA_FORMAT_D16_UNORM_S8_UINT ||
 			src_fmt.texture_type != RD::TEXTURE_TYPE_2D ||
 			src_fmt.array_layers > 1u) {
-		const bool cache_valid = cached_particle_depth_slice.slice_texture.is_valid() &&
-				cached_particle_depth_slice.source_texture == src_depth &&
-				cached_particle_depth_slice.width == src_fmt.width &&
-				cached_particle_depth_slice.height == src_fmt.height &&
-				cached_particle_depth_slice.format == src_fmt.format &&
-				cached_particle_depth_slice.texture_type == src_fmt.texture_type &&
-				cached_particle_depth_slice.array_layers == src_fmt.array_layers &&
-				p_rd->texture_is_valid(cached_particle_depth_slice.slice_texture);
-		if (!cache_valid) {
-			if (cached_particle_depth_slice.slice_texture.is_valid() && p_rd->texture_is_valid(cached_particle_depth_slice.slice_texture)) {
-				p_rd->free_rid(cached_particle_depth_slice.slice_texture);
-			}
-			cached_particle_depth_slice = CachedParticleDepthSlice();
-			const RID slice = p_rd->texture_create_shared_from_slice(RD::TextureView(), src_depth, 0u, 0u, 1u, RD::TEXTURE_SLICE_2D);
-			if (slice.is_null()) {
-				return;
-			}
-			cached_particle_depth_slice.source_texture = src_depth;
-			cached_particle_depth_slice.slice_texture = slice;
-			cached_particle_depth_slice.width = src_fmt.width;
-			cached_particle_depth_slice.height = src_fmt.height;
-			cached_particle_depth_slice.format = src_fmt.format;
-			cached_particle_depth_slice.texture_type = src_fmt.texture_type;
-			cached_particle_depth_slice.array_layers = src_fmt.array_layers;
+		src_depth_view = _acquire_particle_depth_slice_from_cache(
+				p_rd,
+				cached_particle_depth_slices,
+				PARTICLE_DEPTH_SLICE_CACHE_SIZE,
+				particle_depth_slice_cache_tick,
+				src_depth,
+				src_fmt);
+		if (src_depth_view.is_null()) {
+			return;
 		}
-		src_depth_view = cached_particle_depth_slice.slice_texture;
 	}
 
 	const bool wants_normal = collision_scene->has_pending_depth_snapshot_normal_request(viewport, frame_number);

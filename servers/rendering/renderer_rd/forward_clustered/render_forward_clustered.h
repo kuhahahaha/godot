@@ -553,6 +553,7 @@ private:
 
 	struct GeometryInstanceData;
 	class GeometryInstanceForwardClustered;
+	static float _effective_force_alpha(const GeometryInstanceForwardClustered *p_instance);
 
 	struct GeometryInstanceLightmapSH {
 		Color sh[9];

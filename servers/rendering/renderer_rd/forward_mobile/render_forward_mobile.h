@@ -527,7 +527,11 @@ private:
 			struct {
 				uint32_t lod_index : 8;
 				uint32_t uses_lightmap : 1;
-				uint32_t reserved : 23;
+				uint32_t particle_counts_valid : 1;
+				uint32_t particle_omni_count : 4;
+				uint32_t particle_spot_count : 4;
+				uint32_t particle_has_decal : 1;
+				uint32_t reserved : 13;
 			};
 			uint32_t value;
 		};
@@ -763,7 +767,14 @@ protected:
 
 	ForwardIDStorageMobile *forward_id_storage_mobile = nullptr;
 
-	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceForwardMobile *p_instance);
+	struct ParticleLightDecalCounts {
+		uint8_t omni = 0;
+		uint8_t spot = 0;
+		uint8_t decal = 0;
+		bool valid = false;
+	};
+
+	void fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceForwardMobile *p_instance, ParticleLightDecalCounts *r_counts = nullptr);
 
 	virtual RendererRD::ForwardIDStorage *create_forward_id_storage() override {
 		forward_id_storage_mobile = memnew(ForwardIDStorageMobile);

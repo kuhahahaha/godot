@@ -1393,7 +1393,8 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 			}
 		}
 
-		fade_alpha *= inst->force_alpha * inst->parent_fade_alpha;
+		const float effective_force_alpha = _effective_force_alpha(inst);
+		fade_alpha *= effective_force_alpha * inst->parent_fade_alpha;
 
 		flags = (flags & ~INSTANCE_DATA_FLAGS_FADE_MASK) | (uint32_t(fade_alpha * 255.0) << INSTANCE_DATA_FLAGS_FADE_SHIFT);
 
@@ -5146,7 +5147,8 @@ void RenderForwardClustered::_append_late_generated_alpha_surfaces(const RenderD
 		const bool uses_lightmap = (inst->flags_cache & (INSTANCE_DATA_FLAG_USE_LIGHTMAP | INSTANCE_DATA_FLAG_USE_LIGHTMAP_CAPTURE)) != 0;
 		const bool uses_gi = !uses_lightmap && ((inst->flags_cache & (INSTANCE_DATA_FLAG_USE_VOXEL_GI | INSTANCE_DATA_FLAG_USE_SDFGI)) != 0 || p_using_opaque_gi);
 		const uint32_t fade_byte = (inst->flags_cache & INSTANCE_DATA_FLAGS_FADE_MASK) >> INSTANCE_DATA_FLAGS_FADE_SHIFT;
-		const bool force_alpha = overdraw_alpha || (float(fade_byte) / 255.0f < FADE_ALPHA_PASS_THRESHOLD);
+		const bool is_particles = inst->data && inst->data->base_type == RSE::INSTANCE_PARTICLES;
+		const bool force_alpha = overdraw_alpha || (!is_particles && (float(fade_byte) / 255.0f < FADE_ALPHA_PASS_THRESHOLD));
 		while (surf) {
 			if (!RenderDataRD::admission_succeeded(p_render_data->admit_surface_status(surf->material_generation))) {
 				surf = surf->next;
@@ -5690,9 +5692,18 @@ void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePi
 	}
 }
 
+float RenderForwardClustered::_effective_force_alpha(const GeometryInstanceForwardClustered *p_instance) {
+	if (!p_instance) {
+		return 1.0f;
+	}
+	const bool is_particles = p_instance->data && p_instance->data->base_type == RSE::INSTANCE_PARTICLES;
+	return is_particles ? 1.0f : p_instance->force_alpha;
+}
+
 void RenderForwardClustered::_mesh_generate_all_pipelines_for_surface_cache(GeometryInstanceSurfaceDataCache *p_surface_cache, const GlobalPipelineData &p_global) {
 	bool uses_alpha_pass = (p_surface_cache->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) != 0;
-	float multiplied_fade_alpha = p_surface_cache->owner->force_alpha * p_surface_cache->owner->parent_fade_alpha;
+	const float effective_force_alpha = _effective_force_alpha(p_surface_cache->owner);
+	float multiplied_fade_alpha = effective_force_alpha * p_surface_cache->owner->parent_fade_alpha;
 	bool uses_fade = (multiplied_fade_alpha < FADE_ALPHA_PASS_THRESHOLD) || p_surface_cache->owner->fade_near || p_surface_cache->owner->fade_far;
 	SurfacePipelineData surface;
 	surface.mesh_surface = p_surface_cache->surface;

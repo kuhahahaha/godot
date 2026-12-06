@@ -1018,7 +1018,7 @@ layout(set = 0, binding = 2, std430) buffer CandidateStaging {
 } staging;
 
 layout(push_constant, std430) uniform PushParams {
-	uint slot_cap_and_offset; // low 16 = slot_capacity (<= 256), high 16 = emitter_offset (partitioned) or 0 (global)
+	uint slot_cap_and_offset; // low 16 = slot_capacity (<= 256), bits [23:16] = omni_offset, bits [31:24] = spot_offset
 	uint max_staged_and_ord;  // low 16 = max_staged (<= 8192), high 16 = emitter_ordinal
 	uint seq_lo;
 	uint seq_hi;
@@ -1045,7 +1045,8 @@ float clean_f32(uint u) {
 void main() {
 	uint tid = gl_LocalInvocationID.x;
 	uint slot_capacity = push_params.slot_cap_and_offset & 0xFFFFu;
-	uint emitter_offset = (push_params.slot_cap_and_offset >> 16u) & 0xFFu;
+	uint omni_offset = (push_params.slot_cap_and_offset >> 16u) & 0xFFu;
+	uint spot_offset = (push_params.slot_cap_and_offset >> 24u) & 0xFFu;
 	uint max_staged = push_params.max_staged_and_ord & 0xFFFFu;
 	uint emitter_ordinal = push_params.max_staged_and_ord >> 16u;
 
@@ -1158,9 +1159,86 @@ void main() {
 			// Deterministic provenance word (18-word staging stride preserves w[15] = spot_dir_oct32):
 			// Partitioned mode: bits [23:16]=emitter_offset, [15:8]=emitter_ordinal, [7:0]=tid.
 			// Global Top-K mode: emitter_offset==0, bits [23:8]=emitter_ordinal, [7:0]=tid.
-			staging.words[dst_base + 16u] = (emitter_offset << 16u) | (emitter_ordinal << 8u) | tid;
+			uint slot_emitter_offset = ((w[10] & 4u) != 0u) ? spot_offset : omni_offset;
+			staging.words[dst_base + 16u] = (slot_emitter_offset << 16u) | (emitter_ordinal << 8u) | tid;
 			staging.words[dst_base + 17u] = 0u;
 		}
+	}
+}
+)GLSL";
+
+static const char *kLightClearComputeGLSL = R"GLSL(#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform EmitParams {
+	vec4 light_view_row0;
+	vec4 light_view_row1;
+	vec4 light_view_row2;
+	vec4 cluster_view_row0;
+	vec4 cluster_view_row1;
+	vec4 cluster_view_row2;
+	vec4 cluster_ortho_row0;
+	vec4 cluster_ortho_row1;
+	vec4 cluster_ortho_row2;
+	vec4 misc_floats;
+	uvec4 counts;
+	uvec4 counts2;
+} params;
+
+layout(set = 0, binding = 1, std430) buffer OmniLights {
+	uint words[];
+} omni_lights;
+
+layout(set = 0, binding = 2, std430) buffer ClusterElements {
+	uint words[];
+} cluster_elements;
+
+layout(set = 0, binding = 3, std430) buffer SpotLights {
+	uint words[];
+} spot_lights;
+
+layout(set = 0, binding = 4, std430) buffer SpotClusterElements {
+	uint words[];
+} spot_cluster_elements;
+
+void main() {
+	uint tid = gl_LocalInvocationID.x;
+	uint base_omni = params.counts.x;
+	uint reserved_omni = params.counts.y;
+	uint base_spot = params.counts2.x;
+	uint reserved_spot = params.counts2.y;
+
+	for (uint s = tid; s < reserved_omni; s += 256u) {
+		uint omni_base = (base_omni + s) * 56u;
+		for (uint i = 0u; i < 56u; ++i) {
+			omni_lights.words[omni_base + i] = 0u;
+		}
+		uint elem_base = s * 20u;
+		for (uint i = 0u; i < 20u; ++i) {
+			cluster_elements.words[elem_base + i] = 0u;
+		}
+		cluster_elements.words[elem_base + 3u] = base_omni + s;
+		cluster_elements.words[elem_base + 4u] = floatBitsToUint(1.0);
+		cluster_elements.words[elem_base + 9u] = floatBitsToUint(1.0);
+		cluster_elements.words[elem_base + 14u] = floatBitsToUint(1.0);
+		cluster_elements.words[elem_base + 15u] = floatBitsToUint(params.misc_floats.y + 16.0);
+	}
+	for (uint s = tid; s < reserved_spot; s += 256u) {
+		uint spot_base = (base_spot + s) * 56u;
+		for (uint i = 0u; i < 56u; ++i) {
+			spot_lights.words[spot_base + i] = 0u;
+		}
+		uint elem_base = s * 20u;
+		for (uint i = 0u; i < 20u; ++i) {
+			spot_cluster_elements.words[elem_base + i] = 0u;
+		}
+		spot_cluster_elements.words[elem_base + 0u] = 1u; // ELEMENT_TYPE_SPOT_LIGHT
+		spot_cluster_elements.words[elem_base + 3u] = base_spot + s;
+		spot_cluster_elements.words[elem_base + 4u] = floatBitsToUint(1.0);
+		spot_cluster_elements.words[elem_base + 9u] = floatBitsToUint(1.0);
+		spot_cluster_elements.words[elem_base + 14u] = floatBitsToUint(1.0);
+		spot_cluster_elements.words[elem_base + 15u] = floatBitsToUint(params.misc_floats.y + 16.0);
+		spot_cluster_elements.words[elem_base + 19u] = 1u; // has_wide_spot_angle (conservative sphere)
 	}
 }
 )GLSL";
@@ -1236,6 +1314,7 @@ vec3 oct32_decode(uint packed) {
 
 void main() {
 	uint tid = gl_LocalInvocationID.x;
+	uint my_idx = gl_GlobalInvocationID.x;
 	uint base_omni = params.counts.x;
 	uint reserved_omni = params.counts.y;
 	uint base_spot = params.counts2.x;
@@ -1244,233 +1323,196 @@ void main() {
 	if (tid == 0u) {
 		s_total_candidates = min(staging.words[0], params.counts.z);
 	}
-
-	if (tid < reserved_omni) {
-		uint omni_base = (base_omni + tid) * 56u;
-		for (uint i = 0u; i < 56u; ++i) {
-			omni_lights.words[omni_base + i] = 0u;
-		}
-		uint elem_base = tid * 20u;
-		for (uint i = 0u; i < 20u; ++i) {
-			cluster_elements.words[elem_base + i] = 0u;
-		}
-		cluster_elements.words[elem_base + 3u] = base_omni + tid;
-		cluster_elements.words[elem_base + 4u] = floatBitsToUint(1.0);
-		cluster_elements.words[elem_base + 9u] = floatBitsToUint(1.0);
-		cluster_elements.words[elem_base + 14u] = floatBitsToUint(1.0);
-		cluster_elements.words[elem_base + 15u] = floatBitsToUint(params.misc_floats.y + 16.0);
-	}
-	if (tid < reserved_spot) {
-		uint spot_base = (base_spot + tid) * 56u;
-		for (uint i = 0u; i < 56u; ++i) {
-			spot_lights.words[spot_base + i] = 0u;
-		}
-		uint elem_base = tid * 20u;
-		for (uint i = 0u; i < 20u; ++i) {
-			spot_cluster_elements.words[elem_base + i] = 0u;
-		}
-		spot_cluster_elements.words[elem_base + 0u] = 1u; // ELEMENT_TYPE_SPOT_LIGHT
-		spot_cluster_elements.words[elem_base + 3u] = base_spot + tid;
-		spot_cluster_elements.words[elem_base + 4u] = floatBitsToUint(1.0);
-		spot_cluster_elements.words[elem_base + 9u] = floatBitsToUint(1.0);
-		spot_cluster_elements.words[elem_base + 14u] = floatBitsToUint(1.0);
-		spot_cluster_elements.words[elem_base + 15u] = floatBitsToUint(params.misc_floats.y + 16.0);
-		spot_cluster_elements.words[elem_base + 19u] = 1u; // has_wide_spot_angle (conservative sphere)
-	}
-	memoryBarrierBuffer();
 	barrier();
 
 	uint N = s_total_candidates;
-	if (N == 0u || (reserved_omni == 0u && reserved_spot == 0u)) {
+	if (N == 0u || (reserved_omni == 0u && reserved_spot == 0u) || (gl_WorkGroupID.x * 256u) >= N) {
 		return;
 	}
 	bool camera_orthogonal = (params.counts.w & 1u) != 0u;
 	bool partitioned_omni = (params.counts.w & 2u) != 0u;
 	bool partitioned_spot = (params.counts.w & 4u) != 0u;
 
-	for (uint outer_base = 0u; outer_base < N; outer_base += 256u) {
-		uint my_idx = outer_base + tid;
-		uvec4 my_key = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x7FFFFFFFu);
-		bool my_is_spot = false;
-		uint my_kind_bit = 0u;
-		if (my_idx < N) {
-			uint cbase = 4u + my_idx * 18u;
-			my_is_spot = (staging.words[cbase + 10u] & 4u) != 0u;
-			my_kind_bit = my_is_spot ? 0x80000000u : 0u;
-			uint prov = staging.words[cbase + 16u] & 0x7FFFFFFFu;
-			my_key = uvec4(staging.words[cbase + 11u] & 0xFFFFu, staging.words[cbase + 9u], staging.words[cbase + 8u], prov | my_kind_bit);
+	uvec4 my_key = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x7FFFFFFFu);
+	bool my_is_spot = false;
+	uint my_kind_bit = 0u;
+	if (my_idx < N) {
+		uint cbase = 4u + my_idx * 18u;
+		my_is_spot = (staging.words[cbase + 10u] & 4u) != 0u;
+		my_kind_bit = my_is_spot ? 0x80000000u : 0u;
+		uint prov = staging.words[cbase + 16u] & 0x7FFFFFFFu;
+		my_key = uvec4(staging.words[cbase + 11u] & 0xFFFFu, staging.words[cbase + 9u], staging.words[cbase + 8u], prov | my_kind_bit);
+	}
+	bool my_partitioned = my_is_spot ? partitioned_spot : partitioned_omni;
+	uint my_owner = (my_key.w >> 8u) & 0xFFu;
+	uint rank = 0u;
+	for (uint tile_base = 0u; tile_base < N; tile_base += 256u) {
+		uint load_idx = tile_base + tid;
+		if (load_idx < N) {
+			uint lbase = 4u + load_idx * 18u;
+			uint lkind_bit = ((staging.words[lbase + 10u] & 4u) != 0u) ? 0x80000000u : 0u;
+			uint lprov = staging.words[lbase + 16u] & 0x7FFFFFFFu;
+			s_keys[tid] = uvec4(staging.words[lbase + 11u] & 0xFFFFu, staging.words[lbase + 9u], staging.words[lbase + 8u], lprov | lkind_bit);
+		} else {
+			s_keys[tid] = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x7FFFFFFFu);
 		}
-		bool my_partitioned = my_is_spot ? partitioned_spot : partitioned_omni;
-		uint my_owner = (my_key.w >> 8u) & 0xFFu;
-		uint rank = 0u;
-		for (uint tile_base = 0u; tile_base < N; tile_base += 256u) {
-			uint load_idx = tile_base + tid;
-			if (load_idx < N) {
-				uint lbase = 4u + load_idx * 18u;
-				uint lkind_bit = ((staging.words[lbase + 10u] & 4u) != 0u) ? 0x80000000u : 0u;
-				uint lprov = staging.words[lbase + 16u] & 0x7FFFFFFFu;
-				s_keys[tid] = uvec4(staging.words[lbase + 11u] & 0xFFFFu, staging.words[lbase + 9u], staging.words[lbase + 8u], lprov | lkind_bit);
-			} else {
-				s_keys[tid] = uvec4(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x7FFFFFFFu);
-			}
-			barrier();
+		barrier();
 
-			if (my_idx < N) {
-				uint tile_cnt = min(256u, N - tile_base);
-				if (my_partitioned) {
-					for (uint j = 0u; j < tile_cnt; ++j) {
-						if ((s_keys[j].w & 0x80000000u) == my_kind_bit &&
-								((s_keys[j].w >> 8u) & 0xFFu) == my_owner &&
-								beats(s_keys[j], my_key)) {
-							rank++;
-						}
+		if (my_idx < N) {
+			uint tile_cnt = min(256u, N - tile_base);
+			if (my_partitioned) {
+				for (uint j = 0u; j < tile_cnt; ++j) {
+					if ((s_keys[j].w & 0x80000000u) == my_kind_bit &&
+							((s_keys[j].w >> 8u) & 0xFFu) == my_owner &&
+							beats(s_keys[j], my_key)) {
+						rank++;
 					}
-				} else {
-					for (uint j = 0u; j < tile_cnt; ++j) {
-						if ((s_keys[j].w & 0x80000000u) == my_kind_bit && beats(s_keys[j], my_key)) {
-							rank++;
-						}
+				}
+			} else {
+				for (uint j = 0u; j < tile_cnt; ++j) {
+					if ((s_keys[j].w & 0x80000000u) == my_kind_bit && beats(s_keys[j], my_key)) {
+						rank++;
 					}
 				}
 			}
-			barrier();
 		}
+		barrier();
+	}
 
-		uint out_slot = my_partitioned ? (((my_key.w >> 16u) & 0xFFu) + rank) : rank;
-		uint kind_reserved = my_is_spot ? reserved_spot : reserved_omni;
-		if (my_idx < N && out_slot < kind_reserved) {
-			uint cbase = 4u + my_idx * 18u;
-			vec3 world_pos = vec3(
-					uintBitsToFloat(staging.words[cbase + 0u]),
-					uintBitsToFloat(staging.words[cbase + 1u]),
-					uintBitsToFloat(staging.words[cbase + 2u]));
-			float radius = max(0.001, uintBitsToFloat(staging.words[cbase + 3u]));
-			vec3 color_hdr = vec3(
-					uintBitsToFloat(staging.words[cbase + 4u]),
-					uintBitsToFloat(staging.words[cbase + 5u]),
-					uintBitsToFloat(staging.words[cbase + 6u]));
-			float raw_atten = uintBitsToFloat(staging.words[cbase + 7u]);
-			float atten = (raw_atten > 0.0) ? raw_atten : 1.0;
-			float spec_scale = uintBitsToFloat(staging.words[cbase + 12u]);
-			float diff_scale = uintBitsToFloat(staging.words[cbase + 13u]);
-			float vol_fog = uintBitsToFloat(staging.words[cbase + 14u]);
-			float exposure = params.misc_floats.x;
+	uint out_slot = my_partitioned ? (((my_key.w >> 16u) & 0xFFu) + rank) : rank;
+	uint kind_reserved = my_is_spot ? reserved_spot : reserved_omni;
+	if (my_idx < N && out_slot < kind_reserved) {
+		uint cbase = 4u + my_idx * 18u;
+		vec3 world_pos = vec3(
+				uintBitsToFloat(staging.words[cbase + 0u]),
+				uintBitsToFloat(staging.words[cbase + 1u]),
+				uintBitsToFloat(staging.words[cbase + 2u]));
+		float radius = max(0.001, uintBitsToFloat(staging.words[cbase + 3u]));
+		vec3 color_hdr = vec3(
+				uintBitsToFloat(staging.words[cbase + 4u]),
+				uintBitsToFloat(staging.words[cbase + 5u]),
+				uintBitsToFloat(staging.words[cbase + 6u]));
+		float raw_atten = uintBitsToFloat(staging.words[cbase + 7u]);
+		float atten = max(raw_atten, 0.0);
+		float spec_scale = uintBitsToFloat(staging.words[cbase + 12u]);
+		float diff_scale = uintBitsToFloat(staging.words[cbase + 13u]);
+		float vol_fog = uintBitsToFloat(staging.words[cbase + 14u]);
+		float exposure = params.misc_floats.x;
 
-			vec3 light_view_pos = vec3(
-					dot(params.light_view_row0.xyz, world_pos) + params.light_view_row0.w,
-					dot(params.light_view_row1.xyz, world_pos) + params.light_view_row1.w,
-					dot(params.light_view_row2.xyz, world_pos) + params.light_view_row2.w);
-			vec3 final_col = color_hdr * (diff_scale * exposure);
+		vec3 light_view_pos = vec3(
+				dot(params.light_view_row0.xyz, world_pos) + params.light_view_row0.w,
+				dot(params.light_view_row1.xyz, world_pos) + params.light_view_row1.w,
+				dot(params.light_view_row2.xyz, world_pos) + params.light_view_row2.w);
+		vec3 final_col = color_hdr * (diff_scale * exposure);
 
-			vec3 cluster_pos = vec3(
-					dot(params.cluster_view_row0.xyz, world_pos) + params.cluster_view_row0.w,
-					dot(params.cluster_view_row1.xyz, world_pos) + params.cluster_view_row1.w,
-					dot(params.cluster_view_row2.xyz, world_pos) + params.cluster_view_row2.w);
-			float sphere_overfit = params.misc_floats.w;
-			float cluster_scale = params.cluster_ortho_row0.w;
-			float r_elem = radius * cluster_scale * sphere_overfit;
-			float depth = -cluster_pos.z;
-			bool touches_near = false;
-			if (camera_orthogonal) {
-				touches_near = (depth - r_elem) < params.misc_floats.y;
-			} else {
-				float r2 = r_elem * sphere_overfit;
-				touches_near = dot(cluster_pos, cluster_pos) < (r2 * r2);
-			}
-			bool touches_far = (depth + r_elem) > params.misc_floats.z;
+		vec3 cluster_pos = vec3(
+				dot(params.cluster_view_row0.xyz, world_pos) + params.cluster_view_row0.w,
+				dot(params.cluster_view_row1.xyz, world_pos) + params.cluster_view_row1.w,
+				dot(params.cluster_view_row2.xyz, world_pos) + params.cluster_view_row2.w);
+		float sphere_overfit = params.misc_floats.w;
+		float cluster_scale = params.cluster_ortho_row0.w;
+		float r_elem = radius * cluster_scale * sphere_overfit;
+		float depth = -cluster_pos.z;
+		bool touches_near = false;
+		if (camera_orthogonal) {
+			touches_near = (depth - r_elem) < params.misc_floats.y;
+		} else {
+			float r2 = r_elem * sphere_overfit;
+			touches_near = dot(cluster_pos, cluster_pos) < (r2 * r2);
+		}
+		bool touches_far = (depth + r_elem) > params.misc_floats.z;
 
-			uint ebase = out_slot * 20u;
-			if (!my_is_spot) {
-				uint omni_idx = base_omni + out_slot;
-				uint obase = omni_idx * 56u;
-				omni_lights.words[obase + 0u] = floatBitsToUint(light_view_pos.x);
-				omni_lights.words[obase + 1u] = floatBitsToUint(light_view_pos.y);
-				omni_lights.words[obase + 2u] = floatBitsToUint(light_view_pos.z);
-				omni_lights.words[obase + 3u] = floatBitsToUint(1.0 / radius);
-				omni_lights.words[obase + 8u] = floatBitsToUint(final_col.r);
-				omni_lights.words[obase + 9u] = floatBitsToUint(final_col.g);
-				omni_lights.words[obase + 10u] = floatBitsToUint(final_col.b);
-				omni_lights.words[obase + 11u] = floatBitsToUint(atten);
-				omni_lights.words[obase + 20u] = floatBitsToUint(spec_scale);
-				omni_lights.words[obase + 49u] = 0xFFFFFFFFu;
-				omni_lights.words[obase + 50u] = floatBitsToUint(vol_fog);
+		uint ebase = out_slot * 20u;
+		if (!my_is_spot) {
+			uint omni_idx = base_omni + out_slot;
+			uint obase = omni_idx * 56u;
+			omni_lights.words[obase + 0u] = floatBitsToUint(light_view_pos.x);
+			omni_lights.words[obase + 1u] = floatBitsToUint(light_view_pos.y);
+			omni_lights.words[obase + 2u] = floatBitsToUint(light_view_pos.z);
+			omni_lights.words[obase + 3u] = floatBitsToUint(1.0 / radius);
+			omni_lights.words[obase + 8u] = floatBitsToUint(final_col.r);
+			omni_lights.words[obase + 9u] = floatBitsToUint(final_col.g);
+			omni_lights.words[obase + 10u] = floatBitsToUint(final_col.b);
+			omni_lights.words[obase + 11u] = floatBitsToUint(atten);
+			omni_lights.words[obase + 20u] = floatBitsToUint(spec_scale);
+			omni_lights.words[obase + 49u] = 0xFFFFFFFFu;
+			omni_lights.words[obase + 50u] = floatBitsToUint(vol_fog);
 
-				cluster_elements.words[ebase + 0u] = 0u;
-				cluster_elements.words[ebase + 1u] = touches_near ? 1u : 0u;
-				cluster_elements.words[ebase + 2u] = touches_far ? 1u : 0u;
-				cluster_elements.words[ebase + 3u] = omni_idx;
-				cluster_elements.words[ebase + 4u] = floatBitsToUint(params.cluster_ortho_row0.x);
-				cluster_elements.words[ebase + 5u] = floatBitsToUint(params.cluster_ortho_row0.y);
-				cluster_elements.words[ebase + 6u] = floatBitsToUint(params.cluster_ortho_row0.z);
-				cluster_elements.words[ebase + 7u] = floatBitsToUint(cluster_pos.x);
-				cluster_elements.words[ebase + 8u] = floatBitsToUint(params.cluster_ortho_row1.x);
-				cluster_elements.words[ebase + 9u] = floatBitsToUint(params.cluster_ortho_row1.y);
-				cluster_elements.words[ebase + 10u] = floatBitsToUint(params.cluster_ortho_row1.z);
-				cluster_elements.words[ebase + 11u] = floatBitsToUint(cluster_pos.y);
-				cluster_elements.words[ebase + 12u] = floatBitsToUint(params.cluster_ortho_row2.x);
-				cluster_elements.words[ebase + 13u] = floatBitsToUint(params.cluster_ortho_row2.y);
-				cluster_elements.words[ebase + 14u] = floatBitsToUint(params.cluster_ortho_row2.z);
-				cluster_elements.words[ebase + 15u] = floatBitsToUint(cluster_pos.z);
-				cluster_elements.words[ebase + 16u] = floatBitsToUint(r_elem);
-				cluster_elements.words[ebase + 17u] = floatBitsToUint(r_elem);
-				cluster_elements.words[ebase + 18u] = floatBitsToUint(r_elem);
-				cluster_elements.words[ebase + 19u] = 0u;
-			} else {
-				vec3 world_dir = oct32_decode(staging.words[cbase + 15u]);
-				vec3 raw_view_dir = vec3(
-						dot(params.light_view_row0.xyz, world_dir),
-						dot(params.light_view_row1.xyz, world_dir),
-						dot(params.light_view_row2.xyz, world_dir));
-				float vlen = length(raw_view_dir);
-				vec3 light_view_dir = (vlen > 1e-6) ? (raw_view_dir / vlen) : vec3(0.0, 0.0, -1.0);
+			cluster_elements.words[ebase + 0u] = 0u;
+			cluster_elements.words[ebase + 1u] = touches_near ? 1u : 0u;
+			cluster_elements.words[ebase + 2u] = touches_far ? 1u : 0u;
+			cluster_elements.words[ebase + 3u] = omni_idx;
+			cluster_elements.words[ebase + 4u] = floatBitsToUint(params.cluster_ortho_row0.x);
+			cluster_elements.words[ebase + 5u] = floatBitsToUint(params.cluster_ortho_row0.y);
+			cluster_elements.words[ebase + 6u] = floatBitsToUint(params.cluster_ortho_row0.z);
+			cluster_elements.words[ebase + 7u] = floatBitsToUint(cluster_pos.x);
+			cluster_elements.words[ebase + 8u] = floatBitsToUint(params.cluster_ortho_row1.x);
+			cluster_elements.words[ebase + 9u] = floatBitsToUint(params.cluster_ortho_row1.y);
+			cluster_elements.words[ebase + 10u] = floatBitsToUint(params.cluster_ortho_row1.z);
+			cluster_elements.words[ebase + 11u] = floatBitsToUint(cluster_pos.y);
+			cluster_elements.words[ebase + 12u] = floatBitsToUint(params.cluster_ortho_row2.x);
+			cluster_elements.words[ebase + 13u] = floatBitsToUint(params.cluster_ortho_row2.y);
+			cluster_elements.words[ebase + 14u] = floatBitsToUint(params.cluster_ortho_row2.z);
+			cluster_elements.words[ebase + 15u] = floatBitsToUint(cluster_pos.z);
+			cluster_elements.words[ebase + 16u] = floatBitsToUint(r_elem);
+			cluster_elements.words[ebase + 17u] = floatBitsToUint(r_elem);
+			cluster_elements.words[ebase + 18u] = floatBitsToUint(r_elem);
+			cluster_elements.words[ebase + 19u] = 0u;
+		} else {
+			vec3 world_dir = oct32_decode(staging.words[cbase + 15u]);
+			vec3 raw_view_dir = vec3(
+					dot(params.light_view_row0.xyz, world_dir),
+					dot(params.light_view_row1.xyz, world_dir),
+					dot(params.light_view_row2.xyz, world_dir));
+			float vlen = length(raw_view_dir);
+			vec3 light_view_dir = (vlen > 1e-6) ? (raw_view_dir / vlen) : vec3(0.0, 0.0, -1.0);
 
-				float outer_rad = (float(staging.words[cbase + 10u] >> 16u) / 65535.0) * kPi;
-				float inner_rad = (float(staging.words[cbase + 11u] >> 16u) / 65535.0) * kPi;
-				float cos_outer = clamp(cos(outer_rad), 0.0, 0.9999);
-				float cos_inner = clamp(cos(inner_rad), cos_outer, 1.0);
-				float spot_rim_in = clamp((1.0 - cos_inner) / max(1.0 - cos_outer, 1e-4), 1e-4, 0.9999);
-				float inv_spot_atten = clamp(log(0.1) / log(spot_rim_in), 0.125, 64.0);
+			float outer_rad = (float(staging.words[cbase + 10u] >> 16u) / 65535.0) * kPi;
+			float inner_rad = (float(staging.words[cbase + 11u] >> 16u) / 65535.0) * kPi;
+			float cos_outer = clamp(cos(outer_rad), 0.0, 0.9999);
+			float cos_inner = clamp(cos(inner_rad), cos_outer, 1.0);
+			float spot_rim_in = clamp((1.0 - cos_inner) / max(1.0 - cos_outer, 1e-4), 1e-4, 0.9999);
+			float inv_spot_atten = clamp(log(0.1) / log(spot_rim_in), 0.125, 64.0);
 
-				uint spot_idx = base_spot + out_slot;
-				uint sbase = spot_idx * 56u;
-				spot_lights.words[sbase + 0u] = floatBitsToUint(light_view_pos.x);
-				spot_lights.words[sbase + 1u] = floatBitsToUint(light_view_pos.y);
-				spot_lights.words[sbase + 2u] = floatBitsToUint(light_view_pos.z);
-				spot_lights.words[sbase + 3u] = floatBitsToUint(1.0 / radius);
-				spot_lights.words[sbase + 4u] = floatBitsToUint(light_view_dir.x);
-				spot_lights.words[sbase + 5u] = floatBitsToUint(light_view_dir.y);
-				spot_lights.words[sbase + 6u] = floatBitsToUint(light_view_dir.z);
-				spot_lights.words[sbase + 8u] = floatBitsToUint(final_col.r);
-				spot_lights.words[sbase + 9u] = floatBitsToUint(final_col.g);
-				spot_lights.words[sbase + 10u] = floatBitsToUint(final_col.b);
-				spot_lights.words[sbase + 11u] = floatBitsToUint(atten);
-				spot_lights.words[sbase + 15u] = floatBitsToUint(inv_spot_atten);
-				spot_lights.words[sbase + 19u] = floatBitsToUint(cos_outer);
-				spot_lights.words[sbase + 20u] = floatBitsToUint(spec_scale);
-				spot_lights.words[sbase + 49u] = 0xFFFFFFFFu;
-				spot_lights.words[sbase + 50u] = floatBitsToUint(vol_fog);
+			uint spot_idx = base_spot + out_slot;
+			uint sbase = spot_idx * 56u;
+			spot_lights.words[sbase + 0u] = floatBitsToUint(light_view_pos.x);
+			spot_lights.words[sbase + 1u] = floatBitsToUint(light_view_pos.y);
+			spot_lights.words[sbase + 2u] = floatBitsToUint(light_view_pos.z);
+			spot_lights.words[sbase + 3u] = floatBitsToUint(1.0 / radius);
+			spot_lights.words[sbase + 4u] = floatBitsToUint(light_view_dir.x);
+			spot_lights.words[sbase + 5u] = floatBitsToUint(light_view_dir.y);
+			spot_lights.words[sbase + 6u] = floatBitsToUint(light_view_dir.z);
+			spot_lights.words[sbase + 8u] = floatBitsToUint(final_col.r);
+			spot_lights.words[sbase + 9u] = floatBitsToUint(final_col.g);
+			spot_lights.words[sbase + 10u] = floatBitsToUint(final_col.b);
+			spot_lights.words[sbase + 11u] = floatBitsToUint(atten);
+			spot_lights.words[sbase + 15u] = floatBitsToUint(inv_spot_atten);
+			spot_lights.words[sbase + 19u] = floatBitsToUint(cos_outer);
+			spot_lights.words[sbase + 20u] = floatBitsToUint(spec_scale);
+			spot_lights.words[sbase + 49u] = 0xFFFFFFFFu;
+			spot_lights.words[sbase + 50u] = floatBitsToUint(vol_fog);
 
-				spot_cluster_elements.words[ebase + 0u] = 1u; // ELEMENT_TYPE_SPOT_LIGHT
-				spot_cluster_elements.words[ebase + 1u] = touches_near ? 1u : 0u;
-				spot_cluster_elements.words[ebase + 2u] = touches_far ? 1u : 0u;
-				spot_cluster_elements.words[ebase + 3u] = spot_idx;
-				spot_cluster_elements.words[ebase + 4u] = floatBitsToUint(params.cluster_ortho_row0.x);
-				spot_cluster_elements.words[ebase + 5u] = floatBitsToUint(params.cluster_ortho_row0.y);
-				spot_cluster_elements.words[ebase + 6u] = floatBitsToUint(params.cluster_ortho_row0.z);
-				spot_cluster_elements.words[ebase + 7u] = floatBitsToUint(cluster_pos.x);
-				spot_cluster_elements.words[ebase + 8u] = floatBitsToUint(params.cluster_ortho_row1.x);
-				spot_cluster_elements.words[ebase + 9u] = floatBitsToUint(params.cluster_ortho_row1.y);
-				spot_cluster_elements.words[ebase + 10u] = floatBitsToUint(params.cluster_ortho_row1.z);
-				spot_cluster_elements.words[ebase + 11u] = floatBitsToUint(cluster_pos.y);
-				spot_cluster_elements.words[ebase + 12u] = floatBitsToUint(params.cluster_ortho_row2.x);
-				spot_cluster_elements.words[ebase + 13u] = floatBitsToUint(params.cluster_ortho_row2.y);
-				spot_cluster_elements.words[ebase + 14u] = floatBitsToUint(params.cluster_ortho_row2.z);
-				spot_cluster_elements.words[ebase + 15u] = floatBitsToUint(cluster_pos.z);
-				spot_cluster_elements.words[ebase + 16u] = floatBitsToUint(r_elem);
-				spot_cluster_elements.words[ebase + 17u] = floatBitsToUint(r_elem);
-				spot_cluster_elements.words[ebase + 18u] = floatBitsToUint(r_elem);
-				spot_cluster_elements.words[ebase + 19u] = 1u; // has_wide_spot_angle (conservative sphere)
-			}
+			spot_cluster_elements.words[ebase + 0u] = 1u; // ELEMENT_TYPE_SPOT_LIGHT
+			spot_cluster_elements.words[ebase + 1u] = touches_near ? 1u : 0u;
+			spot_cluster_elements.words[ebase + 2u] = touches_far ? 1u : 0u;
+			spot_cluster_elements.words[ebase + 3u] = spot_idx;
+			spot_cluster_elements.words[ebase + 4u] = floatBitsToUint(params.cluster_ortho_row0.x);
+			spot_cluster_elements.words[ebase + 5u] = floatBitsToUint(params.cluster_ortho_row0.y);
+			spot_cluster_elements.words[ebase + 6u] = floatBitsToUint(params.cluster_ortho_row0.z);
+			spot_cluster_elements.words[ebase + 7u] = floatBitsToUint(cluster_pos.x);
+			spot_cluster_elements.words[ebase + 8u] = floatBitsToUint(params.cluster_ortho_row1.x);
+			spot_cluster_elements.words[ebase + 9u] = floatBitsToUint(params.cluster_ortho_row1.y);
+			spot_cluster_elements.words[ebase + 10u] = floatBitsToUint(params.cluster_ortho_row1.z);
+			spot_cluster_elements.words[ebase + 11u] = floatBitsToUint(cluster_pos.y);
+			spot_cluster_elements.words[ebase + 12u] = floatBitsToUint(params.cluster_ortho_row2.x);
+			spot_cluster_elements.words[ebase + 13u] = floatBitsToUint(params.cluster_ortho_row2.y);
+			spot_cluster_elements.words[ebase + 14u] = floatBitsToUint(params.cluster_ortho_row2.z);
+			spot_cluster_elements.words[ebase + 15u] = floatBitsToUint(cluster_pos.z);
+			spot_cluster_elements.words[ebase + 16u] = floatBitsToUint(r_elem);
+			spot_cluster_elements.words[ebase + 17u] = floatBitsToUint(r_elem);
+			spot_cluster_elements.words[ebase + 18u] = floatBitsToUint(r_elem);
+			spot_cluster_elements.words[ebase + 19u] = 1u; // has_wide_spot_angle (conservative sphere)
 		}
 	}
 }
@@ -1548,7 +1590,7 @@ Error ParticlesMeshLightSortRD::_ensure_light_gpu_bridge(RenderingDevice *p_rd) 
 	if (!p_rd) {
 		return ERR_UNAVAILABLE;
 	}
-	if (light_gpu_bridge_rd == p_rd && light_harvest_pipeline.is_valid() && light_topk_emit_pipeline.is_valid() && light_cluster_blit_pipeline.is_valid()) {
+	if (light_gpu_bridge_rd == p_rd && light_harvest_pipeline.is_valid() && light_clear_pipeline.is_valid() && light_topk_emit_pipeline.is_valid() && light_cluster_blit_pipeline.is_valid()) {
 		return OK;
 	}
 	if (light_gpu_bridge_rd != nullptr && light_gpu_bridge_rd != p_rd) {
@@ -1556,6 +1598,7 @@ Error ParticlesMeshLightSortRD::_ensure_light_gpu_bridge(RenderingDevice *p_rd) 
 			light_uniform_set_cache[i] = CachedLightUniformSet{};
 		}
 		light_harvest_shader = light_harvest_pipeline = RID();
+		light_clear_shader = light_clear_pipeline = RID();
 		light_topk_emit_shader = light_topk_emit_pipeline = RID();
 		light_cluster_blit_shader = light_cluster_blit_pipeline = RID();
 		light_candidate_staging_buffer = light_cluster_elements_buffer = light_spot_cluster_elements_buffer = light_dummy_light_buffer = light_emit_params_ubo = RID();
@@ -1563,6 +1606,9 @@ Error ParticlesMeshLightSortRD::_ensure_light_gpu_bridge(RenderingDevice *p_rd) 
 	}
 
 	Error err = compile_light_bridge_compute_pipeline(*p_rd, kLightHarvestComputeGLSL, "particle_light64_harvest", light_harvest_shader, light_harvest_pipeline);
+	if (err == OK) {
+		err = compile_light_bridge_compute_pipeline(*p_rd, kLightClearComputeGLSL, "particle_light64_clear", light_clear_shader, light_clear_pipeline);
+	}
 	if (err == OK) {
 		err = compile_light_bridge_compute_pipeline(*p_rd, kLightTopKEmitComputeGLSL, "particle_light64_topk_emit", light_topk_emit_shader, light_topk_emit_pipeline);
 	}
@@ -1627,6 +1673,8 @@ void ParticlesMeshLightSortRD::_release_light_gpu_bridge(RenderingDevice *p_rd) 
 	const RID to_free[] = {
 		light_harvest_pipeline,
 		light_harvest_shader,
+		light_clear_pipeline,
+		light_clear_shader,
 		light_topk_emit_pipeline,
 		light_topk_emit_shader,
 		light_cluster_blit_pipeline,
@@ -1643,6 +1691,7 @@ void ParticlesMeshLightSortRD::_release_light_gpu_bridge(RenderingDevice *p_rd) 
 		}
 	}
 	light_harvest_pipeline = light_harvest_shader = RID();
+	light_clear_pipeline = light_clear_shader = RID();
 	light_topk_emit_pipeline = light_topk_emit_shader = RID();
 	light_cluster_blit_pipeline = light_cluster_blit_shader = RID();
 	light_candidate_staging_buffer = light_cluster_elements_buffer = light_spot_cluster_elements_buffer = light_dummy_light_buffer = light_emit_params_ubo = RID();
@@ -1950,11 +1999,14 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	struct ValidHarvestSlot {
 		ExternalLightSlotRegistration reg;
 		RID uset;
-		uint32_t emitter_offset = 0u;
+		uint32_t omni_offset = 0u;
+		uint32_t spot_offset = 0u;
 	};
 	LocalVector<ValidHarvestSlot> valid_slots;
 	valid_slots.reserve(matched_slots.size());
 	uint32_t total_valid_cap = 0u;
+	uint32_t total_omni_cap = 0u;
+	uint32_t total_spot_cap = 0u;
 	for (uint32_t i = 0; i < matched_slots.size(); ++i) {
 		const ExternalLightSlotRegistration &reg = matched_slots[i];
 		RID uset;
@@ -1977,25 +2029,31 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 		if (uset.is_null()) {
 			continue;
 		}
-		valid_slots.push_back({ reg, uset, total_valid_cap });
+		valid_slots.push_back({ reg, uset, total_omni_cap, total_spot_cap });
 		total_valid_cap += reg.capacity;
+		if (avail_omni > 0u && (reg.light_kind_mask & ExternalLightSlotRegistration::LIGHT_KIND_OMNI) != 0u) {
+			total_omni_cap += reg.capacity;
+		}
+		if (avail_spot > 0u && (reg.light_kind_mask & ExternalLightSlotRegistration::LIGHT_KIND_SPOT) != 0u) {
+			total_spot_cap += reg.capacity;
+		}
 	}
-	if (valid_slots.is_empty() || total_valid_cap == 0u) {
+	if (valid_slots.is_empty() || (total_omni_cap == 0u && total_spot_cap == 0u)) {
 		return result;
 	}
 
-	const uint32_t reserved_omni = MIN(total_valid_cap, MIN(MAX_PARTICLE_LIGHTS, avail_omni));
-	const uint32_t reserved_spot = MIN(total_valid_cap, MIN(MAX_PARTICLE_LIGHTS, avail_spot));
+	const uint32_t reserved_omni = MIN(total_omni_cap, MIN(MAX_PARTICLE_LIGHTS, avail_omni));
+	const uint32_t reserved_spot = MIN(total_spot_cap, MIN(MAX_PARTICLE_LIGHTS, avail_spot));
 	if (reserved_omni == 0u && reserved_spot == 0u) {
 		return result;
 	}
 	// [S-11]: On ForwardMobile (p_mobile_max_per_mesh > 0, typically MAX_RDL_CULL=8), if total declared
 	// emitter capacity exceeds the per-mesh cull budget, switch to global GPU Top-K active compaction
 	// instead of static per-emitter capacity partitioning so idle/0-live ghost slots never starve live lights.
-	const bool mobile_force_active_topk = (p_mobile_max_per_mesh > 0u) && (total_valid_cap > p_mobile_max_per_mesh);
-	const bool partitioned_omni = !mobile_force_active_topk && (reserved_omni > 0u) && (total_valid_cap <= reserved_omni) && (valid_slots.size() <= 256u);
-	const bool partitioned_spot = !mobile_force_active_topk && (reserved_spot > 0u) && (total_valid_cap <= reserved_spot) && (valid_slots.size() <= 256u);
-	const bool encode_emitter_offsets = partitioned_omni || partitioned_spot;
+	const bool mobile_force_active_omni_topk = (p_mobile_max_per_mesh > 0u) && (total_omni_cap > p_mobile_max_per_mesh);
+	const bool mobile_force_active_spot_topk = (p_mobile_max_per_mesh > 0u) && (total_spot_cap > p_mobile_max_per_mesh);
+	const bool partitioned_omni = !mobile_force_active_omni_topk && (reserved_omni > 0u) && (total_omni_cap <= reserved_omni) && (valid_slots.size() <= 256u);
+	const bool partitioned_spot = !mobile_force_active_spot_topk && (reserved_spot > 0u) && (total_spot_cap <= reserved_spot) && (valid_slots.size() <= 256u);
 
 	RD::Uniform emit_u[6];
 	emit_u[0].uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
@@ -2018,6 +2076,21 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	emit_u[5].append_id(light_spot_cluster_elements_buffer);
 	const RID emit_uset = _acquire_cached_uniform_set(p_rd, light_topk_emit_shader, emit_u, 6u);
 	if (emit_uset.is_null()) {
+		return result;
+	}
+	RD::Uniform clear_u[5];
+	clear_u[0] = emit_u[3];
+	clear_u[0].binding = 0;
+	clear_u[1] = emit_u[1];
+	clear_u[1].binding = 1;
+	clear_u[2] = emit_u[2];
+	clear_u[2].binding = 2;
+	clear_u[3] = emit_u[4];
+	clear_u[3].binding = 3;
+	clear_u[4] = emit_u[5];
+	clear_u[4].binding = 4;
+	const RID clear_uset = _acquire_cached_uniform_set(p_rd, light_clear_shader, clear_u, 5u);
+	if (clear_uset.is_null()) {
 		return result;
 	}
 
@@ -2090,15 +2163,22 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 	p_rd->buffer_clear(light_candidate_staging_buffer, 0, 16u);
 	p_rd->buffer_update(light_emit_params_ubo, 0, sizeof(emit_params), &emit_params);
 
-	// Single-encoder atomic harvest across all emitters + ONE barrier before dual omni/spot top-K emit.
+	// Single-encoder clear + atomic harvest across all emitters + ONE barrier before parallel omni/spot top-K emit.
+	// Clear (0-byte push constant) precedes harvest (16-byte push constant) so compute_list_add_barrier(cl)
+	// replays a 16-byte push-constant pipeline without DEBUG_ENABLED mismatch; clear writes omni/spot/cluster
+	// output buffers while harvest writes candidate staging, so they are disjoint.
 	{
 		RD::ComputeListID cl = p_rd->compute_list_begin();
+		p_rd->compute_list_bind_compute_pipeline(cl, light_clear_pipeline);
+		p_rd->compute_list_bind_uniform_set(cl, clear_uset, 0);
+		p_rd->compute_list_dispatch(cl, 1u, 1u, 1u);
 		p_rd->compute_list_bind_compute_pipeline(cl, light_harvest_pipeline);
 		for (uint32_t i = 0; i < valid_slots.size(); ++i) {
 			const ValidHarvestSlot &vs = valid_slots[i];
-			const uint32_t offset_u16 = encode_emitter_offsets ? vs.emitter_offset : 0u;
+			const uint32_t omni_off_u8 = partitioned_omni ? (vs.omni_offset & 0xFFu) : 0u;
+			const uint32_t spot_off_u8 = partitioned_spot ? (vs.spot_offset & 0xFFu) : 0u;
 			const uint32_t push[4] = {
-				(vs.reg.capacity & 0xFFFFu) | ((offset_u16 & 0xFFFFu) << 16u),
+				(vs.reg.capacity & 0xFFFFu) | (omni_off_u8 << 16u) | (spot_off_u8 << 24u),
 				(MAX_STAGED_LIGHT_CANDIDATES & 0xFFFFu) | ((i & 0xFFFFu) << 16u),
 				uint32_t(vs.reg.present_seq & 0xFFFFFFFFull),
 				uint32_t(vs.reg.present_seq >> 32u),
@@ -2109,9 +2189,11 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 		}
 		p_rd->compute_list_add_barrier(cl);
 		last_dispatch_barrier_count = 1u;
+		const uint32_t max_candidates = MIN(total_valid_cap, MAX_STAGED_LIGHT_CANDIDATES);
+		const uint32_t emit_groups = MAX(1u, (max_candidates + 255u) / 256u);
 		p_rd->compute_list_bind_compute_pipeline(cl, light_topk_emit_pipeline);
 		p_rd->compute_list_bind_uniform_set(cl, emit_uset, 0);
-		p_rd->compute_list_dispatch(cl, 1u, 1u, 1u);
+		p_rd->compute_list_dispatch(cl, emit_groups, 1u, 1u);
 		p_rd->compute_list_end();
 	}
 
@@ -2120,37 +2202,75 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 		active_cluster_context.pending_gpu_spot_count = reserved_spot;
 	}
 
-	auto emit_bounds = [&valid_slots](bool p_partitioned, uint32_t p_base_idx, uint32_t p_reserved, LocalVector<ReservedGpuLightBounds> &r_out) {
+	auto aabb_half_area = [](const AABB &p_b) -> real_t {
+		return p_b.size.x * p_b.size.y + p_b.size.y * p_b.size.z + p_b.size.z * p_b.size.x;
+	};
+	auto emit_bounds = [&valid_slots, p_mobile_max_per_mesh, &aabb_half_area](bool p_partitioned, uint32_t p_base_idx, uint32_t p_reserved, uint32_t p_kind_bit, bool p_is_spot_pass, LocalVector<ReservedGpuLightBounds> &r_out) {
 		if (p_reserved == 0u) {
 			return;
 		}
 		if (p_partitioned) {
-			if (valid_slots.size() == 1u) {
-				const ValidHarvestSlot &vs = valid_slots[0];
-				if (vs.reg.world_bounds.size != Vector3()) {
-					r_out.push_back({ vs.reg.world_bounds, p_base_idx + vs.emitter_offset, vs.reg.capacity, false });
+			LocalVector<uint32_t> kind_indices;
+			kind_indices.reserve(valid_slots.size());
+			for (uint32_t i = 0; i < valid_slots.size(); ++i) {
+				if ((valid_slots[i].reg.light_kind_mask & p_kind_bit) != 0u && valid_slots[i].reg.world_bounds.size != Vector3()) {
+					kind_indices.push_back(i);
 				}
-			} else {
+			}
+			if (kind_indices.size() == 1u) {
+				const ValidHarvestSlot &vs = valid_slots[kind_indices[0]];
+				const uint32_t off = p_is_spot_pass ? vs.spot_offset : vs.omni_offset;
+				r_out.push_back({ vs.reg.world_bounds, p_base_idx + off, vs.reg.capacity, false });
+			} else if (!kind_indices.is_empty()) {
 				uint32_t max_emitter_cap = 0u;
-				for (uint32_t i = 0; i < valid_slots.size(); ++i) {
-					if (valid_slots[i].reg.world_bounds.size != Vector3()) {
-						max_emitter_cap = MAX(max_emitter_cap, valid_slots[i].reg.capacity);
-					}
+				for (uint32_t ki = 0; ki < kind_indices.size(); ++ki) {
+					max_emitter_cap = MAX(max_emitter_cap, valid_slots[kind_indices[ki]].reg.capacity);
 				}
 				for (uint32_t rank = 0; rank < max_emitter_cap; ++rank) {
-					for (uint32_t i = 0; i < valid_slots.size(); ++i) {
-						const ValidHarvestSlot &vs = valid_slots[i];
-						if (rank < vs.reg.capacity && vs.reg.world_bounds.size != Vector3()) {
-							r_out.push_back({ vs.reg.world_bounds, p_base_idx + vs.emitter_offset + rank, 1u, false });
+					for (uint32_t ki = 0; ki < kind_indices.size(); ++ki) {
+						const ValidHarvestSlot &vs = valid_slots[kind_indices[ki]];
+						if (rank < vs.reg.capacity) {
+							const uint32_t off = p_is_spot_pass ? vs.spot_offset : vs.omni_offset;
+							r_out.push_back({ vs.reg.world_bounds, p_base_idx + off + rank, 1u, false });
 						}
 					}
 				}
+			}
+		} else if (p_mobile_max_per_mesh > 0u) {
+			LocalVector<AABB> clusters;
+			clusters.reserve(valid_slots.size());
+			for (uint32_t i = 0; i < valid_slots.size(); ++i) {
+				if ((valid_slots[i].reg.light_kind_mask & p_kind_bit) != 0u && valid_slots[i].reg.world_bounds.size != Vector3()) {
+					clusters.push_back(valid_slots[i].reg.world_bounds);
+				}
+			}
+			while (clusters.size() > p_mobile_max_per_mesh) {
+				uint32_t best_a = 0u;
+				uint32_t best_b = 1u;
+				real_t best_cost = INFINITY;
+				for (uint32_t a = 0; a < clusters.size(); ++a) {
+					const real_t area_a = aabb_half_area(clusters[a]);
+					for (uint32_t b = a + 1u; b < clusters.size(); ++b) {
+						const AABB merged = clusters[a].merge(clusters[b]);
+						const real_t cost = aabb_half_area(merged) - area_a - aabb_half_area(clusters[b]);
+						if (cost < best_cost) {
+							best_cost = cost;
+							best_a = a;
+							best_b = b;
+						}
+					}
+				}
+				clusters[best_a] = clusters[best_a].merge(clusters[best_b]);
+				clusters.remove_at_unordered(best_b);
+			}
+			for (uint32_t ci = 0; ci < clusters.size(); ++ci) {
+				r_out.push_back({ clusters[ci], p_base_idx, p_reserved, true });
 			}
 		} else {
 			AABB union_world_bounds;
 			bool has_bounds = false;
 			for (uint32_t i = 0; i < valid_slots.size(); ++i) {
-				if (valid_slots[i].reg.world_bounds.size != Vector3()) {
+				if ((valid_slots[i].reg.light_kind_mask & p_kind_bit) != 0u && valid_slots[i].reg.world_bounds.size != Vector3()) {
 					union_world_bounds = has_bounds ? union_world_bounds.merge(valid_slots[i].reg.world_bounds) : valid_slots[i].reg.world_bounds;
 					has_bounds = true;
 				}
@@ -2160,8 +2280,8 @@ ParticlesMeshLightSortRD::GpuLightDispatchResult ParticlesMeshLightSortRD::dispa
 			}
 		}
 	};
-	emit_bounds(partitioned_omni, p_base_omni_index, reserved_omni, r_mobile_omni_bounds_out);
-	emit_bounds(partitioned_spot, p_base_spot_index, reserved_spot, r_mobile_spot_bounds_out);
+	emit_bounds(partitioned_omni, p_base_omni_index, reserved_omni, ExternalLightSlotRegistration::LIGHT_KIND_OMNI, false, r_mobile_omni_bounds_out);
+	emit_bounds(partitioned_spot, p_base_spot_index, reserved_spot, ExternalLightSlotRegistration::LIGHT_KIND_SPOT, true, r_mobile_spot_bounds_out);
 
 	result.reserved_omni = reserved_omni;
 	result.reserved_spot = reserved_spot;

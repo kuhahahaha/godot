@@ -43,6 +43,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_collision_scene_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/particles_decal_bridge_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_mesh_light_sort_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -97,8 +98,11 @@ void RenderForwardMobile::ForwardIDStorageMobile::map_forward_id(RendererRD::For
 	forward_id_allocators[p_type].last_pass[p_id] = p_last_pass;
 }
 
-void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceForwardMobile *p_instance) {
+void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceForwardMobile *p_instance, ParticleLightDecalCounts *r_counts) {
 	uint64_t current_frame = RSG::rasterizer->get_frame_number();
+	uint8_t particle_omni_added = 0;
+	uint8_t particle_spot_added = 0;
+	uint8_t particle_decal_added = 0;
 
 	p_instance_data->omni_lights[0] = 0xFFFFFFFF;
 	p_instance_data->omni_lights[1] = 0xFFFFFFFF;
@@ -126,6 +130,7 @@ void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::Instan
 				p_instance_data->omni_lights[ofs] &= mask;
 				p_instance_data->omni_lights[ofs] |= (particle_indices[pi] & 0xFFu) << shift;
 				idx++;
+				particle_omni_added++;
 			}
 		}
 	}
@@ -155,6 +160,7 @@ void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::Instan
 				p_instance_data->spot_lights[ofs] &= mask;
 				p_instance_data->spot_lights[ofs] |= (particle_indices[pi] & 0xFFu) << shift;
 				idx++;
+				particle_spot_added++;
 			}
 		}
 	}
@@ -199,8 +205,16 @@ void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::Instan
 				p_instance_data->decals[ofs] &= mask;
 				p_instance_data->decals[ofs] |= (particle_decal_indices[pi] & 0xFFu) << shift;
 				idx++;
+				particle_decal_added++;
 			}
 		}
+	}
+
+	if (r_counts) {
+		r_counts->omni = particle_omni_added;
+		r_counts->spot = particle_spot_added;
+		r_counts->decal = particle_decal_added;
+		r_counts->valid = true;
 	}
 
 	p_instance_data->reflection_probes[0] = 0xFFFFFFFF;
@@ -1235,7 +1249,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		// eligible for half-resolution transparent offload (signaled via owner->force_alpha <= 0.55f).
 		// Gate on empty render_region so half-res depth/composite UV alignment stays exact.
 		bool has_half_res_external_alpha = false;
-		const bool can_use_half_res_alpha = !is_reflection_probe && !is_multiview && rb_data.is_valid() &&
+		const bool can_use_half_res_alpha = !is_reflection_probe && !is_multiview && !use_msaa && rb_data.is_valid() &&
 				p_render_data->scene_data->view_count == 1 && p_render_data->render_region == Rect2();
 		if (can_use_half_res_alpha) {
 			const uint32_t alpha_count = render_list[RENDER_LIST_ALPHA].elements.size();
@@ -1243,15 +1257,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				if (_is_half_res_alpha_surface(render_list[RENDER_LIST_ALPHA].elements[ai])) {
 					has_half_res_external_alpha = true;
 					break;
-				}
-			}
-			if (!has_half_res_external_alpha && p_render_data->instances) {
-				for (uint32_t ii = 0; ii < p_render_data->instances->size(); ++ii) {
-					const GeometryInstanceForwardMobile *minst = static_cast<const GeometryInstanceForwardMobile *>((*p_render_data->instances)[ii]);
-					if (minst && minst->data && minst->data->base_type == RSE::INSTANCE_PARTICLES && minst->force_alpha <= 0.55f) {
-						has_half_res_external_alpha = true;
-						break;
-					}
 				}
 			}
 		}
@@ -1706,7 +1711,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 				// max_half_res_passes = 3; smallest excess runs demote cleanly back to full-res).
 				const uint32_t alpha_total = render_list[RENDER_LIST_ALPHA].elements.size();
 				const bool opaque_render_buffers = p_render_data->render_buffers.is_valid();
-				const bool can_use_half_res = prepare_external_color && !is_reflection_probe && !is_multiview &&
+				const bool can_use_half_res = prepare_external_color && !is_reflection_probe && !is_multiview && !use_msaa &&
 						rb_data.is_valid() && p_render_data->scene_data->view_count == 1 &&
 						p_render_data->render_region == Rect2();
 
@@ -1763,9 +1768,6 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 						copy_effects->copy_depth_to_fb(src_depth_tex, half_depth_fb);
 						_setup_environment(p_render_data, false, half_size, half_size, p_default_bg_color, opaque_render_buffers);
 						RID half_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
-						// Restore full-res environment UBO slice (MultiUmaBuffer gives half_rp_uniform_set its own slice).
-						_setup_environment(p_render_data, false, screen_size, screen_size, p_default_bg_color, opaque_render_buffers);
-						rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, true);
 
 						bool half_depth_dirty = false;
 						const float bilateral_z_near = p_render_data->scene_data->cam_projection.get_z_near();
@@ -1779,7 +1781,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 							}
 							if (run.use_half_res) {
 								RD::get_singleton()->draw_command_begin_label("Half-Res Translucent Particles Run");
-								if (half_depth_dirty && !use_msaa) {
+								if (half_depth_dirty) {
 									_render_buffers_copy_depth_texture(p_render_data, false);
 									full_back_depth_tex = rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
 											? rb->get_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)
@@ -2721,6 +2723,13 @@ void RenderForwardMobile::_fill_instance_data(RenderListType p_render_list, uint
 			return;
 		}
 	}
+	const GeometryInstanceForwardMobile *prev_inst = nullptr;
+	uint32_t prev_omni_lights[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+	uint32_t prev_spot_lights[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+	uint32_t prev_area_lights[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+	uint32_t prev_decals[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+	uint32_t prev_reflection_probes[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+	ParticleLightDecalCounts prev_counts;
 	for (uint32_t i = 0; i < element_total; i++) {
 		GeometryInstanceSurfaceDataCache *surface = rl->elements[i + p_offset];
 		GeometryInstanceForwardMobile *inst = surface->owner;
@@ -2770,7 +2779,34 @@ void RenderForwardMobile::_fill_instance_data(RenderListType p_render_list, uint
 			uv_scale = RendererRD::MeshStorage::get_singleton()->mesh_surface_get_uv_scale(surface->surface);
 		}
 
-		fill_push_constant_instance_indices(&instance_data, inst);
+		ParticleLightDecalCounts particle_counts;
+		if (inst == prev_inst) {
+			instance_data.omni_lights[0] = prev_omni_lights[0];
+			instance_data.omni_lights[1] = prev_omni_lights[1];
+			instance_data.spot_lights[0] = prev_spot_lights[0];
+			instance_data.spot_lights[1] = prev_spot_lights[1];
+			instance_data.area_lights[0] = prev_area_lights[0];
+			instance_data.area_lights[1] = prev_area_lights[1];
+			instance_data.decals[0] = prev_decals[0];
+			instance_data.decals[1] = prev_decals[1];
+			instance_data.reflection_probes[0] = prev_reflection_probes[0];
+			instance_data.reflection_probes[1] = prev_reflection_probes[1];
+			particle_counts = prev_counts;
+		} else {
+			fill_push_constant_instance_indices(&instance_data, inst, &particle_counts);
+			prev_inst = inst;
+			prev_omni_lights[0] = instance_data.omni_lights[0];
+			prev_omni_lights[1] = instance_data.omni_lights[1];
+			prev_spot_lights[0] = instance_data.spot_lights[0];
+			prev_spot_lights[1] = instance_data.spot_lights[1];
+			prev_area_lights[0] = instance_data.area_lights[0];
+			prev_area_lights[1] = instance_data.area_lights[1];
+			prev_decals[0] = instance_data.decals[0];
+			prev_decals[1] = instance_data.decals[1];
+			prev_reflection_probes[0] = instance_data.reflection_probes[0];
+			prev_reflection_probes[1] = instance_data.reflection_probes[1];
+			prev_counts = particle_counts;
+		}
 
 		uint32_t material_feedback_index = UINT32_MAX;
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
@@ -2797,6 +2833,12 @@ void RenderForwardMobile::_fill_instance_data(RenderListType p_render_list, uint
 
 		// Sets lod_index and uses_lightmap at once.
 		element_info.value = uint32_t(surface->sort.sort_key1 & 0x1FF);
+		if (particle_counts.valid) {
+			element_info.particle_counts_valid = 1u;
+			element_info.particle_omni_count = particle_counts.omni;
+			element_info.particle_spot_count = particle_counts.spot;
+			element_info.particle_has_decal = particle_counts.decal > 0u ? 1u : 0u;
+		}
 	}
 
 	if (p_update_buffer && element_total > 0u) {
@@ -3281,9 +3323,13 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 	} else {
 		specialization.use_light_projector = inst->use_projector;
 		specialization.use_light_soft_shadows = inst->use_soft_shadow;
+		const RenderElementInfo &elem_info = p_params.element_info[p_element];
 		uint32_t total_omni_lights = MIN(uint32_t(MAX_RDL_CULL), inst->omni_light_count);
 		uint32_t particle_omni_lights = 0;
-		if (total_omni_lights < uint32_t(MAX_RDL_CULL)) {
+		if (elem_info.particle_counts_valid) {
+			particle_omni_lights = elem_info.particle_omni_count;
+			total_omni_lights = MIN(uint32_t(MAX_RDL_CULL), total_omni_lights + particle_omni_lights);
+		} else if (total_omni_lights < uint32_t(MAX_RDL_CULL)) {
 			if (const RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton()) {
 				particle_omni_lights = ls->count_intersecting_particle_omni_lights(inst->transformed_aabb, nullptr, uint32_t(MAX_RDL_CULL) - total_omni_lights);
 				total_omni_lights += particle_omni_lights;
@@ -3292,7 +3338,10 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 		specialization.omni_lights = SceneShaderForwardMobile::shader_count_for(total_omni_lights);
 		uint32_t total_spot_lights = MIN(uint32_t(MAX_RDL_CULL), inst->spot_light_count);
 		uint32_t particle_spot_lights = 0;
-		if (total_spot_lights < uint32_t(MAX_RDL_CULL)) {
+		if (elem_info.particle_counts_valid) {
+			particle_spot_lights = elem_info.particle_spot_count;
+			total_spot_lights = MIN(uint32_t(MAX_RDL_CULL), total_spot_lights + particle_spot_lights);
+		} else if (total_spot_lights < uint32_t(MAX_RDL_CULL)) {
 			if (const RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton()) {
 				particle_spot_lights = ls->count_intersecting_particle_spot_lights(inst->transformed_aabb, nullptr, uint32_t(MAX_RDL_CULL) - total_spot_lights);
 				total_spot_lights += particle_spot_lights;
@@ -3301,8 +3350,14 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 		specialization.spot_lights = SceneShaderForwardMobile::shader_count_for(total_spot_lights);
 		specialization.area_lights = SceneShaderForwardMobile::shader_count_for(inst->area_light_count);
 		specialization.reflection_probes = SceneShaderForwardMobile::shader_count_for(inst->reflection_probe_count);
-		const RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton();
-		const uint32_t particle_decals = (inst->decals_count == 0 && ts) ? ts->count_intersecting_particle_decals(inst->transformed_aabb, nullptr, 1) : 0;
+		uint32_t particle_decals = 0;
+		if (inst->decals_count == 0) {
+			if (elem_info.particle_counts_valid) {
+				particle_decals = elem_info.particle_has_decal;
+			} else if (const RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton()) {
+				particle_decals = ts->count_intersecting_particle_decals(inst->transformed_aabb, nullptr, 1);
+			}
+		}
 		specialization.decals = (inst->decals_count > 0) || (particle_decals > 0);
 		uses_dynamic_particle_lighting = color_pass && (particle_omni_lights > 0 || particle_spot_lights > 0 || particle_decals > 0);
 		selected.material_uniform_set = allow_override ? p_override.material_uniform_set : surf->material_uniform_set;
@@ -5545,6 +5600,11 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 	if (RendererRD::ParticlesMeshLightSortRD *mls = get_particles_mesh_light_sort_rd()) {
 		(void)mls->ensure_light_gpu_bridge(rd);
 	}
+	if (RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton()) {
+		if (RendererRD::ParticlesDecalBridgeRD *decal_bridge = ts->get_decal_bridge_rd()) {
+			(void)decal_bridge->ensure_decal_gpu_bridge(rd);
+		}
+	}
 	if (!external_depth_copy_pso_warmed) {
 		if (RendererRD::CopyEffects *copy_effects = RendererRD::CopyEffects::get_singleton()) {
 			copy_effects->warm_particle_depth_copy_pipeline();
@@ -5619,6 +5679,8 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 			// never triggers a 65-68ms mid-run Metal PSO compile hitch.
 			const int bm = shader_data->blend_mode;
 			const bool half_res_eligible = !shader_data->uses_screen_texture &&
+					shader_data->depth_draw != SceneShaderForwardMobile::ShaderData::DEPTH_DRAW_ALWAYS &&
+					!shader_data->stencil_enabled &&
 					(bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_MIX ||
 							bm == SceneShaderForwardMobile::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA);
 			if (half_res_eligible) {
@@ -5696,6 +5758,9 @@ bool RenderForwardMobile::_is_half_res_alpha_surface(const GeometryInstanceSurfa
 		return false;
 	}
 	if (!p_el->shader || p_el->shader->uses_screen_texture) {
+		return false;
+	}
+	if (p_el->shader->depth_draw == SceneShaderForwardMobile::ShaderData::DEPTH_DRAW_ALWAYS || p_el->shader->stencil_enabled) {
 		return false;
 	}
 	const int bm = p_el->shader->blend_mode;

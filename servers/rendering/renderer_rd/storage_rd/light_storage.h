@@ -209,6 +209,7 @@ private:
 		uint32_t buffer_index = 0;
 		float sort_weight = 1.0f;
 		bool is_gpu_topk = false;
+		uint32_t count = 1;
 	};
 	static uint32_t _select_top_k_intersecting_particle_lights(
 			const LocalVector<ParticleOmniLightEntry> &p_lights,

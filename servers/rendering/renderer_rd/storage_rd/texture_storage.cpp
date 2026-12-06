@@ -4320,29 +4320,35 @@ void TextureStorage::update_decal_buffer(const PagedArray<RID> &p_decals, const 
 	}
 
 	// Zero-CPU-readback GPU consumption of sealed PARTICLE_DECAL_128 (role 7 + role 10) slots:
-	if (decal_bridge_rd && decal_buffer.is_valid() && decal_count < max_decals) {
-		auto atlas_lookup = [](void *p_ctx, RID p_tex) -> Rect2 {
-			return static_cast<TextureStorage *>(p_ctx)->decal_atlas_get_texture_rect(p_tex);
-		};
-		LocalVector<ParticlesDecalBridgeRD::ReservedGpuDecalBounds> gpu_bounds;
-		const uint32_t gpu_reserved = decal_bridge_rd->dispatch_registered_external_decals_gpu(
-				RD::get_singleton(),
-				p_source_viewport,
-				p_source_scenario,
-				p_is_reflection_probe,
-				p_camera_xform,
-				decal_buffer,
-				decal_count,
-				max_decals,
-				atlas_lookup,
-				this,
-				gpu_bounds);
-		if (gpu_reserved > 0u) {
-			decal_count += gpu_reserved;
-			for (uint32_t bi = 0; bi < gpu_bounds.size(); ++bi) {
-				const ParticlesDecalBridgeRD::ReservedGpuDecalBounds &gb = gpu_bounds[bi];
-				for (uint32_t k = 0; k < gb.count; ++k) {
-					frame_particle_decals.push_back({ gb.world_bounds, gb.first_buffer_index + k });
+	if (decal_bridge_rd && decal_buffer.is_valid()) {
+		const bool mobile_path = !decal_bridge_rd->is_cluster_context_active();
+		const uint32_t dispatch_max_decals = mobile_path ? MIN(max_decals, 255u) : max_decals;
+		const uint32_t mobile_max_per_mesh = mobile_path ? 8u : 0u;
+		if (decal_count < dispatch_max_decals) {
+			auto atlas_lookup = [](void *p_ctx, RID p_tex) -> Rect2 {
+				return static_cast<TextureStorage *>(p_ctx)->decal_atlas_get_texture_rect(p_tex);
+			};
+			LocalVector<ParticlesDecalBridgeRD::ReservedGpuDecalBounds> gpu_bounds;
+			const uint32_t gpu_reserved = decal_bridge_rd->dispatch_registered_external_decals_gpu(
+					RD::get_singleton(),
+					p_source_viewport,
+					p_source_scenario,
+					p_is_reflection_probe,
+					p_camera_xform,
+					decal_buffer,
+					decal_count,
+					dispatch_max_decals,
+					atlas_lookup,
+					this,
+					gpu_bounds,
+					mobile_max_per_mesh);
+			if (gpu_reserved > 0u) {
+				decal_count += gpu_reserved;
+				for (uint32_t bi = 0; bi < gpu_bounds.size(); ++bi) {
+					const ParticlesDecalBridgeRD::ReservedGpuDecalBounds &gb = gpu_bounds[bi];
+					if (gb.count > 0u) {
+						frame_particle_decals.push_back({ gb.world_bounds, gb.first_buffer_index, gb.count });
+					}
 				}
 			}
 		}
@@ -4353,17 +4359,34 @@ uint32_t TextureStorage::count_intersecting_particle_decals(const AABB &p_world_
 	if (frame_particle_decals.is_empty() || p_max_indices == 0) {
 		return 0;
 	}
+	uint64_t seen_bits[4] = {};
+	auto mark_seen = [&seen_bits](uint32_t p_idx) -> bool {
+		const uint64_t bit = uint64_t(1) << (p_idx & 63u);
+		uint64_t &word = seen_bits[p_idx >> 6u];
+		if ((word & bit) != 0u) {
+			return false;
+		}
+		word |= bit;
+		return true;
+	};
 	uint32_t matched = 0;
 	for (uint32_t i = 0; i < frame_particle_decals.size() && matched < p_max_indices; ++i) {
 		const ParticleDecalEntry &entry = frame_particle_decals[i];
-		if (entry.buffer_index >= 255u) {
+		if (entry.buffer_index >= 255u || entry.count == 0u) {
 			continue; // Mobile push-constant decals packs 8-bit indices with 0xFF sentinel.
 		}
 		if (entry.world_bounds.intersects(p_world_aabb)) {
-			if (r_out_indices != nullptr) {
-				r_out_indices[matched] = entry.buffer_index;
+			const uint32_t avail = MIN(entry.count, 255u - entry.buffer_index);
+			for (uint32_t k = 0; k < avail && matched < p_max_indices; ++k) {
+				const uint32_t buf_idx = entry.buffer_index + k;
+				if (!mark_seen(buf_idx)) {
+					continue;
+				}
+				if (r_out_indices != nullptr) {
+					r_out_indices[matched] = buf_idx;
+				}
+				matched++;
 			}
-			matched++;
 		}
 	}
 	return matched;

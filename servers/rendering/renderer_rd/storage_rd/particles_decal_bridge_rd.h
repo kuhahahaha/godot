@@ -140,6 +140,7 @@ public:
 		AABB world_bounds;
 		uint32_t first_buffer_index = 0;
 		uint32_t count = 0;
+		bool is_gpu_topk = false;
 	};
 
 private:
@@ -176,6 +177,8 @@ private:
 	RenderingDevice *decal_gpu_bridge_rd = nullptr;
 	RID decal_harvest_shader;
 	RID decal_harvest_pipeline;
+	RID decal_clear_shader;
+	RID decal_clear_pipeline;
 	RID decal_topk_emit_shader;
 	RID decal_topk_emit_pipeline;
 	RID decal_cluster_blit_shader;
@@ -236,7 +239,10 @@ public:
 			uint32_t p_max_decals,
 			AtlasRectLookupFn p_atlas_rect_lookup,
 			void *p_atlas_rect_ctx,
-			LocalVector<ReservedGpuDecalBounds> &r_mobile_bounds_out);
+			LocalVector<ReservedGpuDecalBounds> &r_mobile_bounds_out,
+			uint32_t p_mobile_max_per_mesh = 0u);
+
+	bool is_cluster_context_active() const { return active_cluster_context.active; }
 
 	void begin_cluster_builder_frame(
 			const ClusterBuilderRD *p_builder,

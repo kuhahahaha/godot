@@ -1322,7 +1322,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				ld.position[1] = view_pos.y;
 				ld.position[2] = view_pos.z;
 				ld.inv_radius = 1.0f / radius;
-				ld.attenuation = prec.attenuation_exp > 0.0f ? prec.attenuation_exp : 1.0f;
+				ld.attenuation = prec.attenuation_exp >= 0.0f ? prec.attenuation_exp : 1.0f;
 				ld.color[0] = prec.color_hdr[0] * diff_scale * particle_exposure_norm;
 				ld.color[1] = prec.color_hdr[1] * diff_scale * particle_exposure_norm;
 				ld.color[2] = prec.color_hdr[2] * diff_scale * particle_exposure_norm;
@@ -1401,14 +1401,13 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				r_positional_light_count += gpu_res.reserved_omni;
 				for (uint32_t bi = 0; bi < gpu_omni_bounds.size(); ++bi) {
 					const ParticlesMeshLightSortRD::ReservedGpuLightBounds &gb = gpu_omni_bounds[bi];
+					if (gb.count == 0u) {
+						continue;
+					}
 					const Vector3 center = gb.world_bounds.get_center();
 					const float bound_radius = MAX(0.001f, gb.world_bounds.size.length() * 0.5f);
-					for (uint32_t k = 0; k < gb.count; ++k) {
-						const float rank_weight = gb.is_gpu_topk
-								? (10000.0f / float(k + 1u))
-								: MAX(0.01f, bound_radius * bound_radius);
-						frame_particle_omni_lights.push_back({ center, bound_radius, gb.first_buffer_index + k, rank_weight, gb.is_gpu_topk });
-					}
+					const float base_weight = gb.is_gpu_topk ? 10000.0f : MAX(0.01f, bound_radius * bound_radius);
+					frame_particle_omni_lights.push_back({ center, bound_radius, gb.first_buffer_index, base_weight, gb.is_gpu_topk, gb.count });
 				}
 			}
 			if (gpu_res.reserved_spot > 0u) {
@@ -1416,14 +1415,13 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				r_positional_light_count += gpu_res.reserved_spot;
 				for (uint32_t bi = 0; bi < gpu_spot_bounds.size(); ++bi) {
 					const ParticlesMeshLightSortRD::ReservedGpuLightBounds &gb = gpu_spot_bounds[bi];
+					if (gb.count == 0u) {
+						continue;
+					}
 					const Vector3 center = gb.world_bounds.get_center();
 					const float bound_radius = MAX(0.001f, gb.world_bounds.size.length() * 0.5f);
-					for (uint32_t k = 0; k < gb.count; ++k) {
-						const float rank_weight = gb.is_gpu_topk
-								? (10000.0f / float(k + 1u))
-								: MAX(0.01f, bound_radius * bound_radius);
-						frame_particle_spot_lights.push_back({ center, bound_radius, gb.first_buffer_index + k, rank_weight, gb.is_gpu_topk });
-					}
+					const float base_weight = gb.is_gpu_topk ? 10000.0f : MAX(0.01f, bound_radius * bound_radius);
+					frame_particle_spot_lights.push_back({ center, bound_radius, gb.first_buffer_index, base_weight, gb.is_gpu_topk, gb.count });
 				}
 			}
 		}
@@ -1448,16 +1446,31 @@ uint32_t LightStorage::_select_top_k_intersecting_particle_lights(
 	}
 	const Vector3 aabb_min = p_world_aabb.position;
 	const Vector3 aabb_max = p_world_aabb.position + p_world_aabb.size;
+	uint64_t seen_bits[4] = {};
+	auto mark_seen = [&seen_bits](uint32_t p_idx) -> bool {
+		const uint64_t bit = uint64_t(1) << (p_idx & 63u);
+		uint64_t &word = seen_bits[p_idx >> 6u];
+		if ((word & bit) != 0u) {
+			return false;
+		}
+		word |= bit;
+		return true;
+	};
 	if (r_out_indices == nullptr) {
 		uint32_t matched = 0;
 		for (uint32_t i = 0; i < p_lights.size() && matched < p_max_indices; i++) {
 			const LightStorage::ParticleOmniLightEntry &entry = p_lights[i];
-			if (entry.buffer_index >= 255u) {
+			if (entry.buffer_index >= 255u || entry.count == 0u) {
 				continue;
 			}
 			const Vector3 closest = entry.world_position.clamp(aabb_min, aabb_max);
 			if (entry.world_position.distance_squared_to(closest) <= entry.radius * entry.radius) {
-				matched++;
+				const uint32_t avail = MIN(entry.count, 255u - entry.buffer_index);
+				for (uint32_t k = 0; k < avail && matched < p_max_indices; ++k) {
+					if (mark_seen(entry.buffer_index + k)) {
+						matched++;
+					}
+				}
 			}
 		}
 		return matched;
@@ -1470,7 +1483,7 @@ uint32_t LightStorage::_select_top_k_intersecting_particle_lights(
 	const Vector3 aabb_center = p_world_aabb.get_center();
 	for (uint32_t i = 0; i < p_lights.size(); i++) {
 		const LightStorage::ParticleOmniLightEntry &entry = p_lights[i];
-		if (entry.buffer_index >= 255u) {
+		if (entry.buffer_index >= 255u || entry.count == 0u) {
 			continue; // Mobile push-constant packs 8-bit indices with 0xFF sentinel.
 		}
 		const Vector3 closest = entry.world_position.clamp(aabb_min, aabb_max);
@@ -1478,25 +1491,34 @@ uint32_t LightStorage::_select_top_k_intersecting_particle_lights(
 		if (dist_sq > entry.radius * entry.radius) {
 			continue;
 		}
-		const float score = entry.is_gpu_topk
-				? entry.sort_weight
-				: (entry.sort_weight / MAX(0.25f, entry.world_position.distance_squared_to(aabb_center)));
-		uint32_t pos = count;
-		if (pos == cap) {
-			if (!(score > best_score[cap - 1u])) {
+		const float center_dist_sq = MAX(0.25f, entry.world_position.distance_squared_to(aabb_center));
+		const uint32_t avail = MIN(entry.count, 255u - entry.buffer_index);
+		const uint32_t scan_limit = entry.is_gpu_topk ? avail : MIN(avail, cap);
+		for (uint32_t k = 0; k < scan_limit; ++k) {
+			const uint32_t buf_idx = entry.buffer_index + k;
+			const float score = entry.is_gpu_topk
+					? (entry.sort_weight / float(k + 1u))
+					: (entry.sort_weight / center_dist_sq);
+			if (count == cap && !(score > best_score[cap - 1u])) {
+				break;
+			}
+			if (!mark_seen(buf_idx)) {
 				continue;
 			}
-			pos = cap - 1u;
-		} else {
-			++count;
+			uint32_t pos = count;
+			if (pos == cap) {
+				pos = cap - 1u;
+			} else {
+				++count;
+			}
+			while (pos > 0 && score > best_score[pos - 1u]) {
+				best_score[pos] = best_score[pos - 1u];
+				best_idx[pos] = best_idx[pos - 1u];
+				--pos;
+			}
+			best_score[pos] = score;
+			best_idx[pos] = buf_idx;
 		}
-		while (pos > 0 && score > best_score[pos - 1u]) {
-			best_score[pos] = best_score[pos - 1u];
-			best_idx[pos] = best_idx[pos - 1u];
-			--pos;
-		}
-		best_score[pos] = score;
-		best_idx[pos] = entry.buffer_index;
 	}
 	for (uint32_t i = 0; i < count; ++i) {
 		r_out_indices[i] = best_idx[i];

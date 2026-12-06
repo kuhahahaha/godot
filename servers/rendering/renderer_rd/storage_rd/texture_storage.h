@@ -414,6 +414,7 @@ private:
 	struct ParticleDecalEntry {
 		AABB world_bounds;
 		uint32_t buffer_index = 0;
+		uint32_t count = 1;
 	};
 	LocalVector<ParticleDecalEntry> frame_particle_decals;
 	ParticlesDecalBridgeRD *decal_bridge_rd = nullptr;

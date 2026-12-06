@@ -59,10 +59,18 @@
 namespace RendererRD {
 class NativeMaterialRecipeRoster;
 }
+#ifdef TESTS_ENABLED
+namespace RendererSceneRenderImplementation {
+class TestMobileNativePassSelection;
+}
+#endif
 
 class RendererSceneRenderRD : public RendererSceneRender, public RenderingShaderLibrary {
 	friend RendererRD::SkyRD;
 	friend RendererRD::GI;
+#ifdef TESTS_ENABLED
+	friend class RendererSceneRenderImplementation::TestMobileNativePassSelection;
+#endif
 
 protected:
 	RendererRD::ForwardIDStorage *forward_id_storage = nullptr;
@@ -401,7 +409,11 @@ private:
 		RD::DataFormat format = RD::DATA_FORMAT_MAX;
 		RD::TextureType texture_type = RD::TEXTURE_TYPE_MAX;
 		uint32_t array_layers = 0;
+		uint64_t last_used_tick = 0;
 	};
-	CachedParticleDepthSlice cached_particle_depth_slice;
+	static constexpr uint32_t PARTICLE_DEPTH_SLICE_CACHE_SIZE = 4u;
+	CachedParticleDepthSlice cached_particle_depth_slices[PARTICLE_DEPTH_SLICE_CACHE_SIZE];
+	uint64_t particle_depth_slice_cache_tick = 0;
+	static RID _acquire_particle_depth_slice_from_cache(RD *p_rd, CachedParticleDepthSlice *p_slots, uint32_t p_slot_count, uint64_t &r_cache_tick, RID p_src_depth, const RD::TextureFormat &p_src_fmt);
 	SafeNumeric<uint64_t> late_particle_phase_dispatches{ 0 };
 };

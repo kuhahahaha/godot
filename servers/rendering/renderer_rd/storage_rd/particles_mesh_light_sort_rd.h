@@ -315,6 +315,11 @@ public:
 	};
 
 	struct ExternalLightSlotRegistration {
+		enum LightKindMask : uint32_t {
+			LIGHT_KIND_OMNI = 1u,
+			LIGHT_KIND_SPOT = 2u,
+			LIGHT_KIND_ALL = 3u,
+		};
 		using SlotLiveCheckFn = bool (*)(const ExternalOutputOwner *p_owner, uint64_t p_generation, uint32_t p_slot_index, uint64_t p_lease_serial);
 		uint64_t owner_key = 0;
 		const ExternalOutputOwner *owner_ptr = nullptr;
@@ -331,6 +336,7 @@ public:
 		RID harvest_uniform_set;
 		uint32_t capacity = 0;
 		uint64_t present_seq = 1u;
+		uint32_t light_kind_mask = LIGHT_KIND_ALL;
 	};
 
 	struct ReservedGpuLightBounds {
@@ -394,6 +400,8 @@ private:
 	RenderingDevice *light_gpu_bridge_rd = nullptr;
 	RID light_harvest_shader;
 	RID light_harvest_pipeline;
+	RID light_clear_shader;
+	RID light_clear_pipeline;
 	RID light_topk_emit_shader;
 	RID light_topk_emit_pipeline;
 	RID light_cluster_blit_shader;

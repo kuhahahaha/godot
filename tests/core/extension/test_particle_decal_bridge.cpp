@@ -439,6 +439,122 @@ TEST_CASE("[particle_decal_bridge][LiveMetal] GPU harvest + analytic DecalData i
 	rd.free_rid(recs_rid);
 	rd.free_rid(meta_rid);
 }
+
+TEST_CASE("[particle_decal_bridge] R4 ForwardMobile 8-decal Top-K cap and unregister UAF guard") {
+	using Bridge = RendererRD::ParticlesDecalBridgeRD;
+	using DecalRec = RendererRD::ParticleDecalRecord128;
+
+	RenderingContextDriverMetal context;
+	REQUIRE(context.initialize() == OK);
+	RenderingDevice rd;
+	REQUIRE(rd.initialize(&context) == OK);
+
+	Bridge bridge;
+	REQUIRE(bridge.ensure_decal_gpu_bridge(&rd) == OK);
+
+	constexpr uint32_t kGhostCap = 8u;
+	constexpr uint32_t kLiveCap = 4u;
+	// Owner 1: 8 ghost slots, 0 live decals
+	const uint32_t meta_ghost[8] = {
+		0u, 0u, 0u, 0u, kGhostCap, uint32_t(RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128), 21u, 0u
+	};
+	Vector<uint8_t> meta_ghost_init;
+	meta_ghost_init.resize(32);
+	std::memcpy(meta_ghost_init.ptrw(), meta_ghost, 32);
+	Vector<uint8_t> recs_ghost_init;
+	recs_ghost_init.resize(kGhostCap * sizeof(DecalRec));
+	std::memset(recs_ghost_init.ptrw(), 0, recs_ghost_init.size());
+
+	// Owner 2: 4 slots, 2 live decals (importances 1000, 3000)
+	DecalRec recs_live[kLiveCap] = {};
+	for (uint32_t i = 0; i < 2u; ++i) {
+		recs_live[i].world_position[0] = float(i + 1u);
+		recs_live[i].orientation_quat[3] = 1.0f;
+		recs_live[i].size_world[0] = 2.0f;
+		recs_live[i].size_world[1] = 2.0f;
+		recs_live[i].size_world[2] = 2.0f;
+		recs_live[i].id_index = 100u + i;
+		recs_live[i].id_acquire_tag = 1u;
+		recs_live[i].flags = DecalRec::FLAG_ACTIVE;
+		recs_live[i].screen_importance_q16 = uint16_t(1000u + i * 2000u);
+	}
+	const uint32_t meta_live[8] = {
+		2u, 0u, 0u, 0u, kLiveCap, uint32_t(RendererRD::ExternalOutputConfig::PARTICLE_DECAL_128), 22u, 0u
+	};
+	Vector<uint8_t> meta_live_init;
+	meta_live_init.resize(32);
+	std::memcpy(meta_live_init.ptrw(), meta_live, 32);
+	Vector<uint8_t> recs_live_init;
+	recs_live_init.resize(sizeof(recs_live));
+	std::memcpy(recs_live_init.ptrw(), recs_live, sizeof(recs_live));
+
+	const RID meta_rid = rd.storage_buffer_create(32u, meta_ghost_init);
+	const RID recs_rid = rd.storage_buffer_create(recs_ghost_init.size(), recs_ghost_init);
+	const RID meta_rid2 = rd.storage_buffer_create(32u, meta_live_init);
+	const RID recs_rid2 = rd.storage_buffer_create(sizeof(recs_live), recs_live_init);
+	const RID decal_buf = rd.storage_buffer_create(16u * 240u);
+	rd.buffer_clear(decal_buf, 0, 16u * 240u);
+
+	auto atlas_lookup = [](void *, RID) -> Rect2 { return Rect2(0.0f, 0.0f, 1.0f, 1.0f); };
+	const RID vp = RID::from_uint64(0x3111u);
+	const RID scen = RID::from_uint64(0x3AAAu);
+
+	Bridge::ExternalDecalSlotRegistration reg;
+	reg.owner_key = 0xD100u;
+	reg.generation = 1u;
+	reg.slot_index = 0u;
+	reg.lease_serial = 1u;
+	reg.viewport_rid = vp;
+	reg.scenario_rid = scen;
+	reg.world_bounds = AABB(Vector3(-20.0f, -20.0f, -20.0f), Vector3(40.0f, 40.0f, 40.0f));
+	reg.meta_rid = meta_rid;
+	reg.records_rid = recs_rid;
+	reg.capacity = kGhostCap;
+	reg.present_seq = 21u;
+	bridge.register_sealed_external_decal_slot(reg);
+
+	reg.owner_key = 0xD101u;
+	reg.meta_rid = meta_rid2;
+	reg.records_rid = recs_rid2;
+	reg.capacity = kLiveCap;
+	reg.present_seq = 22u;
+	bridge.register_sealed_external_decal_slot(reg);
+
+	LocalVector<Bridge::ReservedGpuDecalBounds> mob_bounds;
+	// Total capacity = 12 > p_mobile_max_per_mesh (8): global Top-K packs the 2 live decals into slots 1..2 (no ghost starvation):
+	const uint32_t reserved = bridge.dispatch_registered_external_decals_gpu(
+			&rd, vp, scen, false, Transform3D(), decal_buf, 1u, 16u, atlas_lookup, nullptr, mob_bounds, 8u);
+	REQUIRE(reserved == 12u);
+	REQUIRE(mob_bounds.size() == 2u);
+	for (uint32_t bi = 0; bi < mob_bounds.size(); ++bi) {
+		CHECK(mob_bounds[bi].first_buffer_index == 1u);
+		CHECK(mob_bounds[bi].count == 12u);
+		CHECK(mob_bounds[bi].is_gpu_topk);
+	}
+
+	const Vector<uint8_t> decal_rb = rd.buffer_get_data(decal_buf);
+	const uint32_t *du = reinterpret_cast<const uint32_t *>(decal_rb.ptr());
+	CHECK(du[1u * 60 + 41] == 0xFFFFFu);
+	CHECK(du[2u * 60 + 41] == 0xFFFFFu);
+	CHECK(du[3u * 60 + 41] == 0u);
+
+	// Dispatch across 3 frames, then unregister & free backing buffers (R4 UAF guard):
+	for (uint32_t frame = 0; frame < 3u; ++frame) {
+		REQUIRE(bridge.dispatch_registered_external_decals_gpu(
+						&rd, vp, scen, false, Transform3D(), decal_buf, 1u, 16u, atlas_lookup, nullptr, mob_bounds, 8u) == 12u);
+	}
+	bridge.unregister_external_decal_owner(0xD100u);
+	bridge.unregister_external_decal_owner(0xD101u);
+	rd.free_rid(recs_rid);
+	rd.free_rid(meta_rid);
+	rd.free_rid(recs_rid2);
+	rd.free_rid(meta_rid2);
+	CHECK(bridge.dispatch_registered_external_decals_gpu(
+				  &rd, vp, scen, false, Transform3D(), decal_buf, 1u, 16u, atlas_lookup, nullptr, mob_bounds, 8u) == 0u);
+
+	bridge.release_decal_gpu_bridge(&rd);
+	rd.free_rid(decal_buf);
+}
 #endif
 
 } // namespace TestParticleDecalBridge
