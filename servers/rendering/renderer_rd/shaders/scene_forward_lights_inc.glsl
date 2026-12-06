@@ -19,9 +19,9 @@ half D_GGX(half NoH, half roughness, hvec3 n, hvec3 h) {
 	half a = NoH * roughness;
 #ifdef EXPLICIT_FP16
 	hvec3 NxH = cross(n, h);
-	half k = roughness / (dot(NxH, NxH) + a * a);
+	half k = roughness / max(dot(NxH, NxH) + a * a, half(1e-4));
 #else
-	float k = roughness / (1.0 - NoH * NoH + a * a);
+	float k = roughness / max(1.0 - NoH * NoH + a * a, 1e-6);
 #endif
 	half d = k * k * half(1.0 / M_PI);
 	return saturateHalf(d);
@@ -54,7 +54,7 @@ hvec3 SSS(half NdotL, half transmittance_depth, half transmittance_z, half trans
 
 // From Earl Hammon, Jr. "PBR Diffuse Lighting for GGX+Smith Microsurfaces" https://www.gdcvault.com/play/1024478/PBR-Diffuse-Lighting-for-GGX
 half V_GGX(half NdotL, half NdotV, half alpha) {
-	half v = half(0.5) / mix(half(2.0) * NdotL * NdotV, NdotL + NdotV, alpha);
+	half v = half(0.5) / max(mix(half(2.0) * NdotL * NdotV, NdotL + NdotV, alpha), half(1e-4));
 	return saturateHalf(v);
 }
 
@@ -199,7 +199,8 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 	if (is_directional || attenuation > HALF_FLT_MIN) {
 		half cNdotL = max(NdotL, half(0.0));
 #if defined(DIFFUSE_BURLEY) || defined(SPECULAR_SCHLICK_GGX) || defined(LIGHT_CLEARCOAT_USED)
-		hvec3 H = normalize(V + L);
+		vec3 vh = vec3(V) + vec3(L);
+		hvec3 H = hvec3(dot(vh, vh) > 1e-8 ? normalize(vh) : vec3(N));
 		half cLdotH = clamp(A + dot(L, H), half(0.0), half(1.0));
 #endif
 

@@ -183,29 +183,33 @@ void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::Instan
 	p_instance_data->decals[0] = 0xFFFFFFFF;
 	p_instance_data->decals[1] = 0xFFFFFFFF;
 
-	idx = 0;
-	for (uint32_t i = 0; i < p_instance->decals_count; i++) {
-		uint32_t ofs = idx < 4 ? 0 : 1;
-		uint32_t shift = (idx & 0x3) << 3;
-		uint32_t mask = ~(0xFF << shift);
-		if (forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_DECAL].last_pass[p_instance->decals[i]] == current_frame) {
-			p_instance_data->decals[ofs] &= mask;
-			p_instance_data->decals[ofs] |= uint32_t(forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_DECAL].map[p_instance->decals[i]]) << shift;
-			idx++;
-		}
-	}
-	if (idx < uint32_t(MAX_RDL_CULL)) {
-		if (const RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton()) {
-			uint32_t particle_decal_indices[MAX_RDL_CULL] = {};
-			const uint32_t p_count = ts->count_intersecting_particle_decals(p_instance->transformed_aabb, particle_decal_indices, uint32_t(MAX_RDL_CULL) - idx);
-			for (uint32_t pi = 0; pi < p_count && idx < uint32_t(MAX_RDL_CULL); pi++) {
-				uint32_t ofs = idx < 4 ? 0 : 1;
-				uint32_t shift = (idx & 0x3) << 3;
-				uint32_t mask = ~(0xFF << shift);
+	// [B-220-A1] Volumetric/billboard particle instances should not receive projected surface decals.
+	const bool allow_decals = !(p_instance->data && p_instance->data->base_type == RSE::INSTANCE_PARTICLES);
+	if (allow_decals) {
+		idx = 0;
+		for (uint32_t i = 0; i < p_instance->decals_count; i++) {
+			uint32_t ofs = idx < 4 ? 0 : 1;
+			uint32_t shift = (idx & 0x3) << 3;
+			uint32_t mask = ~(0xFF << shift);
+			if (forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_DECAL].last_pass[p_instance->decals[i]] == current_frame) {
 				p_instance_data->decals[ofs] &= mask;
-				p_instance_data->decals[ofs] |= (particle_decal_indices[pi] & 0xFFu) << shift;
+				p_instance_data->decals[ofs] |= uint32_t(forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_DECAL].map[p_instance->decals[i]]) << shift;
 				idx++;
-				particle_decal_added++;
+			}
+		}
+		if (idx < uint32_t(MAX_RDL_CULL)) {
+			if (const RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton()) {
+				uint32_t particle_decal_indices[MAX_RDL_CULL] = {};
+				const uint32_t p_count = ts->count_intersecting_particle_decals(p_instance->transformed_aabb, particle_decal_indices, uint32_t(MAX_RDL_CULL) - idx);
+				for (uint32_t pi = 0; pi < p_count && idx < uint32_t(MAX_RDL_CULL); pi++) {
+					uint32_t ofs = idx < 4 ? 0 : 1;
+					uint32_t shift = (idx & 0x3) << 3;
+					uint32_t mask = ~(0xFF << shift);
+					p_instance_data->decals[ofs] &= mask;
+					p_instance_data->decals[ofs] |= (particle_decal_indices[pi] & 0xFFu) << shift;
+					idx++;
+					particle_decal_added++;
+				}
 			}
 		}
 	}
@@ -3350,15 +3354,16 @@ bool RenderForwardMobile::_select_native_surface_pipeline(const RenderListParame
 		specialization.spot_lights = SceneShaderForwardMobile::shader_count_for(total_spot_lights);
 		specialization.area_lights = SceneShaderForwardMobile::shader_count_for(inst->area_light_count);
 		specialization.reflection_probes = SceneShaderForwardMobile::shader_count_for(inst->reflection_probe_count);
+		const bool allow_decals = !(inst->data && inst->data->base_type == RSE::INSTANCE_PARTICLES);
 		uint32_t particle_decals = 0;
-		if (inst->decals_count == 0) {
+		if (allow_decals && inst->decals_count == 0) {
 			if (elem_info.particle_counts_valid) {
 				particle_decals = elem_info.particle_has_decal;
 			} else if (const RendererRD::TextureStorage *ts = RendererRD::TextureStorage::get_singleton()) {
 				particle_decals = ts->count_intersecting_particle_decals(inst->transformed_aabb, nullptr, 1);
 			}
 		}
-		specialization.decals = (inst->decals_count > 0) || (particle_decals > 0);
+		specialization.decals = allow_decals && ((inst->decals_count > 0) || (particle_decals > 0));
 		uses_dynamic_particle_lighting = color_pass && (particle_omni_lights > 0 || particle_spot_lights > 0 || particle_decals > 0);
 		selected.material_uniform_set = allow_override ? p_override.material_uniform_set : surf->material_uniform_set;
 		selected.shader = allow_override ? p_override.shader : surf->shader;

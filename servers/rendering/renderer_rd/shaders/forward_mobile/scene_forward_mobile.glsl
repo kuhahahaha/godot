@@ -1495,7 +1495,7 @@ void main() {
 #endif //LIGHT_VERTEX_USED
 
 #ifdef NORMAL_USED
-	hvec3 geo_normal = normalize(normal);
+	hvec3 geo_normal = dot(normal, normal) > half(1e-6) ? normalize(normal) : hvec3(0.0, 0.0, 1.0);
 #endif // NORMAL_USED
 
 #ifdef LIGHT_TRANSMITTANCE_USED
@@ -1735,7 +1735,11 @@ void main() {
 			} else {
 				decal_emission = textureLod(sampler2D(decal_atlas_srgb, decal_sampler), uv_local.xz * decals.data[decal_index].emission_rect.zw + decals.data[decal_index].emission_rect.xy, 0.0);
 			}
+#ifdef PREMUL_ALPHA_USED
+			emission += hvec3(decal_emission.rgb * decal_emission.a * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * fade * float(alpha));
+#else
 			emission += hvec3(decal_emission.rgb * decal_emission.a * decals.data[decal_index].modulate.rgb * decals.data[decal_index].emission_energy * fade);
+#endif
 		}
 	}
 #endif //!MODE_RENDER_DEPTH
@@ -2583,6 +2587,10 @@ void main() {
 	fog_eligibility = 1.0;
 #endif
 #endif
+	if (any(isnan(out_color.rgb)) || any(isinf(out_color.rgb))) {
+		out_color.rgb = hvec3(0.0);
+	}
+	out_color.rgb = clamp(out_color.rgb, hvec3(0.0), hvec3(65504.0));
 	frag_color = out_color;
 
 	if (sc_use_material_debanding()) {
