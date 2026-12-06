@@ -211,7 +211,15 @@ void main() {
 	float best_diff = 1e30;
 	for (int k = 0; k < 4; ++k) {
 		vec4 c_k = textureLod(source_color, tap_uv[k], 0.0);
-		float raw_h = clamp(textureLod(source_half_depth, tap_uv[k], 0.0).r, 0.0, 1.0);
+		if (any(isnan(c_k)) || any(isinf(c_k))) {
+			c_k = vec4(0.0);
+		}
+		c_k = clamp(c_k, vec4(0.0), vec4(65504.0));
+		float raw_h = textureLod(source_half_depth, tap_uv[k], 0.0).r;
+		if (isnan(raw_h) || isinf(raw_h)) {
+			raw_h = 0.0;
+		}
+		raw_h = clamp(raw_h, 0.0, 1.0);
 		float lin_h = is_ortho
 				? mix(z_far, z_near, raw_h)
 				: (z_near * z_far) / max(z_near + raw_h * (z_far - z_near), 1e-6);
@@ -227,7 +235,15 @@ void main() {
 		accum += c_k * w;
 		w_sum += w;
 	}
+	if (any(isnan(best_col)) || any(isinf(best_col))) {
+		best_col = vec4(0.0);
+	}
+	best_col = clamp(best_col, vec4(0.0), vec4(65504.0));
 	vec4 color = (w_sum > 1e-4) ? (accum / w_sum) : best_col;
+	if (any(isnan(color)) || any(isinf(color))) {
+		color = vec4(0.0);
+	}
+	color = clamp(color, vec4(0.0), vec4(65504.0));
 #else /* MODE_BILATERAL_UPSAMPLE */
 	vec4 color = textureLod(source_color, uv, 0.0);
 #ifdef MODE_TWO_SOURCES
