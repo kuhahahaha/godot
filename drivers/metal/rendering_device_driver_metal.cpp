@@ -3043,7 +3043,10 @@ void RenderingDeviceDriverMetal::_maybe_flush_compute_archive() {
 			} else {
 				++compute_archive_idle_frames;
 			}
-			const bool idle_ready = compute_archive_idle_frames >= COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES;
+			const bool had_compute_activity = compute_archive_added_pipelines > 0 ||
+					total_compute_archive_hits.load(std::memory_order_relaxed) > 0;
+			const bool idle_ready = had_compute_activity &&
+					compute_archive_idle_frames >= COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES;
 			const bool ceiling_reached = compute_archive_open_frames >= COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES;
 			const bool pipeline_cap_reached = compute_archive_added_pipelines >= COMPUTE_ARCHIVE_MAX_PIPELINES;
 			if (!idle_ready && !ceiling_reached && !pipeline_cap_reached) {
@@ -3228,7 +3231,10 @@ void RenderingDeviceDriverMetal::_maybe_release_pipeline_archive(uint32_t p_fram
 		} else {
 			++archive_idle_frames;
 		}
-		const bool idle_ready = archive_idle_frames >= archive_warmup_idle_frames && p_frames_drawn >= archive_warmup_min_frames;
+		const bool had_render_activity = archive_added_pipelines > 0 || archive_count > 0;
+		const bool idle_ready = had_render_activity &&
+				archive_idle_frames >= archive_warmup_idle_frames &&
+				p_frames_drawn >= archive_warmup_min_frames;
 		const bool ceiling_reached = archive_open_frames >= ARCHIVE_WARMUP_MAX_FRAMES;
 		const bool pipeline_cap_reached = archive_added_pipelines >= ARCHIVE_WARMUP_MAX_PIPELINES;
 		if (!idle_ready && !ceiling_reached && !pipeline_cap_reached) {
@@ -5577,8 +5583,36 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
 		pipeline_cache_mode = PipelineCacheMode::DISABLED;
 	} else if (cache_env == "persist") {
 		pipeline_cache_mode = PipelineCacheMode::PERSIST;
-	} else {
+	} else if (cache_env == "release_after_warmup") {
 		pipeline_cache_mode = PipelineCacheMode::RELEASE_AFTER_WARMUP;
+	} else {
+		// Default interactive windowed Metal sessions to PERSIST so world-load and
+		// gameplay-triggered PSOs are always cached to disk across launches (bounded
+		// by ARCHIVE_MAX_DISK_BYTES / COMPUTE_ARCHIVE_MAX_DISK_BYTES). Keep
+		// RELEASE_AFTER_WARMUP for headless and automated `ange test` runs so
+		// multi-system stress suites reclaim binary-archive host memory promptly.
+		bool is_automated_or_headless =
+				!OS::get_singleton()->get_environment("ANGE_TEST_RESULTS_JSONL").is_empty() ||
+				!OS::get_singleton()->get_environment("ANGE_TEST_MODE").is_empty();
+		if (!is_automated_or_headless) {
+			for (const String &arg : OS::get_singleton()->get_cmdline_args()) {
+				if (arg == "--headless") {
+					is_automated_or_headless = true;
+					break;
+				}
+			}
+		}
+		if (!is_automated_or_headless) {
+			for (const String &arg : OS::get_singleton()->get_cmdline_user_args()) {
+				if (arg == "--test") {
+					is_automated_or_headless = true;
+					break;
+				}
+			}
+		}
+		pipeline_cache_mode = is_automated_or_headless
+				? PipelineCacheMode::RELEASE_AFTER_WARMUP
+				: PipelineCacheMode::PERSIST;
 	}
 
 	if (String max_mb_env = OS::get_singleton()->get_environment("ANGE_MTL_PIPELINE_CACHE_MAX_MB"); !max_mb_env.is_empty()) {

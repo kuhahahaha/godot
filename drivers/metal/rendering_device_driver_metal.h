@@ -140,18 +140,18 @@ protected:
 		RELEASE_AFTER_WARMUP,
 		PERSIST,
 	};
-	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES = 2;
-	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 2;
-	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 6;
-	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 8;
-	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 4;
+	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES = 12;
+	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 6;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 120;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 128;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 16;
 	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 32ull * 1024ull * 1024ull;
 	static constexpr uint64_t ARCHIVE_MAX_DISK_BYTES = ARCHIVE_MAX_BYTES_DEFAULT;
 	static constexpr uint32_t ARCHIVE_MAX_ENTRIES = 4096;
-	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 256;
+	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 512;
 	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 64ull * 1024ull * 1024ull;
-	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 2;
-	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 6;
+	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 12;
+	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 120;
 
 	Mutex archive_mutex;
 	// Serializes disk serializeToURL() flushes across both render and compute archives
