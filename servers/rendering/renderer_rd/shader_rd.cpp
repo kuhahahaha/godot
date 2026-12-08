@@ -444,10 +444,6 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 	variant_stages.clear();
 	variant_stage_sources.clear();
 	shader_data.clear();
-	static std::atomic<uint32_t> cold_variant_compile_count{ 0 };
-	if (((cold_variant_compile_count.fetch_add(1u, std::memory_order_relaxed) + 1u) & 3u) == 0u) {
-		malloc_zone_pressure_relief(nullptr, 0);
-	}
 #endif
 }
 

@@ -143,8 +143,8 @@ protected:
 	static constexpr uint32_t ARCHIVE_WARMUP_IDLE_FRAMES = 12;
 	static constexpr uint32_t ARCHIVE_WARMUP_MIN_FRAMES = 6;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 120;
-	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 128;
-	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 16;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 512;
+	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 64;
 	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 32ull * 1024ull * 1024ull;
 	static constexpr uint64_t ARCHIVE_MAX_DISK_BYTES = ARCHIVE_MAX_BYTES_DEFAULT;
 	static constexpr uint32_t ARCHIVE_MAX_ENTRIES = 4096;
@@ -175,11 +175,14 @@ protected:
 	uint32_t archive_warmup_idle_frames = ARCHIVE_WARMUP_IDLE_FRAMES;
 	uint32_t archive_warmup_min_frames = ARCHIVE_WARMUP_MIN_FRAMES;
 	uint64_t archive_max_bytes = ARCHIVE_MAX_BYTES_DEFAULT;
+	uint64_t compute_archive_max_disk_bytes = COMPUTE_ARCHIVE_MAX_DISK_BYTES;
+	std::atomic<uint64_t> archive_rotations{ 0 };
+	std::atomic<uint64_t> compute_archive_rotations{ 0 };
 	uint32_t archive_open_frames = 0;
 	std::atomic<uint64_t> archive_serialize_calls{ 0 };
 	PipelineCacheMode pipeline_cache_mode = PipelineCacheMode::RELEASE_AFTER_WARMUP;
 	Mutex archive_task_mutex;
-	WorkerThreadPool::TaskID archive_release_task = WorkerThreadPool::INVALID_TASK_ID;
+	LocalVector<WorkerThreadPool::TaskID> pending_archive_release_tasks;
 	// DEV: When true, attempting to create a pipeline will fail if it cannot use the archive.
 	bool archive_fail_on_miss = false;
 
@@ -202,7 +205,7 @@ protected:
 	bool compute_archive_dirty = false;
 	bool compute_archive_loaded_from_disk = false;
 	bool compute_archive_disk_backed = false;
-	WorkerThreadPool::TaskID compute_archive_flush_task = WorkerThreadPool::INVALID_TASK_ID;
+	LocalVector<WorkerThreadPool::TaskID> pending_compute_archive_flush_tasks;
 
 	// In-memory PSO caches keyed by immutable pipeline state so repeated
 	// render_pipeline_create / compute_pipeline_create calls (e.g. per-frame
@@ -696,11 +699,15 @@ public:
 
 	// ----- CACHE -----
 private:
+	String _pipeline_cache_fingerprint() const;
 	String _pipeline_get_cache_path() const;
 	bool _is_archive_cap_enforced() const {
 		return !archive_fail_on_miss && pipeline_cache_mode != PipelineCacheMode::PERSIST;
 	}
 	String _pipeline_get_compute_cache_path() const;
+	void _rotate_cache_generation_file(const String &p_cache_path, uint64_t p_cap_bytes);
+	void _rebuild_fresh_render_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
+	void _rebuild_fresh_compute_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
 	NS::SharedPtr<MTL::BinaryArchive> _acquire_pipeline_archive();
 	NS::SharedPtr<MTL::BinaryArchive> _ensure_compute_archive(bool p_enable_disk);
 	bool _can_add_to_pipeline_archive(MTL::BinaryArchive *p_archive, bool p_is_compute);
@@ -946,6 +953,53 @@ public:
 	uint32_t test_get_warm_render_lazy_library_count() {
 		MutexLock lock(warm_lazy_libraries_mutex);
 		return warm_render_lazy_libraries.size();
+	}
+	String test_get_pipeline_cache_fingerprint() const {
+		return _pipeline_cache_fingerprint();
+	}
+	String test_get_pipeline_cache_path() const {
+		return _pipeline_get_cache_path();
+	}
+	String test_get_compute_cache_path() const {
+		return _pipeline_get_compute_cache_path();
+	}
+	bool test_is_archive_disk_write_disabled() const {
+		return archive_disk_write_disabled.load(std::memory_order_acquire);
+	}
+	bool test_is_compute_archive_disk_write_disabled() const {
+		return compute_archive_disk_write_disabled.load(std::memory_order_acquire);
+	}
+	uint64_t test_get_archive_rotations() const {
+		return archive_rotations.load(std::memory_order_acquire);
+	}
+	uint64_t test_get_compute_archive_rotations() const {
+		return compute_archive_rotations.load(std::memory_order_acquire);
+	}
+	void test_set_archive_caps(uint64_t p_render_max_bytes, uint64_t p_compute_max_bytes) {
+		archive_max_bytes = p_render_max_bytes;
+		compute_archive_max_disk_bytes = p_compute_max_bytes;
+	}
+	void test_force_serialize_render_archive() {
+		NS::SharedPtr<MTL::BinaryArchive> local_archive;
+		uint32_t local_count = 0;
+		{
+			MutexLock lock(archive_mutex);
+			local_archive = archive;
+			local_count = archive_count;
+		}
+		if (local_archive) {
+			_serialize_archive_to_path(local_archive.get(), _pipeline_get_cache_path(), local_count);
+		}
+	}
+	void test_force_serialize_compute_archive() {
+		NS::SharedPtr<MTL::BinaryArchive> local_archive;
+		{
+			MutexLock lock(compute_archive_mutex);
+			local_archive = compute_archive;
+		}
+		if (local_archive) {
+			_serialize_compute_archive_to_path(local_archive.get(), _pipeline_get_compute_cache_path());
+		}
 	}
 #endif
 

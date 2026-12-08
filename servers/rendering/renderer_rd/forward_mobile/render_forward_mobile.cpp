@@ -5748,6 +5748,77 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 	return first_error;
 }
 
+Error RenderForwardMobile::kick_external_particle_render_pipeline_shaders(RID p_material, RID p_mesh, uint32_t p_surface, RendererRD::ExternalOutputConfig::Profile p_profile, uint32_t p_pass_mask) {
+	auto *rd = RD::get_singleton();
+	auto *material_storage = RendererRD::MaterialStorage::get_singleton();
+	auto *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	if (!rd || !rd->native_immutable_is_render_thread() || !material_storage || !mesh_storage || get_singleton() != this) {
+		return ERR_UNAUTHORIZED;
+	}
+	const bool instance192 = p_profile == RendererRD::ExternalOutputConfig::INSTANCE_192;
+	const bool indexed144 = p_profile == RendererRD::ExternalOutputConfig::INDEXED_144;
+	if ((!instance192 && !indexed144) || p_material.is_null() || p_pass_mask == 0 ||
+			(p_pass_mask & ~uint32_t(RendererRD::ExternalOutputConfig::PASS_KNOWN_MASK)) != 0) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (!material_storage->owns_material(p_material)) {
+		return ERR_INVALID_PARAMETER;
+	}
+	RendererRD::MaterialStorage::MaterialData *raw = material_storage->material_get_data(p_material, RendererRD::MaterialStorage::SHADER_TYPE_3D);
+	if (!raw || raw->get_native_recipe_backend() != 1) {
+		return ERR_UNAVAILABLE;
+	}
+	auto *material = static_cast<SceneShaderForwardMobile::MaterialData *>(raw);
+	SceneShaderForwardMobile::ShaderData *shader_data = material->shader_data;
+	if (!shader_data || !shader_data->version.is_valid() || shader_data->uses_point_size || shader_data->uses_particle_trails) {
+		return ERR_UNAVAILABLE;
+	}
+	if (instance192 && !shader_data->instance192_shader_supported()) {
+		return ERR_UNAVAILABLE;
+	}
+	if (instance192) {
+		if (p_mesh.is_null() || !mesh_storage->owns_mesh(p_mesh)) {
+			return ERR_INVALID_PARAMETER;
+		}
+		const int surface_count = mesh_storage->mesh_get_surface_count(p_mesh);
+		if (surface_count <= 0 || p_surface >= uint32_t(surface_count) || !mesh_storage->mesh_get_surface(p_mesh, p_surface)) {
+			return ERR_INVALID_PARAMETER;
+		}
+	}
+	const bool transparent = shader_data->uses_alpha_pass();
+	const uint32_t effective_pass_mask = transparent
+			? (p_pass_mask & ~uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE))
+			: p_pass_mask;
+	const uint32_t color_pass_bit = transparent
+			? uint32_t(RendererRD::ExternalOutputConfig::PASS_TRANSPARENT)
+			: uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE);
+	auto kick_version = [&](SceneShaderForwardMobile::ShaderVersion p_version) {
+		RID native_shader;
+		uint64_t input_mask = 0;
+		const Error ready = shader_data->get_native_shader_if_ready(p_version, true, indexed144, instance192, native_shader, input_mask);
+		if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
+			shader_data->kick_shader_variant(p_version, true, indexed144, instance192);
+		}
+	};
+	if (effective_pass_mask & color_pass_bit) {
+		SceneShaderForwardMobile::ShaderVersion color_version = SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS;
+		if (!transparent && last_external_opaque_fb_format != RD::INVALID_FORMAT_ID && last_external_opaque_defer_fog) {
+			color_version = SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK;
+		}
+		kick_version(color_version);
+		if (transparent && color_version != SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS) {
+			kick_version(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS);
+		}
+	}
+	const bool can_warm_shadow = !shader_data->shadows_disabled &&
+			(!transparent || shader_data->uses_depth_in_alpha_pass()) &&
+			shader_data->casts_shadows();
+	if (can_warm_shadow && (effective_pass_mask & uint32_t(RendererRD::ExternalOutputConfig::PASS_SHADOW))) {
+		kick_version(SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS);
+	}
+	return OK;
+}
+
 RendererRD::ParticlesMeshLightSortRD *RenderForwardMobile::get_particles_mesh_light_sort_rd() const {
 	RendererRD::ParticlesStorage *ps = RendererRD::ParticlesStorage::get_singleton();
 	return ps ? ps->get_mesh_light_sort_rd() : nullptr;

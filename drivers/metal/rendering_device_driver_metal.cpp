@@ -54,8 +54,11 @@
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/os/os.h"
+#include "core/version.h"
 
 #ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <malloc/malloc.h>
 #include <pwd.h>
 #include <unistd.h>
@@ -2525,9 +2528,144 @@ static String _resolve_persistent_metal_cache_base_dir() {
 	return base_dir;
 }
 
+String RenderingDeviceDriverMetal::_pipeline_cache_fingerprint() const {
+	if (OS *os = OS::get_singleton()) {
+		String env_fp = os->get_environment("ANGE_METAL_CACHE_FINGERPRINT").strip_edges();
+		if (!env_fp.is_empty()) {
+			String clean = env_fp.validate_filename().replace_char(' ', '_').replace_char('.', '_').to_lower();
+			if (clean.length() > 32) {
+				clean = clean.substr(0, 32);
+			}
+			if (!clean.is_empty()) {
+				return clean;
+			}
+		}
+	}
+	uint64_t hash = 14695981039346656037ull;
+	auto mix_bytes = [&hash](const uint8_t *p_data, size_t p_len) {
+		for (size_t i = 0; i < p_len; ++i) {
+			hash ^= static_cast<uint64_t>(p_data[i]);
+			hash *= 1099511628211ull;
+		}
+	};
+	const char *build_str = GODOT_VERSION_FULL_BUILD;
+	if (build_str != nullptr) {
+		mix_bytes(reinterpret_cast<const uint8_t *>(build_str), strlen(build_str));
+	}
+	CharString dev_utf8 = context_device.name.utf8();
+	mix_bytes(reinterpret_cast<const uint8_t *>(dev_utf8.get_data()), static_cast<size_t>(dev_utf8.length()));
+	const uint32_t api_ver[2] = { capabilities.version_major, capabilities.version_minor };
+	mix_bytes(reinterpret_cast<const uint8_t *>(api_ver), sizeof(api_ver));
+#ifdef __APPLE__
+	if (const mach_header *hdr = _dyld_get_image_header(0)) {
+		const uint8_t *cursor = nullptr;
+		uint32_t ncmds = 0;
+		if (hdr->magic == MH_MAGIC_64 || hdr->magic == MH_CIGAM_64) {
+			const mach_header_64 *hdr64 = reinterpret_cast<const mach_header_64 *>(hdr);
+			ncmds = hdr64->ncmds;
+			cursor = reinterpret_cast<const uint8_t *>(hdr64) + sizeof(mach_header_64);
+		} else if (hdr->magic == MH_MAGIC || hdr->magic == MH_CIGAM) {
+			ncmds = hdr->ncmds;
+			cursor = reinterpret_cast<const uint8_t *>(hdr) + sizeof(mach_header);
+		}
+		for (uint32_t i = 0; i < ncmds && cursor != nullptr; ++i) {
+			const load_command *lc = reinterpret_cast<const load_command *>(cursor);
+			if (lc->cmdsize < sizeof(load_command)) {
+				break;
+			}
+			if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(uuid_command)) {
+				const uuid_command *uc = reinterpret_cast<const uuid_command *>(cursor);
+				mix_bytes(uc->uuid, sizeof(uc->uuid));
+				break;
+			}
+			cursor += lc->cmdsize;
+		}
+	}
+#endif
+	char buf[20];
+	snprintf(buf, sizeof(buf), "b%016llx", static_cast<unsigned long long>(hash));
+	return String::utf8(buf);
+}
+
+void RenderingDeviceDriverMetal::_rotate_cache_generation_file(const String &p_cache_path, uint64_t p_cap_bytes) {
+	if (p_cache_path.is_empty()) {
+		return;
+	}
+	String gen1_path = p_cache_path + ".gen1";
+	if (FileAccess::exists(gen1_path)) {
+		DirAccess::remove_absolute(gen1_path);
+	}
+	if (FileAccess::exists(p_cache_path)) {
+		const int64_t existing_size = FileAccess::get_size(p_cache_path);
+		if (existing_size > 0 && static_cast<uint64_t>(existing_size) <= p_cap_bytes) {
+			if (DirAccess::rename_absolute(p_cache_path, gen1_path) != OK) {
+				DirAccess::remove_absolute(p_cache_path);
+			}
+		} else {
+			DirAccess::remove_absolute(p_cache_path);
+		}
+	}
+}
+
+void RenderingDeviceDriverMetal::_rebuild_fresh_render_archive_after_rotation(MTL::BinaryArchive *p_overflowed) {
+	if (device == nullptr || archive_tearing_down.load(std::memory_order_acquire)) {
+		return;
+	}
+	NS::SharedPtr<MTL::BinaryArchive> fresh;
+	{
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		NS::SharedPtr<MTL::BinaryArchiveDescriptor> empty_desc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
+		NS::Error *err = nullptr;
+		fresh = NS::TransferPtr(device->newBinaryArchive(empty_desc.get(), &err));
+	}
+	MutexLock lock(archive_mutex);
+	if (archive.get() == p_overflowed) {
+		archive = std::move(fresh);
+		archive_count = archive ? 1u : 0u;
+		archive_added_pipelines = 0;
+		archive_added_compute_pipelines = 0;
+		archive_dirty = false;
+		archive_loaded_from_disk = false;
+		archive_activity_this_frame = false;
+		archive_idle_frames = 0;
+		archive_open_frames = 0;
+		archive_active.store(static_cast<bool>(archive), std::memory_order_release);
+	}
+	archive_released_after_warmup.store(false, std::memory_order_release);
+}
+
+void RenderingDeviceDriverMetal::_rebuild_fresh_compute_archive_after_rotation(MTL::BinaryArchive *p_overflowed) {
+	if (device == nullptr || archive_tearing_down.load(std::memory_order_acquire)) {
+		return;
+	}
+	NS::SharedPtr<MTL::BinaryArchive> fresh;
+	{
+		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+		NS::SharedPtr<MTL::BinaryArchiveDescriptor> empty_desc = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
+		NS::Error *err = nullptr;
+		fresh = NS::TransferPtr(device->newBinaryArchive(empty_desc.get(), &err));
+	}
+	MutexLock lock(compute_archive_mutex);
+	if (compute_archive.get() == p_overflowed) {
+		compute_archive = std::move(fresh);
+		compute_archive_known_keys.clear();
+		compute_archive_added_pipelines = 0;
+		compute_archive_idle_frames = 0;
+		compute_archive_open_frames = 0;
+		compute_archive_activity_this_frame = false;
+		compute_archive_dirty = false;
+		compute_archive_loaded_from_disk = false;
+		compute_archive_disk_backed = static_cast<bool>(compute_archive);
+		compute_archive_active.store(static_cast<bool>(compute_archive), std::memory_order_release);
+	}
+	compute_archive_released_after_warmup.store(false, std::memory_order_release);
+}
+
 String RenderingDeviceDriverMetal::_pipeline_get_cache_path() const {
 	String base_dir = _resolve_persistent_metal_cache_base_dir();
-	String filename = "pipelines." + context_device.name.validate_filename().replace_char(' ', '_').to_lower();
+	String dev_tag = context_device.name.validate_filename().replace_char(' ', '_').to_lower();
+	String fp = _pipeline_cache_fingerprint();
+	String filename = "pipelines." + dev_tag + "." + fp;
 	if (Engine::get_singleton()->is_editor_hint()) {
 		filename += ".editor";
 	}
@@ -2552,7 +2690,9 @@ String RenderingDeviceDriverMetal::_pipeline_get_cache_path() const {
 
 String RenderingDeviceDriverMetal::_pipeline_get_compute_cache_path() const {
 	String base_dir = _resolve_persistent_metal_cache_base_dir();
-	String filename = "compute_pipelines." + context_device.name.validate_filename().replace_char(' ', '_').to_lower();
+	String dev_tag = context_device.name.validate_filename().replace_char(' ', '_').to_lower();
+	String fp = _pipeline_cache_fingerprint();
+	String filename = "compute_pipelines." + dev_tag + "." + fp;
 	if (Engine::get_singleton()->is_editor_hint()) {
 		filename += ".editor";
 	}
@@ -2734,8 +2874,13 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 	}
 	const bool enforce_cap = _is_archive_cap_enforced();
 	if (enforce_cap && p_archive_count > ARCHIVE_MAX_ENTRIES) {
-		WARN_PRINT(vformat("Metal binary archive serialize skipped (%d entries exceeds %d cap).", p_archive_count, ARCHIVE_MAX_ENTRIES));
-		archive_disk_write_disabled.store(true, std::memory_order_release);
+		MutexLock disk_flush_lock(archive_disk_flush_mutex);
+		std::unique_lock<std::shared_mutex> serialize_lock(archive_serialize_mutex);
+		print_verbose(vformat("Metal binary archive hit entry cap (%d > %d); rotating '%s' and starting fresh archive.",
+				p_archive_count, ARCHIVE_MAX_ENTRIES, p_cache_path));
+		_rotate_cache_generation_file(p_cache_path, archive_max_bytes);
+		archive_rotations.fetch_add(1u, std::memory_order_relaxed);
+		_rebuild_fresh_render_archive_after_rotation(p_archive);
 		return;
 	}
 	MutexLock disk_flush_lock(archive_disk_flush_mutex);
@@ -2753,16 +2898,12 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 			if (enforce_cap) {
 				const int64_t serialized_size = FileAccess::get_size(tmp_path);
 				if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > archive_max_bytes) {
-					WARN_PRINT(vformat("Metal binary archive serialize skipped ('%s' is %.1f MiB, exceeds %s MiB cap); disabling further disk writes for this session.",
-							p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes / (1024ull * 1024ull))));
-					archive_disk_write_disabled.store(true, std::memory_order_release);
+					print_verbose(vformat("Metal binary archive ('%s' %.1f MiB > %s bytes cap); rotating to .gen1 and starting fresh active archive.",
+							p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes)));
 					DirAccess::remove_absolute(tmp_path);
-					if (FileAccess::exists(p_cache_path)) {
-						const int64_t existing_size = FileAccess::get_size(p_cache_path);
-						if (existing_size >= 0 && static_cast<uint64_t>(existing_size) > archive_max_bytes) {
-							DirAccess::remove_absolute(p_cache_path);
-						}
-					}
+					_rotate_cache_generation_file(p_cache_path, archive_max_bytes);
+					archive_rotations.fetch_add(1u, std::memory_order_relaxed);
+					_rebuild_fresh_render_archive_after_rotation(p_archive);
 					return;
 				}
 			}
@@ -2792,17 +2933,13 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 		NS::Error *error = nullptr;
 		if (p_archive->serializeToURL(target, &error)) {
 			const int64_t serialized_size = FileAccess::get_size(tmp_path);
-			if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > COMPUTE_ARCHIVE_MAX_DISK_BYTES) {
-				WARN_PRINT(vformat("Metal compute binary archive serialize skipped ('%s' is %.1f MiB, exceeds %s MiB cap); disabling further disk writes for this session.",
-						p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(COMPUTE_ARCHIVE_MAX_DISK_BYTES / (1024ull * 1024ull))));
-				compute_archive_disk_write_disabled.store(true, std::memory_order_release);
+			if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > compute_archive_max_disk_bytes) {
+				print_verbose(vformat("Metal compute binary archive ('%s' %.1f MiB > %s bytes cap); rotating to .gen1 and starting fresh active archive.",
+						p_cache_path, serialized_size / (1024.0 * 1024.0), String::num_uint64(compute_archive_max_disk_bytes)));
 				DirAccess::remove_absolute(tmp_path);
-				if (FileAccess::exists(p_cache_path)) {
-					const int64_t existing_size = FileAccess::get_size(p_cache_path);
-					if (existing_size >= 0 && static_cast<uint64_t>(existing_size) > COMPUTE_ARCHIVE_MAX_DISK_BYTES) {
-						DirAccess::remove_absolute(p_cache_path);
-					}
-				}
+				_rotate_cache_generation_file(p_cache_path, compute_archive_max_disk_bytes);
+				compute_archive_rotations.fetch_add(1u, std::memory_order_relaxed);
+				_rebuild_fresh_compute_archive_after_rotation(p_archive);
 				return;
 			}
 			DirAccess::rename_absolute(tmp_path, p_cache_path);
@@ -2832,12 +2969,14 @@ void RenderingDeviceDriverMetal::_flush_compute_archive_task_func(void *p_userda
 
 void RenderingDeviceDriverMetal::_wait_compute_archive_flush_task() {
 	MutexLock task_lock(archive_task_mutex);
-	if (compute_archive_flush_task != WorkerThreadPool::INVALID_TASK_ID) {
-		if (WorkerThreadPool::get_singleton() != nullptr) {
-			WorkerThreadPool::get_singleton()->wait_for_task_completion(compute_archive_flush_task);
+	WorkerThreadPool *wtp = WorkerThreadPool::get_singleton();
+	for (uint32_t i = 0; i < pending_compute_archive_flush_tasks.size(); ++i) {
+		const WorkerThreadPool::TaskID tid = pending_compute_archive_flush_tasks[i];
+		if (tid != WorkerThreadPool::INVALID_TASK_ID && wtp != nullptr) {
+			wtp->wait_for_task_completion(tid);
 		}
-		compute_archive_flush_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
+	pending_compute_archive_flush_tasks.clear();
 }
 
 void RenderingDeviceDriverMetal::_dispatch_compute_archive_release(NS::SharedPtr<MTL::BinaryArchive> p_archive, bool p_serialize) {
@@ -2850,17 +2989,27 @@ void RenderingDeviceDriverMetal::_dispatch_compute_archive_release(NS::SharedPtr
 	String cache_path = want_serialize ? _pipeline_get_compute_cache_path() : String();
 	if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
 		MutexLock task_lock(archive_task_mutex);
-		if (compute_archive_flush_task != WorkerThreadPool::INVALID_TASK_ID) {
-			wtp->wait_for_task_completion(compute_archive_flush_task);
-			compute_archive_flush_task = WorkerThreadPool::INVALID_TASK_ID;
+		bool has_active_flush = false;
+		for (int64_t i = int64_t(pending_compute_archive_flush_tasks.size()) - 1; i >= 0; --i) {
+			const WorkerThreadPool::TaskID tid = pending_compute_archive_flush_tasks[i];
+			if (tid == WorkerThreadPool::INVALID_TASK_ID || wtp->is_task_completed(tid)) {
+				if (tid != WorkerThreadPool::INVALID_TASK_ID) {
+					wtp->wait_for_task_completion(tid);
+				}
+				pending_compute_archive_flush_tasks.remove_at_unordered(i);
+			} else {
+				has_active_flush = true;
+			}
 		}
 		if (!archive_tearing_down.load(std::memory_order_acquire)) {
 			MetalArchiveReleaseJob *job = memnew(MetalArchiveReleaseJob);
 			job->driver = this;
 			job->archive = std::move(p_archive);
 			job->cache_path = cache_path;
-			job->serialize = want_serialize;
-			compute_archive_flush_task = wtp->add_native_task(&_flush_compute_archive_task_func, job, false, "MetalComputeArchiveRelease");
+			// Never launch overlapping compute archive disk serializations or block the render/main thread mid-run.
+			job->serialize = want_serialize && !has_active_flush;
+			pending_compute_archive_flush_tasks.push_back(
+					wtp->add_native_task(&_flush_compute_archive_task_func, job, false, "MetalComputeArchiveRelease"));
 			return;
 		}
 	}
@@ -2960,9 +3109,9 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_ensure_compute_ar
 		if (FileAccess::exists(cache_path)) {
 			bool skip_oversized = false;
 			Ref<FileAccess> existing = FileAccess::open(cache_path, FileAccess::READ);
-			if (existing.is_valid() && existing->get_length() > COMPUTE_ARCHIVE_MAX_DISK_BYTES) {
-				WARN_PRINT(vformat("Metal compute binary archive '%s' is %.1f MiB (exceeds %s MiB cap); purging oversized cache and starting fresh.",
-						cache_path, existing->get_length() / (1024.0 * 1024.0), String::num_uint64(COMPUTE_ARCHIVE_MAX_DISK_BYTES / (1024ull * 1024ull))));
+			if (existing.is_valid() && static_cast<uint64_t>(existing->get_length()) > compute_archive_max_disk_bytes) {
+				WARN_PRINT(vformat("Metal compute binary archive '%s' is %.1f MiB (exceeds %s bytes cap); purging oversized cache and starting fresh.",
+						cache_path, existing->get_length() / (1024.0 * 1024.0), String::num_uint64(compute_archive_max_disk_bytes)));
 				existing.unref();
 				DirAccess::remove_absolute(cache_path);
 				DirAccess::remove_absolute(cache_path + ".tmp");
@@ -3092,24 +3241,33 @@ void RenderingDeviceDriverMetal::_maybe_flush_compute_archive() {
 	String cache_path = _pipeline_get_compute_cache_path();
 	if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
 		MutexLock task_lock(archive_task_mutex);
-		if (archive_tearing_down.load(std::memory_order_acquire)) {
+		bool has_active_flush = false;
+		for (int64_t i = int64_t(pending_compute_archive_flush_tasks.size()) - 1; i >= 0; --i) {
+			const WorkerThreadPool::TaskID tid = pending_compute_archive_flush_tasks[i];
+			if (tid == WorkerThreadPool::INVALID_TASK_ID || wtp->is_task_completed(tid)) {
+				if (tid != WorkerThreadPool::INVALID_TASK_ID) {
+					wtp->wait_for_task_completion(tid);
+				}
+				pending_compute_archive_flush_tasks.remove_at_unordered(i);
+			} else {
+				has_active_flush = true;
+			}
+		}
+		if (has_active_flush) {
+			MutexLock lock(compute_archive_mutex);
+			compute_archive_dirty = true;
 			return;
 		}
-		if (compute_archive_flush_task != WorkerThreadPool::INVALID_TASK_ID) {
-			if (!wtp->is_task_completed(compute_archive_flush_task)) {
-				MutexLock lock(compute_archive_mutex);
-				compute_archive_dirty = true;
-				return;
-			}
-			wtp->wait_for_task_completion(compute_archive_flush_task);
-			compute_archive_flush_task = WorkerThreadPool::INVALID_TASK_ID;
+		if (archive_tearing_down.load(std::memory_order_acquire)) {
+			return;
 		}
 		MetalArchiveReleaseJob *job = memnew(MetalArchiveReleaseJob);
 		job->driver = this;
 		job->archive = std::move(to_flush);
 		job->cache_path = cache_path;
 		job->serialize = true;
-		compute_archive_flush_task = wtp->add_native_task(&_flush_compute_archive_task_func, job, false, "MetalComputeArchiveFlush");
+		pending_compute_archive_flush_tasks.push_back(
+				wtp->add_native_task(&_flush_compute_archive_task_func, job, false, "MetalComputeArchiveFlush"));
 		return;
 	}
 	_serialize_compute_archive_to_path(to_flush.get(), cache_path);
@@ -3132,12 +3290,14 @@ void RenderingDeviceDriverMetal::_release_archive_task_func(void *p_userdata) {
 
 void RenderingDeviceDriverMetal::_wait_archive_release_task() {
 	MutexLock task_lock(archive_task_mutex);
-	if (archive_release_task != WorkerThreadPool::INVALID_TASK_ID) {
-		if (WorkerThreadPool::get_singleton() != nullptr) {
-			WorkerThreadPool::get_singleton()->wait_for_task_completion(archive_release_task);
+	WorkerThreadPool *wtp = WorkerThreadPool::get_singleton();
+	for (uint32_t i = 0; i < pending_archive_release_tasks.size(); ++i) {
+		const WorkerThreadPool::TaskID tid = pending_archive_release_tasks[i];
+		if (tid != WorkerThreadPool::INVALID_TASK_ID && wtp != nullptr) {
+			wtp->wait_for_task_completion(tid);
 		}
-		archive_release_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
+	pending_archive_release_tasks.clear();
 }
 
 void RenderingDeviceDriverMetal::_dispatch_pipeline_archive_release(NS::SharedPtr<MTL::BinaryArchive> p_archive, bool p_serialize, uint32_t p_archive_count) {
@@ -3150,9 +3310,17 @@ void RenderingDeviceDriverMetal::_dispatch_pipeline_archive_release(NS::SharedPt
 	String cache_path = want_serialize ? _pipeline_get_cache_path() : String();
 	if (WorkerThreadPool *wtp = WorkerThreadPool::get_singleton()) {
 		MutexLock task_lock(archive_task_mutex);
-		if (archive_release_task != WorkerThreadPool::INVALID_TASK_ID) {
-			wtp->wait_for_task_completion(archive_release_task);
-			archive_release_task = WorkerThreadPool::INVALID_TASK_ID;
+		bool has_active_release = false;
+		for (int64_t i = int64_t(pending_archive_release_tasks.size()) - 1; i >= 0; --i) {
+			const WorkerThreadPool::TaskID tid = pending_archive_release_tasks[i];
+			if (tid == WorkerThreadPool::INVALID_TASK_ID || wtp->is_task_completed(tid)) {
+				if (tid != WorkerThreadPool::INVALID_TASK_ID) {
+					wtp->wait_for_task_completion(tid);
+				}
+				pending_archive_release_tasks.remove_at_unordered(i);
+			} else {
+				has_active_release = true;
+			}
 		}
 		if (!archive_tearing_down.load(std::memory_order_acquire)) {
 			MetalArchiveReleaseJob *job = memnew(MetalArchiveReleaseJob);
@@ -3160,8 +3328,9 @@ void RenderingDeviceDriverMetal::_dispatch_pipeline_archive_release(NS::SharedPt
 			job->archive = std::move(p_archive);
 			job->cache_path = cache_path;
 			job->archive_count = p_archive_count;
-			job->serialize = want_serialize;
-			archive_release_task = wtp->add_native_task(&_release_archive_task_func, job, false, "MetalArchiveRelease");
+			job->serialize = want_serialize && !has_active_release;
+			pending_archive_release_tasks.push_back(
+					wtp->add_native_task(&_release_archive_task_func, job, false, "MetalArchiveRelease"));
 			return;
 		}
 	}
@@ -3210,8 +3379,54 @@ void RenderingDeviceDriverMetal::_release_pipeline_archive_if_capped() {
 }
 
 void RenderingDeviceDriverMetal::_maybe_release_pipeline_archive(uint32_t p_frames_drawn) {
-	if (pipeline_cache_mode != PipelineCacheMode::RELEASE_AFTER_WARMUP ||
+	if (pipeline_cache_mode == PipelineCacheMode::DISABLED ||
+			archive_tearing_down.load(std::memory_order_acquire) ||
 			!archive_active.load(std::memory_order_acquire)) {
+		return;
+	}
+	if (pipeline_cache_mode == PipelineCacheMode::PERSIST) {
+		NS::SharedPtr<MTL::BinaryArchive> to_flush;
+		uint32_t current_archive_count = 0;
+		{
+			MutexLock task_lock(archive_task_mutex);
+			WorkerThreadPool *wtp = WorkerThreadPool::get_singleton();
+			for (int64_t i = int64_t(pending_archive_release_tasks.size()) - 1; i >= 0; --i) {
+				const WorkerThreadPool::TaskID tid = pending_archive_release_tasks[i];
+				if (tid == WorkerThreadPool::INVALID_TASK_ID || (wtp && wtp->is_task_completed(tid))) {
+					if (tid != WorkerThreadPool::INVALID_TASK_ID && wtp) {
+						wtp->wait_for_task_completion(tid);
+					}
+					pending_archive_release_tasks.remove_at_unordered(i);
+				} else {
+					return;
+				}
+			}
+		}
+		{
+			MutexLock lock(archive_mutex);
+			if (!archive || !archive_dirty || !archive_disk_enabled.load(std::memory_order_acquire)) {
+				return;
+			}
+			if (archive_activity_this_frame) {
+				archive_activity_this_frame = false;
+				archive_idle_frames = 0;
+				return;
+			}
+			++archive_idle_frames;
+			if (archive_idle_frames < archive_warmup_idle_frames) {
+				return;
+			}
+			to_flush = archive;
+			current_archive_count = archive_count;
+			archive_dirty = false;
+			archive_idle_frames = 0;
+		}
+		if (to_flush) {
+			_dispatch_pipeline_archive_release(std::move(to_flush), true, current_archive_count);
+		}
+		return;
+	}
+	if (pipeline_cache_mode != PipelineCacheMode::RELEASE_AFTER_WARMUP) {
 		return;
 	}
 
@@ -5683,47 +5898,13 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 		dispatch_release(_async_prewarm_group);
 		_async_prewarm_group = nullptr;
 	}
-	auto relief = []() {
-#ifdef __APPLE__
-		::malloc_zone_pressure_relief(nullptr, 0);
-#endif
-	};
-	constexpr uint32_t TEARDOWN_BATCH = 16u;
 	{
 		MutexLock lock(pipeline_state_cache_mutex);
-		LocalVector<RenderPipelineCacheKey> render_keys;
-		render_keys.reserve(render_pso_cache.size());
-		for (const KeyValue<RenderPipelineCacheKey, RenderPipelineCacheEntry> &kv : render_pso_cache) {
-			render_keys.push_back(kv.key);
+		{
+			NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+			render_pso_cache.clear();
+			compute_pso_cache.clear();
 		}
-		for (uint32_t i = 0; i < render_keys.size(); i += TEARDOWN_BATCH) {
-			{
-				NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-				const uint32_t end = MIN(i + TEARDOWN_BATCH, render_keys.size());
-				for (uint32_t j = i; j < end; ++j) {
-					render_pso_cache.erase(render_keys[j]);
-				}
-			}
-			relief();
-		}
-		render_pso_cache.clear();
-
-		LocalVector<ComputePipelineCacheKey> compute_keys;
-		compute_keys.reserve(compute_pso_cache.size());
-		for (const KeyValue<ComputePipelineCacheKey, ComputePipelineCacheEntry> &kv : compute_pso_cache) {
-			compute_keys.push_back(kv.key);
-		}
-		for (uint32_t i = 0; i < compute_keys.size(); i += TEARDOWN_BATCH) {
-			{
-				NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-				const uint32_t end = MIN(i + TEARDOWN_BATCH, compute_keys.size());
-				for (uint32_t j = i; j < end; ++j) {
-					compute_pso_cache.erase(compute_keys[j]);
-				}
-			}
-			relief();
-		}
-		compute_pso_cache.clear();
 		compute_pso_keys_by_library.clear();
 		compute_shader_owners_by_library.clear();
 	}
@@ -5733,7 +5914,6 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 		pipeline_cache_free();
 		drain_completion_records();
 	}
-	relief();
 	{
 		LocalVector<ShaderCacheEntry *> shader_entries;
 		{
@@ -5744,15 +5924,11 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 			}
 			_shader_cache.clear();
 		}
-		for (uint32_t i = 0; i < shader_entries.size(); i += TEARDOWN_BATCH) {
-			{
-				NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-				const uint32_t end = MIN(i + TEARDOWN_BATCH, shader_entries.size());
-				for (uint32_t j = i; j < end; ++j) {
-					memdelete(shader_entries[j]);
-				}
+		{
+			NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+			for (uint32_t i = 0; i < shader_entries.size(); ++i) {
+				memdelete(shader_entries[i]);
 			}
-			relief();
 		}
 	}
 
@@ -5782,7 +5958,6 @@ RenderingDeviceDriverMetal::~RenderingDeviceDriverMetal() {
 			memdelete(allocator);
 			allocator = nullptr;
 		}
-		relief();
 	}
 }
 

@@ -4633,4 +4633,35 @@ int32_t ange_external_output_warm_render_pipeline_v1(uint64_t p_material_rid, ui
 			p_pass_mask));
 }
 
+int32_t ange_external_output_kick_render_pipeline_shaders_v1(uint64_t p_material_rid, uint64_t p_mesh_rid, uint32_t p_surface_index, uint32_t p_profile, uint32_t p_pass_mask) {
+	if (p_material_rid == 0 ||
+			(p_profile != uint32_t(RendererRD::ExternalOutputConfig::INSTANCE_192) &&
+					p_profile != uint32_t(RendererRD::ExternalOutputConfig::INDEXED_144)) ||
+			p_pass_mask == 0 ||
+			(p_pass_mask & ~uint32_t(RendererRD::ExternalOutputConfig::PASS_KNOWN_MASK)) != 0) {
+		return int32_t(ERR_INVALID_PARAMETER);
+	}
+	if (p_profile == uint32_t(RendererRD::ExternalOutputConfig::INSTANCE_192) && p_mesh_rid == 0) {
+		return int32_t(ERR_INVALID_PARAMETER);
+	}
+	RenderingServer *rs = RenderingServer::get_singleton();
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (!rs || !rd) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	if (!rs->is_on_render_thread() || rs->get_rendering_device() != rd) {
+		return int32_t(ERR_UNAUTHORIZED);
+	}
+	RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+	if (!scene_render) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	return int32_t(scene_render->kick_external_particle_render_pipeline_shaders(
+			RID::from_uint64(p_material_rid),
+			RID::from_uint64(p_mesh_rid),
+			p_surface_index,
+			static_cast<RendererRD::ExternalOutputConfig::Profile>(p_profile),
+			p_pass_mask));
+}
+
 } // namespace GDExtensionDeviceExit

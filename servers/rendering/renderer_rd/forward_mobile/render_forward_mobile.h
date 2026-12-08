@@ -909,6 +909,7 @@ public:
 	virtual Error warm_native_material_instance192_shader(RID p_material, RSE::PrimitiveType p_primitive, uint32_t p_allowed_rejections = 0) override;
 	virtual Error plan_native_material_recipe(RID p_material, RID p_mesh, uint32_t p_surface, RD::FramebufferFormatID p_actual_format, RendererRD::NativeMaterialRecipeRoster &r_plan, uint32_t p_limit = 256, uint32_t p_allowed_rejections = 0) override;
 	virtual Error warm_external_particle_render_pipeline(RID p_material, RID p_mesh, uint32_t p_surface, RendererRD::ExternalOutputConfig::Profile p_profile, uint32_t p_pass_mask) override;
+	virtual Error kick_external_particle_render_pipeline_shaders(RID p_material, RID p_mesh, uint32_t p_surface, RendererRD::ExternalOutputConfig::Profile p_profile, uint32_t p_pass_mask) override;
 
 	RendererRD::ParticlesMeshLightSortRD *get_particles_mesh_light_sort_rd() const;
 	RendererRD::ParticlesCollisionSceneRD *get_particles_collision_scene_rd() const;

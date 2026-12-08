@@ -15911,7 +15911,7 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 		--frames_pending_resources_for_processing;
 	}
 #ifdef MACOS_ENABLED
-	if (pending_total >= 32u) {
+	if (pending_total >= 512u) {
 		_maybe_relieve_macos_malloc_pressure(1500000ull);
 	}
 #endif
@@ -17612,9 +17612,6 @@ void RenderingDevice::finalize() {
 	_free_rids(raytracing_pipeline_owner, "RaytracingPipeline");
 	_free_rids(acceleration_structure_owner, "AccelerationStructure");
 	_free_rids(hit_sbt_owner, "HitShaderBindingTable");
-#ifdef MACOS_ENABLED
-	malloc_zone_pressure_relief(nullptr, 0);
-#endif
 	_free_rids(uniform_set_owner, "UniformSet");
 	if (production_curve_lut_zero_buffer.is_valid()) {
 		free_rid(production_curve_lut_zero_buffer);
@@ -17632,9 +17629,6 @@ void RenderingDevice::finalize() {
 	_free_rids(storage_buffer_owner, "StorageBuffer");
 	_free_rids(uniform_buffer_owner, "UniformBuffer");
 	_free_rids(shader_owner, "Shader");
-#ifdef MACOS_ENABLED
-	malloc_zone_pressure_relief(nullptr, 0);
-#endif
 	_free_rids(index_array_owner, "IndexArray");
 	_free_rids(index_buffer_owner, "IndexBuffer");
 	_free_rids(vertex_array_owner, "VertexArray");
@@ -17699,9 +17693,6 @@ void RenderingDevice::finalize() {
 		for (uint32_t j = 0; j < frames[i].transfer_worker_semaphores.size(); j++) {
 			driver->semaphore_free(frames[i].transfer_worker_semaphores[j]);
 		}
-#ifdef MACOS_ENABLED
-		malloc_zone_pressure_relief(nullptr, 0);
-#endif
 	}
 
 	if (pipeline_cache_enabled) {
@@ -17724,9 +17715,6 @@ void RenderingDevice::finalize() {
 		driver->buffer_unmap(download_staging_buffers.blocks[i].driver_id);
 		driver->buffer_free(download_staging_buffers.blocks[i].driver_id);
 	}
-#ifdef MACOS_ENABLED
-	malloc_zone_pressure_relief(nullptr, 0);
-#endif
 
 	while (vertex_formats.size()) {
 		HashMap<VertexFormatID, VertexDescriptionCache>::Iterator temp = vertex_formats.begin();

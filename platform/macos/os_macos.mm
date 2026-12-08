@@ -378,7 +378,9 @@ void OS_MacOS::alert(const String &p_alert, const String &p_title) {
 
 	id key_window = [[NSApplication sharedApplication] keyWindow];
 	[window runModal];
-	if (key_window) {
+	const char *background_render = getenv("ANGE_MACOS_BACKGROUND_RENDER");
+	const bool is_bg_render = (background_render && background_render[0] == '1' && background_render[1] == '\0');
+	if (key_window && !is_bg_render) {
 		[key_window makeKeyAndOrderFront:nil];
 	}
 }

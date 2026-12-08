@@ -2771,4 +2771,145 @@ TEST_CASE("[ExternalOutput][Block23][S11] Light slot upsert respects liveness an
 	CHECK(light_sort.update_external_light_slot_present_seq(9001u, 1u, 0u, 11u, 10u));
 }
 
+TEST_CASE("[ExternalOutput][Metal][R3][CacheRotation] pipeline archives key by build fingerprint and rotate cleanly on cap overflow without disabling persistence") {
+	REQUIRE(RenderingDevice::get_singleton() == nullptr);
+	struct EnvGuard {
+		bool had_fp = false;
+		String prev_fp;
+		EnvGuard() {
+			if (OS *os = OS::get_singleton()) {
+				had_fp = os->has_environment("ANGE_METAL_CACHE_FINGERPRINT");
+				if (had_fp) {
+					prev_fp = os->get_environment("ANGE_METAL_CACHE_FINGERPRINT");
+				}
+			}
+		}
+		~EnvGuard() {
+			if (OS *os = OS::get_singleton()) {
+				if (had_fp) {
+					os->set_environment("ANGE_METAL_CACHE_FINGERPRINT", prev_fp);
+				} else {
+					os->unset_environment("ANGE_METAL_CACHE_FINGERPRINT");
+				}
+			}
+		}
+	} env_guard;
+
+	RenderingContextDriverMetal context;
+	REQUIRE(context.initialize() == OK);
+
+	RenderingDevice rd;
+	REQUIRE(rd.initialize(&context) == OK);
+	struct FinalizeGuard {
+		RenderingDevice &rd;
+		String cleanup_path;
+		~FinalizeGuard() {
+			rd.finalize();
+			if (!cleanup_path.is_empty()) {
+				DirAccess::remove_absolute(cleanup_path);
+				DirAccess::remove_absolute(cleanup_path + ".gen1");
+				DirAccess::remove_absolute(cleanup_path + ".tmp");
+			}
+		}
+	} guard{ rd, String() };
+
+	auto *metal_driver = static_cast<RenderingDeviceDriverMetal *>(rd.get_device_driver());
+	REQUIRE(metal_driver != nullptr);
+
+	// 1. Default fingerprint is non-empty (derived from Mach-O LC_UUID + build + GPU name)
+	// and ANGE_METAL_CACHE_FINGERPRINT cleanly isolates both render and compute cache paths.
+	if (OS *os = OS::get_singleton()) {
+		os->unset_environment("ANGE_METAL_CACHE_FINGERPRINT");
+		const String default_fp = metal_driver->test_get_pipeline_cache_fingerprint();
+		CHECK_FALSE(default_fp.is_empty());
+
+		os->set_environment("ANGE_METAL_CACHE_FINGERPRINT", "r3_build_alpha");
+		const String r_alpha = metal_driver->test_get_pipeline_cache_path();
+		const String c_alpha = metal_driver->test_get_compute_cache_path();
+		CHECK(r_alpha.contains("r3_build_alpha"));
+		CHECK(c_alpha.contains("r3_build_alpha"));
+
+		os->set_environment("ANGE_METAL_CACHE_FINGERPRINT", "r3_build_beta");
+		const String r_beta = metal_driver->test_get_pipeline_cache_path();
+		const String c_beta = metal_driver->test_get_compute_cache_path();
+		CHECK(r_beta.contains("r3_build_beta"));
+		CHECK(c_beta.contains("r3_build_beta"));
+		CHECK(r_alpha != r_beta);
+		CHECK(c_alpha != c_beta);
+	}
+
+	const String comp_path = metal_driver->test_get_compute_cache_path();
+	guard.cleanup_path = comp_path;
+	DirAccess::make_dir_recursive_absolute(comp_path.get_base_dir());
+	DirAccess::remove_absolute(comp_path);
+	DirAccess::remove_absolute(comp_path + ".gen1");
+
+	// Seed a bounded prior archive (< cap) so overflow rotation preserves it as .gen1.
+	{
+		Ref<FileAccess> seed = FileAccess::open(comp_path, FileAccess::WRITE);
+		REQUIRE(seed.is_valid());
+		seed->store_buffer(reinterpret_cast<const uint8_t *>("GEN0"), 4);
+	}
+	REQUIRE(FileAccess::exists(comp_path));
+
+	const char *kComp = R"(#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) buffer B { uint x[]; };
+void main() { x[0] += 1u; }
+)";
+	String err;
+	RD::ShaderStageSPIRVData cs;
+	cs.shader_stage = RD::SHADER_STAGE_COMPUTE;
+	cs.spirv = rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, String::utf8(kComp), RD::SHADER_LANGUAGE_GLSL, &err, false);
+	REQUIRE(err.is_empty());
+	Vector<RD::ShaderStageSPIRVData> stages;
+	stages.push_back(cs);
+	const Vector<uint8_t> bc = rd.shader_compile_binary_from_spirv(stages, "r3_rot_test");
+	REQUIRE(!bc.is_empty());
+	const RID shader = rd.shader_create_from_bytecode(bc);
+	REQUIRE(shader.is_valid());
+	const RID pipe = rd.compute_pipeline_create(shader);
+	REQUIRE(pipe.is_valid());
+
+	// 2. Cap overflow rotates active cache to .gen1, rebuilds fresh archive, and keeps disk writes ENABLED!
+	metal_driver->test_set_archive_caps(128u, 128u);
+	metal_driver->test_force_serialize_compute_archive();
+	CHECK(metal_driver->test_get_compute_archive_rotations() == 1u);
+	CHECK_FALSE(metal_driver->test_is_compute_archive_disk_write_disabled());
+	CHECK(FileAccess::exists(comp_path + ".gen1"));
+	CHECK_FALSE(FileAccess::exists(comp_path));
+	CHECK(metal_driver->is_compute_archive_active());
+
+	// 3. Subsequent compilation within normal cap persists cleanly to fresh active archive.
+	metal_driver->test_set_archive_caps(RenderingDeviceDriverMetal::ARCHIVE_MAX_DISK_BYTES,
+			RenderingDeviceDriverMetal::COMPUTE_ARCHIVE_MAX_DISK_BYTES);
+	const char *kComp2 = R"(#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) buffer B { uint x[]; };
+void main() { x[0] += 2u; }
+)";
+	RD::ShaderStageSPIRVData cs2;
+	cs2.shader_stage = RD::SHADER_STAGE_COMPUTE;
+	cs2.spirv = rd.shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, String::utf8(kComp2), RD::SHADER_LANGUAGE_GLSL, &err, false);
+	REQUIRE(err.is_empty());
+	Vector<RD::ShaderStageSPIRVData> stages2;
+	stages2.push_back(cs2);
+	const Vector<uint8_t> bc2 = rd.shader_compile_binary_from_spirv(stages2, "r3_rot_test_2");
+	REQUIRE(!bc2.is_empty());
+	const RID shader2 = rd.shader_create_from_bytecode(bc2);
+	REQUIRE(shader2.is_valid());
+	const RID pipe2 = rd.compute_pipeline_create(shader2);
+	REQUIRE(pipe2.is_valid());
+	metal_driver->test_force_serialize_compute_archive();
+	CHECK_FALSE(metal_driver->test_is_compute_archive_disk_write_disabled());
+	CHECK(FileAccess::exists(comp_path));
+
+	rd.free_rid(pipe2);
+	rd.free_rid(shader2);
+	rd.free_rid(pipe);
+	rd.free_rid(shader);
+	rd.submit();
+	rd.sync();
+}
+
 } // namespace TestExternalOutputBlock23

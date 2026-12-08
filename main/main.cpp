@@ -83,6 +83,13 @@
 #include "servers/text/text_server.h"
 #include "servers/text/text_server_dummy.h"
 
+#ifdef METAL_ENABLED
+#include "drivers/metal/rendering_shader_container_metal.h"
+#include <atomic>
+#include <thread>
+#include <vector>
+#endif
+
 #include "modules/register_module_types.h"
 #include "platform/register_platform_apis.h"
 
@@ -159,6 +166,11 @@
 #include "modules/gdscript/language_server/gdscript_language_server.h"
 #endif // TOOLS_ENABLED && !GDSCRIPT_NO_LSP
 #endif // MODULE_GDSCRIPT_ENABLED
+
+#if defined(METAL_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
+#include "modules/glslang/shader_compile.h"
+#include <mutex>
+#endif
 
 /* Static members */
 
@@ -1238,6 +1250,12 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	// Exit error code used in the `goto error` conditions.
 	// It's returned as the program exit code. ERR_HELP is special cased and handled as success (0).
 	Error exit_err = ERR_INVALID_PARAMETER;
+#ifdef METAL_ENABLED
+	String ange_compile_spirv_metal_manifest;
+#ifdef MODULE_GLSLANG_ENABLED
+	String ange_compile_glsl_metal_manifest;
+#endif
+#endif
 
 	I = args.front();
 	while (I) {
@@ -2151,6 +2169,26 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			// The isolated startup fixture consumes these before normal argument
 			// parsing; they are not game arguments or substitutes for a main scene.
 #endif
+#ifdef METAL_ENABLED
+		} else if (arg == "--ange-compile-spirv-metal") {
+			if (N) {
+				ange_compile_spirv_metal_manifest = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing manifest path after --ange-compile-spirv-metal, aborting.\n");
+				goto error;
+			}
+#ifdef MODULE_GLSLANG_ENABLED
+		} else if (arg == "--ange-compile-glsl-metal") {
+			if (N) {
+				ange_compile_glsl_metal_manifest = N->get();
+				N = N->next();
+			} else {
+				OS::get_singleton()->print("Missing manifest path after --ange-compile-glsl-metal, aborting.\n");
+				goto error;
+			}
+#endif
+#endif
 		} else if (arg == "--" || arg == "++") {
 			adding_user_args = true;
 		} else {
@@ -2187,6 +2225,298 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		}
 	}
 #endif // defined(DEBUG_ENABLED) || defined (TOOLS_ENABLED)
+
+#ifdef METAL_ENABLED
+	if (!ange_compile_spirv_metal_manifest.is_empty()) {
+		struct SpirvMetalJob {
+			String spv_path;
+			int64_t flags = 0;
+			String out_path;
+			String name;
+		};
+		Error read_err = OK;
+		String manifest_text = FileAccess::get_file_as_string(ange_compile_spirv_metal_manifest, &read_err);
+		if (read_err != OK) {
+			OS::get_singleton()->printerr("Failed to read --ange-compile-spirv-metal manifest: %s\n",
+					ange_compile_spirv_metal_manifest.utf8().get_data());
+			goto error;
+		}
+		LocalVector<SpirvMetalJob> jobs;
+		Vector<String> lines = manifest_text.split("\n", false);
+		for (int i = 0; i < lines.size(); i++) {
+			String line = lines[i].strip_edges();
+			if (line.is_empty()) {
+				continue;
+			}
+			Vector<String> cols = line.split("\t");
+			if (cols.size() < 3) {
+				OS::get_singleton()->printerr("Invalid --ange-compile-spirv-metal line %d\n", i);
+				goto error;
+			}
+			SpirvMetalJob job;
+			job.spv_path = cols[0];
+			job.flags = cols[1].to_int();
+			job.out_path = cols[2];
+			job.name = (cols.size() >= 4 && !cols[3].is_empty()) ? cols[3] : String("ange_aot_compute");
+			jobs.push_back(job);
+		}
+		if (jobs.is_empty()) {
+			exit_err = ERR_HELP;
+			goto error;
+		}
+		const MetalDeviceProfile *profile = MetalDeviceProfile::get_profile(
+				MetalDeviceProfile::Platform::macOS,
+				MetalDeviceProfile::GPU::Apple7,
+				MinOsVersion(14, 0, 0));
+		if (profile == nullptr) {
+			OS::get_singleton()->printerr("Failed to resolve MetalDeviceProfile for AOT compilation\n");
+			goto error;
+		}
+		std::atomic<uint32_t> next_idx{ 0 };
+		std::atomic<uint32_t> failed_count{ 0 };
+		std::atomic<uint32_t> compiled_count{ 0 };
+		const unsigned hw = std::thread::hardware_concurrency();
+		const uint32_t worker_count = MIN<uint32_t>(jobs.size(), MAX<uint32_t>(1u, MIN<uint32_t>(hw ? hw : 4u, 8u)));
+		auto worker_fn = [&]() {
+			RenderingShaderContainerFormatMetal format(profile, false);
+			for (;;) {
+				const uint32_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+				if (idx >= jobs.size()) {
+					break;
+				}
+				const SpirvMetalJob &job = jobs[idx];
+				Error ferr = OK;
+				Vector<uint8_t> spv = FileAccess::get_file_as_bytes(job.spv_path, &ferr);
+				if (ferr != OK || spv.is_empty() || (spv.size() % 4) != 0) {
+					failed_count.fetch_add(1u, std::memory_order_relaxed);
+					continue;
+				}
+				Ref<RenderingShaderContainerMetal> container = format.create_container();
+				Vector<RenderingDeviceCommons::ShaderStageSPIRVData> stages;
+				RenderingDeviceCommons::ShaderStageSPIRVData stage;
+				stage.shader_stage = RenderingDeviceCommons::SHADER_STAGE_COMPUTE;
+				stage.spirv = spv;
+				stages.push_back(stage);
+				if (container.is_null() ||
+						!container->set_code_from_spirv(job.name, stages, job.flags) ||
+						container->is_invalid()) {
+					failed_count.fetch_add(1u, std::memory_order_relaxed);
+					continue;
+				}
+				PackedByteArray out_bytes = container->to_bytes();
+				if (out_bytes.is_empty()) {
+					failed_count.fetch_add(1u, std::memory_order_relaxed);
+					continue;
+				}
+				String parent_dir = job.out_path.get_base_dir();
+				if (!parent_dir.is_empty()) {
+					DirAccess::make_dir_recursive_absolute(parent_dir);
+				}
+				String tmp_out = job.out_path + ".tmp";
+				Ref<FileAccess> f = FileAccess::open(tmp_out, FileAccess::WRITE);
+				if (f.is_null()) {
+					failed_count.fetch_add(1u, std::memory_order_relaxed);
+					continue;
+				}
+				f->store_buffer(out_bytes.ptr(), out_bytes.size());
+				f->close();
+				if (DirAccess::rename_absolute(tmp_out, job.out_path) != OK) {
+					DirAccess::remove_absolute(tmp_out);
+					failed_count.fetch_add(1u, std::memory_order_relaxed);
+					continue;
+				}
+				compiled_count.fetch_add(1u, std::memory_order_relaxed);
+			}
+		};
+		std::vector<std::thread> workers;
+		workers.reserve(worker_count);
+		for (uint32_t w = 0; w < worker_count; ++w) {
+			workers.emplace_back(worker_fn);
+		}
+		for (auto &w : workers) {
+			w.join();
+		}
+		const uint32_t compiled = compiled_count.load(std::memory_order_relaxed);
+		const uint32_t failed = failed_count.load(std::memory_order_relaxed);
+		OS::get_singleton()->print("[ANGE_METAL_AOT_BATCH] compiled=%u failed=%u\n", compiled, failed);
+		if (failed == 0u) {
+			exit_err = ERR_HELP;
+		}
+		goto error;
+	}
+#ifdef MODULE_GLSLANG_ENABLED
+	if (!ange_compile_glsl_metal_manifest.is_empty()) {
+		struct GlslMetalJob {
+			String comp_path;
+			int64_t flags = 0;
+			String out_path;
+			String name;
+			String spv_out_path;
+		};
+		Error read_err = OK;
+		String manifest_text = FileAccess::get_file_as_string(ange_compile_glsl_metal_manifest, &read_err);
+		if (read_err != OK) {
+			OS::get_singleton()->printerr("Failed to read --ange-compile-glsl-metal manifest: %s\n",
+					ange_compile_glsl_metal_manifest.utf8().get_data());
+			goto error;
+		}
+		LocalVector<GlslMetalJob> jobs;
+		Vector<String> lines = manifest_text.split("\n", false);
+		for (int i = 0; i < lines.size(); i++) {
+			String line = lines[i].strip_edges();
+			if (line.is_empty()) {
+				continue;
+			}
+			Vector<String> cols = line.split("\t");
+			if (cols.size() < 3) {
+				OS::get_singleton()->printerr("Invalid --ange-compile-glsl-metal line %d\n", i);
+				goto error;
+			}
+			GlslMetalJob job;
+			job.comp_path = cols[0];
+			job.flags = cols[1].to_int();
+			job.out_path = cols[2];
+			job.name = (cols.size() >= 4 && !cols[3].is_empty()) ? cols[3] : String("ange_aot_compute");
+			job.spv_out_path = (cols.size() >= 5) ? cols[4] : String();
+			if (job.out_path.is_empty() && job.spv_out_path.is_empty()) {
+				OS::get_singleton()->printerr("Missing output path on --ange-compile-glsl-metal line %d\n", i);
+				goto error;
+			}
+			jobs.push_back(job);
+		}
+		if (jobs.is_empty()) {
+			exit_err = ERR_HELP;
+			goto error;
+		}
+		const MetalDeviceProfile *profile = MetalDeviceProfile::get_profile(
+				MetalDeviceProfile::Platform::macOS,
+				MetalDeviceProfile::GPU::Apple7,
+				MinOsVersion(14, 0, 0));
+		if (profile == nullptr) {
+			OS::get_singleton()->printerr("Failed to resolve MetalDeviceProfile for AOT compilation\n");
+			goto error;
+		}
+		if (!core_modules_initialized) {
+			initialize_modules(MODULE_INITIALIZATION_LEVEL_CORE);
+			core_modules_initialized = true;
+		}
+		std::atomic<uint32_t> next_idx{ 0 };
+		std::atomic<uint32_t> failed_count{ 0 };
+		std::atomic<uint32_t> compiled_count{ 0 };
+		std::mutex glslang_mutex;
+		std::mutex log_mutex;
+		const unsigned hw = std::thread::hardware_concurrency();
+		const uint32_t worker_count = MIN<uint32_t>(jobs.size(), MAX<uint32_t>(1u, MIN<uint32_t>(hw ? hw : 4u, 4u)));
+		auto worker_fn = [&]() {
+			RenderingShaderContainerFormatMetal format(profile, false);
+			for (;;) {
+				const uint32_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+				if (idx >= jobs.size()) {
+					break;
+				}
+				const GlslMetalJob &job = jobs[idx];
+				Error ferr = OK;
+				String source_code = FileAccess::get_file_as_string(job.comp_path, &ferr);
+				if (ferr != OK || source_code.is_empty()) {
+					failed_count.fetch_add(1u, std::memory_order_relaxed);
+					continue;
+				}
+				Vector<uint8_t> spv;
+				String glslang_err;
+				{
+					std::lock_guard<std::mutex> lock(glslang_mutex);
+					spv = compile_glslang_shader(
+							RenderingDeviceCommons::SHADER_STAGE_COMPUTE,
+							source_code,
+							RenderingDeviceCommons::SHADER_LANGUAGE_VULKAN_VERSION_1_2,
+							RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_5,
+							&glslang_err);
+				}
+				if (spv.is_empty() || (spv.size() % 4) != 0) {
+					if (!glslang_err.is_empty()) {
+						std::lock_guard<std::mutex> lock(log_mutex);
+						OS::get_singleton()->printerr("[ANGE_GLSL_METAL_AOT_ERR] %s: %s\n",
+								job.name.utf8().get_data(), glslang_err.utf8().get_data());
+					}
+					failed_count.fetch_add(1u, std::memory_order_relaxed);
+					continue;
+				}
+				if (!job.spv_out_path.is_empty()) {
+					String spv_parent = job.spv_out_path.get_base_dir();
+					if (!spv_parent.is_empty()) {
+						DirAccess::make_dir_recursive_absolute(spv_parent);
+					}
+					String spv_tmp = job.spv_out_path + ".tmp";
+					Ref<FileAccess> sf = FileAccess::open(spv_tmp, FileAccess::WRITE);
+					if (sf.is_null()) {
+						failed_count.fetch_add(1u, std::memory_order_relaxed);
+						continue;
+					}
+					sf->store_buffer(spv.ptr(), spv.size());
+					sf->close();
+					if (DirAccess::rename_absolute(spv_tmp, job.spv_out_path) != OK) {
+						DirAccess::remove_absolute(spv_tmp);
+						failed_count.fetch_add(1u, std::memory_order_relaxed);
+						continue;
+					}
+				}
+				if (!job.out_path.is_empty()) {
+					Ref<RenderingShaderContainerMetal> container = format.create_container();
+					Vector<RenderingDeviceCommons::ShaderStageSPIRVData> stages;
+					RenderingDeviceCommons::ShaderStageSPIRVData stage;
+					stage.shader_stage = RenderingDeviceCommons::SHADER_STAGE_COMPUTE;
+					stage.spirv = spv;
+					stages.push_back(stage);
+					if (container.is_null() ||
+							!container->set_code_from_spirv(job.name, stages, job.flags) ||
+							container->is_invalid()) {
+						failed_count.fetch_add(1u, std::memory_order_relaxed);
+						continue;
+					}
+					PackedByteArray out_bytes = container->to_bytes();
+					if (out_bytes.is_empty()) {
+						failed_count.fetch_add(1u, std::memory_order_relaxed);
+						continue;
+					}
+					String parent_dir = job.out_path.get_base_dir();
+					if (!parent_dir.is_empty()) {
+						DirAccess::make_dir_recursive_absolute(parent_dir);
+					}
+					String tmp_out = job.out_path + ".tmp";
+					Ref<FileAccess> f = FileAccess::open(tmp_out, FileAccess::WRITE);
+					if (f.is_null()) {
+						failed_count.fetch_add(1u, std::memory_order_relaxed);
+						continue;
+					}
+					f->store_buffer(out_bytes.ptr(), out_bytes.size());
+					f->close();
+					if (DirAccess::rename_absolute(tmp_out, job.out_path) != OK) {
+						DirAccess::remove_absolute(tmp_out);
+						failed_count.fetch_add(1u, std::memory_order_relaxed);
+						continue;
+					}
+				}
+				compiled_count.fetch_add(1u, std::memory_order_relaxed);
+			}
+		};
+		std::vector<std::thread> workers;
+		workers.reserve(worker_count);
+		for (uint32_t w = 0; w < worker_count; ++w) {
+			workers.emplace_back(worker_fn);
+		}
+		for (auto &w : workers) {
+			w.join();
+		}
+		const uint32_t compiled = compiled_count.load(std::memory_order_relaxed);
+		const uint32_t failed = failed_count.load(std::memory_order_relaxed);
+		OS::get_singleton()->print("[ANGE_GLSL_METAL_AOT_BATCH] compiled=%u failed=%u\n", compiled, failed);
+		if (failed == 0u) {
+			exit_err = ERR_HELP;
+		}
+		goto error;
+	}
+#endif
+#endif
 
 	OS::get_singleton()->_in_editor = editor;
 	if (globals->setup(project_path, main_pack, false, editor) == OK) {
