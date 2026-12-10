@@ -456,6 +456,70 @@ class ProductionResourceSlot {
 	uint64_t metadata_consumed_particles = 0;
 	uint64_t metadata_consumed_generation = 0;
 	Error handoff_error = OK;
+	void reset_fast() {
+		if (!scene_depth_set1 && scene_depth_lease_count == 0 &&
+				!curve_lut_set1 && curve_lut_count == 0 &&
+				!record_ring_set1 && record_ring_count == 0 &&
+				output_action_ordinal == UINT64_MAX && output_group_serial == 0 && output_root_serial == 0 &&
+				output_member_ordinal == UINT32_MAX && output_member_use_index == UINT32_MAX &&
+				output_predecessor_view.is_empty() && !output_predecessor_no_records &&
+				output_predecessor_use == UINT32_MAX && output_predecessor_action == UINT64_MAX &&
+				!output_guard_readonly && !output_guard_history &&
+				output_guard_anchor == UINT32_MAX && output_guard_consumer == UINT64_MAX && output_guard_finalizer == UINT64_MAX &&
+				!output_alias_prepared && !output_set_deferred &&
+				transfer_worker == UINT32_MAX && transfer_operation == 0 && transfer_action_ordinal == 0 &&
+				!transfer_pending && !transfer_staged &&
+				!material_pipeline_reservation.is_valid() &&
+				!creating && !creating_set_counted && !retiring &&
+				metadata_consumer == nullptr && metadata_data == nullptr && metadata_root_serial == 0 &&
+				!metadata_created && !metadata_returned && metadata_kind == 0 && !metadata_generation_bound &&
+				metadata_consumed_control_serial == 0 && metadata_consumed_particles == 0 && metadata_consumed_generation == 0 &&
+				owned_backing.abi.struct_size == 0 && create_origin.abi.struct_size == 0 &&
+				retire_origin.abi.struct_size == 0 && retire_report.abi.struct_size == 0) {
+			request = nullptr;
+			request_serial = 0;
+			declaration = {};
+			if (uses[0].physical || uses[0].request) {
+				uses[0].~ProductionResourceUse();
+				new (&uses[0]) ProductionResourceUse();
+			}
+			if (uses[1].physical || uses[1].request) {
+				uses[1].~ProductionResourceUse();
+				new (&uses[1]) ProductionResourceUse();
+			}
+			use_count = 0;
+			primary = RID();
+			secondary = RID();
+			backing_serial = 0;
+			imported_unit_slot = UINT32_MAX;
+			shader_set = UINT32_MAX;
+			first_binding = UINT32_MAX;
+			binding_count = 0;
+			if (last_dispatch_write_epoch || last_dispatch_write_span_count) {
+				last_dispatch_write_epoch = 0;
+				last_dispatch_write_span_count = 0;
+			}
+			if (last_dispatch_read_epoch || last_dispatch_read_span_count) {
+				last_dispatch_read_epoch = 0;
+				last_dispatch_read_span_count = 0;
+			}
+			hazard_canonical_slot = UINT32_MAX;
+			imported = false;
+			if (owned_serial && !cached_persistent_set) {
+				owned_physical.~QualificationPhysicalReturn();
+				new (&owned_physical) QualificationPhysicalReturn();
+			}
+			owned_serial = 0;
+			retire_serial = 0;
+			batched_set_create = false;
+			cached_persistent_set = false;
+			returned = false;
+			handoff_error = OK;
+			return;
+		}
+		this->~ProductionResourceSlot();
+		new (this) ProductionResourceSlot();
+	}
 };
 // Stack-only original-source borrow for the native guard consumer. Valid only
 // while original Registry/RD context is held; it issues no pin or identity.
@@ -513,6 +577,7 @@ class ProductionActionCell {
 	bool scene_key_bound = false;
 	uint64_t original_append_fact_serial = 0;
 	bool prepared = false;
+	bool dispatch_closure_static_ok = false;
 	// Same original arena quote pays every result variant; never a DSO payload write.
 	GDExtensionProductionPreparedActionResultV2 native_prepared_result = {};
 	bool native_prepared_result_valid = false;
@@ -588,6 +653,66 @@ class ProductionActionCell {
 	bool material_qualification_constructed = false;
 	MaterialQualificationState *material_qualification = nullptr;
 	uint32_t first_graph = UINT32_MAX, last_graph = UINT32_MAX;
+	void reset_fast() {
+		if (!native_batch.live && !native_batch.read && !native_batch.has_segment &&
+				native_batch.next == 0 && native_batch.control == 0 &&
+				!scene_key_bound && !scene_attempt.content.is_valid() &&
+				scene_attempt.occurrence == 0 && scene_attempt.physical_frame == 0 && !scene_attempt.consumed &&
+				!native_prepared_result_valid && !native_prepared_record_consumed && !native_prepared_result_read &&
+				output_state == OutputState::UNBOUND &&
+				!consumed_proof_returned && !consumed_proof_requested &&
+				!preinput_camera_source.is_valid() && !preinput_camera_returned &&
+				!camera_ready_viewport.is_valid() &&
+				!host_view_camera.is_valid() && !host_view_prepared && !host_view_received &&
+				!preinput_host_prepared && !preinput_host_returned &&
+				!output_scene_prepared &&
+				!scene_cull_capture.is_valid() && !scene_cull_prepared && !scene_cull_attempted &&
+				!output_plan_prepared && !output_roles_pending_v3 &&
+				output_acquire_action_ordinal == UINT64_MAX &&
+				!output_guard_entered && !output_guard_complete &&
+				!staged_predecessor_intent && staged_history_guard == UINT32_MAX &&
+				output_guard_upload_bytes == 0 && output_guard_dispatch_cursor == 0 &&
+				output_guard_graph_begin == 0 && output_guard_record_serial == 0 &&
+				output_source == nullptr && output_source_use == UINT32_MAX &&
+				output_first_source_use == UINT32_MAX && output_source_use_count == 0 &&
+				output_source_generation == 0 && !output_particles.is_valid() &&
+				output_generation == 0 && output_lease == 0 && output_root == 0 &&
+				output_slot == UINT32_MAX &&
+				output_read_capacity == 0 && output_read_graph_capacity == 0 && output_read_cursor == 0 &&
+				output_preparation_borrower_headroom == 0 && !output_source_prepared &&
+				camera_payload_kind == 0 && !output_camera_pending &&
+				!material_qualification_constructed && material_qualification == nullptr) {
+			const uint32_t kind = declaration.action_kind;
+			request = nullptr;
+			declaration = {};
+			if (kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
+				dispatch = {};
+			} else if (kind == GDEXTENSION_PRODUCTION_COPY_V1 || kind == GDEXTENSION_PRODUCTION_READBACK_V1) {
+				copy = {};
+			} else if (kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
+				upload = {};
+			} else {
+				dispatch = {};
+				copy = {};
+				upload = {};
+			}
+			payload_offset = 0;
+			payload_bytes = 0;
+			graph_schedule_bound = 0;
+			graph_suffix_bound = 0;
+			recorded_bytes = 0;
+			readback_slot = UINT32_MAX;
+			original_append = CheckedRecordAppend{};
+			original_append_fact_serial = 0;
+			prepared = false;
+			dispatch_closure_static_ok = false;
+			first_graph = UINT32_MAX;
+			last_graph = UINT32_MAX;
+			return;
+		}
+		this->~ProductionActionCell();
+		new (this) ProductionActionCell();
+	}
 };
 struct ProductionOutputDemandSnapshot {
 	uint32_t capacity = 0, surfaces = 0, view_capacity = 0, read_capacity = 0, surface_capacity = 0;
@@ -639,6 +764,29 @@ class ProductionUseCell {
 	uint32_t disposal_group_count = 0, disposal_ordinal = UINT32_MAX;
 	uint32_t disposal_group_native_hold_count = 0;
 	bool disposal_group_release = false, disposal_group_dropped = false, disposal_group_native_hold = false;
+	void reset_fast() {
+		if (output_role == OutputRole::UNUSED && !output_consumer && !output_pin_serial &&
+				output_owner_kind == ProductionOutputOwnerKind::NONE && !output_particles.is_valid() &&
+				output_generation == 0 && output_lease == 0 && output_slot == UINT32_MAX &&
+				!output_demand_ready && !output_demand_live.load(std::memory_order_relaxed) &&
+				output_prev == UINT32_MAX && output_next == UINT32_MAX &&
+				disposal_group_prev == UINT32_MAX && disposal_group_next == UINT32_MAX &&
+				disposal_group_serial == 0 && disposal_group_pin_serial == 0 &&
+				disposal_group_count == 0 && disposal_ordinal == UINT32_MAX &&
+				disposal_group_native_hold_count == 0 &&
+				!disposal_group_release && !disposal_group_dropped && !disposal_group_native_hold) {
+			request = nullptr;
+			declaration = {};
+			binding = {};
+			if (dependency.physical || dependency.request) {
+				dependency.~ProductionResourceUse();
+				new (&dependency) ProductionResourceUse();
+			}
+			return;
+		}
+		this->~ProductionUseCell();
+		new (this) ProductionUseCell();
+	}
 };
 class ProductionReadbackCell {
 	friend class Registry;
@@ -714,6 +862,11 @@ class ProductionReturnCell {
 	ProductionRequest *request = nullptr;
 	uint64_t serial = 0;
 	bool pending = false;
+	void reset_fast() {
+		request = nullptr;
+		serial = 0;
+		pending = false;
+	}
 };
 class ProductionCaptureCell {
 	friend class Registry;
@@ -946,7 +1099,23 @@ class ProductionRequest {
 	}
 	static constexpr uint32_t GRAPH_LOOKUP_LINEAR_THRESHOLD = 8u;
 	HashMap<ProductionGraphHandleKey, uint32_t, ProductionGraphHandleKeyHasher> graph_handle_index;
+	bool graph_mono_active = false;
+	uint8_t graph_mono_kind_seen = 0;
+	uint64_t graph_mono_instance = 0;
+	uint64_t graph_mono_frame = 0;
+	uint64_t graph_mono_kind_max[8] = {};
 	uint32_t find_graph_by_handle(const RDG::RecordHandle &p_handle) const {
+		if (graph_count == 0) {
+			return UINT32_MAX;
+		}
+		if (graph_mono_active && p_handle.kind < 8u &&
+				p_handle.graph_instance == graph_mono_instance &&
+				p_handle.graph_frame == graph_mono_frame) {
+			const uint64_t ord = (uint64_t(p_handle.index) << 32) | uint64_t(p_handle.offset);
+			if ((graph_mono_kind_seen & (1u << p_handle.kind)) == 0u || ord > graph_mono_kind_max[p_handle.kind]) {
+				return UINT32_MAX;
+			}
+		}
 		if (!graph_handle_index.is_empty()) {
 			const ProductionGraphHandleKey key{ p_handle.graph_instance, p_handle.graph_frame, p_handle.kind, p_handle.index, p_handle.offset };
 			if (const uint32_t *idx = graph_handle_index.getptr(key)) {
@@ -968,8 +1137,41 @@ class ProductionRequest {
 		return UINT32_MAX;
 	}
 	void index_graph_handle(uint32_t p_graph_index, const RDG::RecordHandle &p_handle) {
-		if (p_graph_index == 0 && !graph_handle_index.is_empty()) {
-			graph_handle_index.clear();
+		if (p_graph_index == 0) {
+			if (!graph_handle_index.is_empty()) {
+				graph_handle_index.clear();
+			}
+			if (p_handle.kind < 8u) {
+				graph_mono_active = true;
+				graph_mono_instance = p_handle.graph_instance;
+				graph_mono_frame = p_handle.graph_frame;
+				graph_mono_kind_seen = uint8_t(1u << p_handle.kind);
+				graph_mono_kind_max[p_handle.kind] = (uint64_t(p_handle.index) << 32) | uint64_t(p_handle.offset);
+				return;
+			}
+			graph_mono_active = false;
+			graph_mono_kind_seen = 0;
+		} else if (graph_mono_active) {
+			if (p_handle.kind < 8u &&
+					p_handle.graph_instance == graph_mono_instance &&
+					p_handle.graph_frame == graph_mono_frame) {
+				const uint64_t ord = (uint64_t(p_handle.index) << 32) | uint64_t(p_handle.offset);
+				const uint8_t bit = uint8_t(1u << p_handle.kind);
+				if ((graph_mono_kind_seen & bit) == 0u || ord > graph_mono_kind_max[p_handle.kind]) {
+					graph_mono_kind_seen |= bit;
+					graph_mono_kind_max[p_handle.kind] = ord;
+					return;
+				}
+			}
+			// Non-monotonic or cross-frame handle arrived: materialize HashMap lazily.
+			graph_mono_active = false;
+			if (graphs && graph_count > GRAPH_LOOKUP_LINEAR_THRESHOLD) {
+				for (uint32_t i = 0; i < graph_count; ++i) {
+					const auto &h = graphs[i].handle;
+					graph_handle_index.insert({ h.graph_instance, h.graph_frame, h.kind, h.index, h.offset }, i);
+				}
+				return;
+			}
 		}
 		if (!graph_handle_index.is_empty()) {
 			graph_handle_index.insert({ p_handle.graph_instance, p_handle.graph_frame, p_handle.kind, p_handle.index, p_handle.offset }, p_graph_index);
@@ -1057,7 +1259,17 @@ class ProductionRequest {
 	uint32_t disposal_use_high_water = 0;
 	uint32_t uses_touched_hwm = 0;
 	uint32_t output_pin_search_cursor = 0;
+	uint32_t output_consumer_count = 0;
 	uint64_t next_disposal_group_serial = 1;
+	void set_use_output_consumer(ProductionUseCell &p_cell, ProductionOutputPin *p_pin) {
+		if (p_pin != nullptr && p_cell.output_consumer == nullptr) {
+			++output_consumer_count;
+		} else if (p_pin == nullptr && p_cell.output_consumer != nullptr) {
+			CRASH_COND(!output_consumer_count);
+			--output_consumer_count;
+		}
+		p_cell.output_consumer = p_pin;
+	}
 	void note_use_touched(uint32_t index) {
 		if (index + 1 > uses_touched_hwm) {
 			uses_touched_hwm = index + 1;
@@ -1213,6 +1425,7 @@ struct PersistentSetEntry {
 	PersistentSetKey key;
 	QualificationPhysicalReturn physical;
 	LocalVector<QualificationPhysicalReturn *> dependencies;
+	LocalVector<uint32_t> dep_bucket_indices;
 	uint64_t last_used_tick = 0;
 	uint64_t last_used_frame = 0;
 	PersistentSetEntry *lru_prev = nullptr;
@@ -1393,9 +1606,9 @@ class ProductionAttachment {
 	void reclaim_pod_pages();
 	void reclaim_unused_tail_pod_pages();
 	// Attachment-scoped persistent UniformSet cache for long-lived retained storage bindings (BUG-195D-1).
-	static constexpr uint32_t PERSISTENT_SET_MAX_LIVE = 4096u;
-	static constexpr uint32_t PERSISTENT_SET_SOFT_MAX_LIVE = 1024u;
-	static constexpr uint64_t PERSISTENT_SET_IDLE_TTL_FRAMES = 60u;
+	static constexpr uint32_t PERSISTENT_SET_MAX_LIVE = 32768u;
+	static constexpr uint32_t PERSISTENT_SET_SOFT_MAX_LIVE = 28672u;
+	static constexpr uint64_t PERSISTENT_SET_IDLE_TTL_FRAMES = 600u;
 	HashMap<PersistentSetKey, PersistentSetEntry *, PersistentSetKeyHasher> persistent_set_lookup;
 	HashMap<QualificationPhysicalReturn *, LocalVector<PersistentSetEntry *>> persistent_sets_by_dep;
 	LocalVector<PersistentSetEntry *> persistent_sets;
@@ -1405,6 +1618,8 @@ class ProductionAttachment {
 	uint64_t persistent_set_tick = 0;
 	uint64_t persistent_set_frame = 0;
 	uint64_t persistent_set_reap_entries_scanned = 0;
+	uint32_t persistent_set_freed_this_frame = 0;
+	uint32_t persistent_set_reap_cursor = 0;
 	bool persistent_set_close_drain_queued = false;
 	void persistent_set_lru_unlink(PersistentSetEntry *p_entry) {
 		if (!p_entry || !p_entry->in_lru) {

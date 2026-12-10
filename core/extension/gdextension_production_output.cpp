@@ -1579,7 +1579,7 @@ Error Registry::production_output_action_pin_locked(ProductionRequest &request, 
 		pin.serial = serial;
 		pin.cell_index = i;
 		cell.output_role = ProductionUseCell::OutputRole::NATIVE_CONSUMER;
-		cell.output_consumer = &pin;
+		request.set_use_output_consumer(cell, &pin);
 		cell.output_pin_serial = serial;
 		request.note_use_touched(i);
 		action.output_root = serial;

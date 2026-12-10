@@ -614,6 +614,23 @@ void RenderingServerDefault::flush_command_queue_only() {
 	}
 }
 
+void RenderingServerDefault::poll_completed_production_frames_nonblocking() {
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (!rd) {
+		return;
+	}
+	if (!GDExtensionDeviceExit::Registry::get_singleton().has_active_production_requests(rd)) {
+		return;
+	}
+	if (create_thread) {
+		command_queue.push(rd, &RenderingDevice::poll_completed_production_frames_nonblocking);
+		command_queue.sync();
+	} else {
+		command_queue.flush_all();
+		rd->poll_completed_production_frames_nonblocking();
+	}
+}
+
 void RenderingServerDefault::wait_submitted_frames_for_capture() {
 	if (create_thread) {
 		if (RenderingDevice::get_singleton()) {
@@ -631,6 +648,17 @@ void RenderingServerDefault::wait_submitted_frames_for_capture() {
 void RenderingServerDefault::draw(bool p_present, double frame_step) {
 	ERR_FAIL_COND_MSG(!Thread::is_main_thread(), "Manually triggering the draw function from the RenderingServer can only be done on the main thread. Call this function from the main thread or use call_deferred().");
 	_update_particles_screen_refresh_rate();
+	// Flush pending production simulation compute + readback work to the GPU BEFORE
+	// emitting frame_pre_draw (which encodes particle export/fast-refresh on CPU),
+	// so simulation compute executes on Metal in parallel with frame_pre_draw + 3D draw
+	// and does not inflate the simulation readback fence with export passes.
+	if (!create_thread) {
+		if (RenderingDevice *rd = RenderingDevice::get_singleton()) {
+			if (rd->is_main_instance && !rd->has_pending_production_frame_maintenance()) {
+				(void)rd->ensure_ordinary_draw_ready();
+			}
+		}
+	}
 	// Needs to be done before changes is reset to 0, to not force the editor to redraw.
 	RS::get_singleton()->emit_signal(SNAME("frame_pre_draw"));
 	changes = 0;

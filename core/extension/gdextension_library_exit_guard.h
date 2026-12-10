@@ -707,7 +707,7 @@ private:
 #endif
 	void production_control_dispatch(uint64_t, uint64_t, uint64_t, uint64_t);
 	void production_persistent_sets_close_drain_rt(uint64_t, uint64_t);
-	void production_observe_completed_frames_rt(RenderingDevice &);
+	void production_observe_completed_frames_rt(RenderingDevice &, bool p_allow_pure_compute_wait = false);
 	static constexpr uint32_t RECORD_CAPACITY = MAX_LIVE_GENERATIONS;
 	static constexpr uint32_t VIEW_CAPACITY = 8192;
 	static constexpr uint32_t NORMAL_RELAY_CAPACITY = 4096;
@@ -1533,6 +1533,7 @@ public:
 	void scene_phase_dispatch_for_phase(RenderingDevice &, uint32_t, RID p_viewport = RID());
 	bool has_active_scene_phase_sink(uint32_t, const RenderingDevice * = nullptr, RID = RID());
 	bool has_pending_offscreen_production_work(const RenderingDevice * = nullptr);
+	bool has_active_production_requests(const RenderingDevice * = nullptr);
 	void wake_scene_waiting_for_library_locked(uint32_t p_library_slot);
 	Error register_normal_relay(const Callable &p_callback, NormalRelayToken &r_token);
 	Error call_normal_relay(NormalRelayToken p_token, const Variant **p_arguments, int p_argcount, Variant &r_return_value, Callable::CallError &r_error);

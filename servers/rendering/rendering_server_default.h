@@ -1259,6 +1259,7 @@ public:
 	virtual void sync() override;
 	virtual void flush_command_queue_only() override;
 	virtual void wait_submitted_frames_for_capture() override;
+	void poll_completed_production_frames_nonblocking();
 	virtual bool has_changed() const override;
 	virtual void init() override;
 	virtual void finish() override;

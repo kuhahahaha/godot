@@ -172,9 +172,11 @@ GDExtensionDeviceSessionResultV1 Registry::production_import_unit(GDExtensionPro
 }
 
 Error Registry::production_unpin_resources_locked(ProductionRequest &p_request) {
-	for (uint32_t i = 0; i < p_request.capacity.resource_uses; ++i) {
-		if (p_request.uses[i].output_consumer) {
-			return ERR_BUSY;
+	if (p_request.output_consumer_count > 0) {
+		for (uint32_t i = 0, end = p_request.uses_touched_end(); i < end; ++i) {
+			if (p_request.uses[i].output_consumer) {
+				return ERR_BUSY;
+			}
 		}
 	}
 	if (p_request.effects_pending) {

@@ -1403,6 +1403,27 @@ bool Registry::has_active_scene_phase_sink(uint32_t p_phase, const RenderingDevi
 	return false;
 }
 
+bool Registry::has_active_production_requests(const RenderingDevice *p_device) {
+	Lock lock(*this);
+	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
+	if (!active_att) {
+		return false;
+	}
+	for (uint32_t a_slot : *active_att) {
+		const ProductionAttachment *attachment = production_attachments[a_slot];
+		if (!attachment || attachment->closing || (attachment->library < RECORD_CAPACITY && records[attachment->library].natural_close_draining)) {
+			continue;
+		}
+		if (p_device && attachment->held_device != p_device) {
+			continue;
+		}
+		if (!attachment->active_request_slots.is_empty()) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool Registry::has_pending_offscreen_production_work(const RenderingDevice *p_device) {
 	Lock lock(*this);
 	const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this);
@@ -1797,7 +1818,7 @@ Error Registry::production_output_pin(ProductionPhysicalContextRef context, GDEx
 		pin.serial = serial;
 		pin.cell_index = i;
 		cell.output_role = ProductionUseCell::OutputRole::NATIVE_CONSUMER;
-		cell.output_consumer = &pin;
+		request->set_use_output_consumer(cell, &pin);
 		cell.output_pin_serial = serial;
 		request->note_use_touched(i);
 		return OK;

@@ -3080,6 +3080,7 @@ public:
 	Error _stall_for_previous_frames();
 	Error _flush_and_stall_for_all_frames(bool p_begin_frame = true);
 	void pump_qualification_frame_if_idle();
+	void poll_completed_production_frames_nonblocking();
 
 	template <typename T>
 	void _free_rids(T &p_owner, const char *p_type);

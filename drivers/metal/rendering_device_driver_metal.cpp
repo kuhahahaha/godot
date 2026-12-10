@@ -97,6 +97,9 @@ RenderingDeviceDriver::FencePollResult RenderingDeviceDriverMetal::native_call_p
 	for (auto *record : completion_records) {
 		if (record->serial == serial) {
 			out.completed_serial = record->serial;
+			if (!record->completed.load() && record->command_buffer) {
+				publish_command_buffer_status(record, record->command_buffer.get());
+			}
 			if (record->completed.load()) {
 				out.completed = !record->failed.load();
 				out.native_error = record->failed.load();
@@ -341,6 +344,9 @@ RenderingDeviceDriverMetal::CompletionRecord *RenderingDeviceDriverMetal::regist
 bool RenderingDeviceDriverMetal::completion_records_complete(const LocalVector<CompletionRecord *> &p_records) const {
 	MutexLock lock(const_cast<Mutex &>(completion_records_mutex));
 	for (CompletionRecord *record : p_records) {
+		if (!record->completed.load() && record->command_buffer) {
+			publish_command_buffer_status(record, record->command_buffer.get());
+		}
 		if (!record->completed.load() || record->failed.load()) {
 			return false;
 		}

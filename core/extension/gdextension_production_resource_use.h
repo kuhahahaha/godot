@@ -44,6 +44,8 @@ class ProductionResourceUse {
 	friend class Registry;
 	friend class ::RenderingDevice;
 	friend class ProductionRequest;
+	friend class ProductionResourceSlot;
+	friend class ProductionUseCell;
 #ifdef TESTS_ENABLED
 	friend class ::TestProductionResourceUseAccess;
 #endif

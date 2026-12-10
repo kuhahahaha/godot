@@ -14440,6 +14440,18 @@ Error RenderingDevice::_native_disposal_maintenance() {
 	return error;
 }
 
+void RenderingDevice::poll_completed_production_frames_nonblocking() {
+	if (!is_main_instance || render_thread_id != Thread::get_caller_id() || !driver || frames.is_empty() || uint32_t(frame) >= frames.size()) {
+		return;
+	}
+	if (native_disposal_active || frame_wait_draining || draw_list.active || compute_list.active || raytracing_list.active) {
+		return;
+	}
+	if (auto *registry = production_entity_registry.load(std::memory_order_acquire)) {
+		registry->production_observe_completed_frames_rt(*this, true);
+	}
+}
+
 void RenderingDevice::pump_qualification_frame_if_idle() {
 	if (!is_main_instance || render_thread_id != Thread::get_caller_id() || frames.is_empty() || uint32_t(frame) >= frames.size() || !draw_graph.is_initialized()) {
 		return;
@@ -15202,7 +15214,24 @@ Error RenderingDevice::ensure_ordinary_draw_ready() {
 	if (has_pending_production_frame_maintenance()) {
 		return ERR_BUSY;
 	}
-	return _ensure_recording_ready();
+	const Error ready = _ensure_recording_ready();
+	if (ready != OK) {
+		return ready;
+	}
+	// Flush pending production compute + readback work BEFORE 3D draw/present begins,
+	// so particle compute executes on the GPU in parallel with CPU 3D encoding + VSync wait
+	// and readbacks are already complete when swap_buffers(true) rotates back to this slot.
+	if (is_main_instance && render_thread_id == Thread::get_caller_id() &&
+			frames.size() > 1 && !native_disposal_active && !qualification_frame_advance_pending &&
+			!frame_wait_draining && !draw_list.active && !compute_list.active && !raytracing_list.active &&
+			frames[frame].swap_chains_to_present.is_empty() &&
+			!frames[frame].download_buffer_get_data_requests.is_empty() &&
+			frames[frame].download_texture_get_data_requests.is_empty() &&
+			frames[frame].primary_command_buffer_begun) {
+		swap_buffers(false);
+		return _ensure_recording_ready();
+	}
+	return OK;
 }
 
 void RenderingDevice::swap_buffers(bool p_present) {
@@ -16580,6 +16609,7 @@ Error RenderingDevice::_stall_for_frame(uint32_t p_frame, bool p_nonblocking) {
 				frame_wait_native_code_valid = true;
 				wait_error = FAILED;
 			} else if (!completion.matches(serial)) {
+				log_blocking_stall_busy("fence_poll", serial, completion.completed, completion.completed_serial, ERR_BUSY);
 				return ERR_BUSY;
 			} else {
 				wait_error = driver->fence_recycle(frames[p_frame].fence, serial);

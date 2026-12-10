@@ -5608,6 +5608,12 @@ bool Main::iteration() {
 
 	uint64_t process_begin = OS::get_singleton()->get_ticks_usec();
 
+	// Harvest already-completed GPU production frames non-blockingly before main_loop->process()
+	// so particle readbacks submitted on frame N-1 are observable on frame N (true 60Hz loop).
+	if (RenderingServerDefault *rs_default = Object::cast_to<RenderingServerDefault>(RenderingServer::get_singleton())) {
+		rs_default->poll_completed_production_frames_nonblocking();
+	}
+
 	GodotProfileZoneGrouped(_profile_zone, "process");
 	if (OS::get_singleton()->get_main_loop()->process(process_step * time_scale)) {
 		exit = true;

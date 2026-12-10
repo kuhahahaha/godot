@@ -388,15 +388,33 @@ bool Registry::production_persistent_set_build_key_from_slot_locked(const Produc
 }
 
 void Registry::production_persistent_set_index_deps_locked(ProductionAttachment &p_attachment, PersistentSetEntry &p_entry) {
+	// Deduplicate p_entry.dependencies in-place (tiny ~4-16 element list) so
+	// every unique dependency maps 1:1 to a bucket slot in O(1) without O(N)
+	// linear scans over multi-thousand-entry persistent_sets_by_dep buckets.
+	uint32_t unique_count = 0;
 	for (uint32_t i = 0; i < p_entry.dependencies.size(); ++i) {
 		QualificationPhysicalReturn *dep = p_entry.dependencies[i];
 		if (!dep) {
 			continue;
 		}
-		LocalVector<PersistentSetEntry *> &bucket = p_attachment.persistent_sets_by_dep[dep];
-		if (!bucket.has(&p_entry)) {
-			bucket.push_back(&p_entry);
+		bool dup = false;
+		for (uint32_t k = 0; k < unique_count; ++k) {
+			if (p_entry.dependencies[k] == dep) {
+				dup = true;
+				break;
+			}
 		}
+		if (!dup) {
+			p_entry.dependencies[unique_count++] = dep;
+		}
+	}
+	p_entry.dependencies.resize(unique_count);
+	p_entry.dep_bucket_indices.resize(unique_count);
+	for (uint32_t i = 0; i < unique_count; ++i) {
+		QualificationPhysicalReturn *dep = p_entry.dependencies[i];
+		LocalVector<PersistentSetEntry *> &bucket = p_attachment.persistent_sets_by_dep[dep];
+		p_entry.dep_bucket_indices[i] = bucket.size();
+		bucket.push_back(&p_entry);
 	}
 }
 
@@ -410,17 +428,39 @@ void Registry::production_persistent_set_unindex_deps_locked(ProductionAttachmen
 		if (!bucket) {
 			continue;
 		}
-		for (uint32_t j = 0; j < bucket->size();) {
-			if ((*bucket)[j] == &p_entry) {
-				bucket->remove_at_unordered(j);
-			} else {
-				++j;
+		uint32_t idx = (i < p_entry.dep_bucket_indices.size()) ? p_entry.dep_bucket_indices[i] : UINT32_MAX;
+		if (idx >= bucket->size() || (*bucket)[idx] != &p_entry) {
+			idx = UINT32_MAX;
+			for (uint32_t j = 0; j < bucket->size(); ++j) {
+				if ((*bucket)[j] == &p_entry) {
+					idx = j;
+					break;
+				}
 			}
+		}
+		if (idx != UINT32_MAX) {
+			const uint32_t last = bucket->size() - 1;
+			if (idx != last) {
+				PersistentSetEntry *moved = (*bucket)[last];
+				(*bucket)[idx] = moved;
+				if (moved) {
+					for (uint32_t k = 0; k < moved->dependencies.size(); ++k) {
+						if (moved->dependencies[k] == dep) {
+							if (k < moved->dep_bucket_indices.size()) {
+								moved->dep_bucket_indices[k] = idx;
+							}
+							break;
+						}
+					}
+				}
+			}
+			bucket->resize(last);
 		}
 		if (bucket->is_empty()) {
 			p_attachment.persistent_sets_by_dep.erase(dep);
 		}
 	}
+	p_entry.dep_bucket_indices.clear();
 }
 
 void Registry::production_persistent_sets_evict_lru_locked(ProductionAttachment &p_attachment) {
@@ -443,6 +483,8 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 			!p_rd->frame_wait_draining && !p_rd->draw_graph.has_driver_callbacks() &&
 			p_rd->frames[p_rd->frame].qualification_epoch != 0;
 	LocalVector<RID> to_free;
+	LocalVector<PersistentSetEntry *> to_free_entries;
+	LocalVector<ProductionAttachment *> to_free_attachments;
 	{
 		Lock lock(*this);
 		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
@@ -452,6 +494,7 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 					continue;
 				}
 				if (!p_unlock_rd_around_free) {
+					attachment->persistent_set_freed_this_frame = 0;
 					const uint64_t cur_frame = ++attachment->persistent_set_frame;
 					PersistentSetEntry *cursor = attachment->persistent_set_lru_tail;
 					while (cursor != nullptr &&
@@ -467,8 +510,20 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 				if (attachment->persistent_sets_pending_reap.is_empty()) {
 					continue;
 				}
-				uint32_t i = 0;
-				while (i < attachment->persistent_sets_pending_reap.size()) {
+				const bool is_closing = attachment->closing;
+				if (!is_closing && p_unlock_rd_around_free && attachment->persistent_set_freed_this_frame >= 64u) {
+					continue;
+				}
+				const uint32_t max_scan = is_closing ? UINT32_MAX : 256u;
+				uint32_t scanned = 0u;
+				uint32_t i = is_closing ? 0u : (attachment->persistent_set_reap_cursor % attachment->persistent_sets_pending_reap.size());
+				while (scanned < max_scan && !attachment->persistent_sets_pending_reap.is_empty()) {
+					if (i >= attachment->persistent_sets_pending_reap.size()) {
+						if (is_closing) {
+							break;
+						}
+						i = 0u;
+					}
 					PersistentSetEntry *entry = attachment->persistent_sets_pending_reap[i];
 					if (!entry) {
 						attachment->persistent_sets_pending_reap.remove_at_unordered(i);
@@ -477,6 +532,7 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 						}
 						continue;
 					}
+					++scanned;
 					++attachment->persistent_set_reap_entries_scanned;
 					uint64_t free_event = 0;
 					{
@@ -493,13 +549,26 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 					if (can_free && entry->evicted && !entry->retire_enqueued &&
 							entry->physical.production_uses == nullptr &&
 							p_rd->_qualification_free_event_available(entry->physical.event_capacity_reserved) &&
-							(attachment->closing || to_free.size() < 256u)) {
+							(is_closing || attachment->persistent_set_freed_this_frame < 64u)) {
 						entry->physical.use_closed.store(true);
 						bump_resource_permission_epoch();
 						entry->retire_enqueued = true;
+						if (!is_closing) {
+							++attachment->persistent_set_freed_this_frame;
+						}
 						to_free.push_back(entry->rid);
+						to_free_entries.push_back(entry);
+						to_free_attachments.push_back(attachment);
 					}
 					++i;
+					if (!is_closing && attachment->persistent_set_freed_this_frame >= 64u && scanned >= 64u) {
+						break;
+					}
+				}
+				if (!is_closing) {
+					attachment->persistent_set_reap_cursor = attachment->persistent_sets_pending_reap.is_empty()
+							? 0u
+							: (i % attachment->persistent_sets_pending_reap.size());
 				}
 			}
 		}
@@ -521,42 +590,29 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 	p_rd->qualification_retiring = previous_retiring;
 	{
 		Lock lock(*this);
-		if (const LocalVector<uint32_t> *active_att = production_active_attachment_slots(*this)) {
-			for (uint32_t a_slot : *active_att) {
-				ProductionAttachment *attachment = production_attachments[a_slot];
-				if (!attachment || attachment->held_device != p_rd || attachment->persistent_sets_pending_reap.is_empty()) {
-					continue;
-				}
-				uint32_t i = 0;
-				while (i < attachment->persistent_sets_pending_reap.size()) {
-					PersistentSetEntry *entry = attachment->persistent_sets_pending_reap[i];
-					if (!entry) {
-						attachment->persistent_sets_pending_reap.remove_at_unordered(i);
-						if (i < attachment->persistent_sets_pending_reap.size() && attachment->persistent_sets_pending_reap[i]) {
-							attachment->persistent_sets_pending_reap[i]->pending_reap_index = i;
-						}
-						continue;
-					}
-					++attachment->persistent_set_reap_entries_scanned;
-					bool enqueued = false;
-					uint64_t free_event = 0;
-					{
-						MutexLock phys_lock(entry->physical.mutex);
-						enqueued = entry->physical.enqueued;
-						free_event = entry->physical.free_event;
-					}
-					if (entry->evicted && entry->physical.production_uses == nullptr && free_event != 0) {
-						attachment->persistent_set_lookup.erase(entry->key);
-						production_persistent_set_unindex_deps_locked(*attachment, *entry);
-						attachment->persistent_set_remove_owned(entry);
-						memdelete(entry);
-						continue;
-					}
-					if (entry->retire_enqueued && !enqueued && free_event == 0) {
-						entry->retire_enqueued = false;
-					}
-					++i;
-				}
+		for (uint32_t idx = 0; idx < to_free_entries.size(); ++idx) {
+			ProductionAttachment *attachment = to_free_attachments[idx];
+			PersistentSetEntry *entry = to_free_entries[idx];
+			if (!attachment || !entry || attachment->held_device != p_rd) {
+				continue;
+			}
+			++attachment->persistent_set_reap_entries_scanned;
+			bool enqueued = false;
+			uint64_t free_event = 0;
+			{
+				MutexLock phys_lock(entry->physical.mutex);
+				enqueued = entry->physical.enqueued;
+				free_event = entry->physical.free_event;
+			}
+			if (entry->evicted && entry->physical.production_uses == nullptr && free_event != 0) {
+				attachment->persistent_set_lookup.erase(entry->key);
+				production_persistent_set_unindex_deps_locked(*attachment, *entry);
+				attachment->persistent_set_remove_owned(entry);
+				memdelete(entry);
+				continue;
+			}
+			if (entry->retire_enqueued && !enqueued && free_event == 0) {
+				entry->retire_enqueued = false;
 			}
 		}
 	}
@@ -618,6 +674,28 @@ void Registry::production_persistent_sets_close_drain_rt(uint64_t p_registry_ins
 	}
 	MutexScopeUnlock<Mutex> unlock(rd->_thread_safe_);
 	production_persistent_sets_reap_and_retire_rt(rd, true);
+	bool still_closing_with_sets = false;
+	{
+		Lock lock(*this);
+		uint32_t att_slot = UINT32_MAX;
+		if (production_serial_index_lookup_attachment_slot(*this, p_attachment_serial, att_slot) && att_slot < RECORD_CAPACITY) {
+			ProductionAttachment *attachment = production_attachments[att_slot];
+			if (attachment && attachment->serial == p_attachment_serial && attachment->closing && !attachment->persistent_sets.is_empty()) {
+				still_closing_with_sets = true;
+			}
+		}
+	}
+	if (still_closing_with_sets && rd->driver && !rd->frames.is_empty() && rd->_recording_error() == OK &&
+			!rd->draw_list.active && !rd->compute_list.active && !rd->raytracing_list.active &&
+			!rd->frame_wait_draining && !rd->draw_graph.has_driver_callbacks()) {
+		const uint32_t frame_cycles = rd->frames.size();
+		for (uint32_t f = 0; f < frame_cycles; ++f) {
+			if (rd->_flush_and_stall_for_all_frames(true) != OK) {
+				break;
+			}
+		}
+		production_persistent_sets_reap_and_retire_rt(rd, true);
+	}
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProductionRequestRefV1 ref, uint32_t index, uint32_t unit_index, uint32_t shader_set, const GDExtensionProductionSetBindingV1 *bindings, uint32_t count) {
@@ -865,17 +943,17 @@ GDExtensionDeviceSessionResultV1 Registry::production_set_create(GDExtensionProd
 						}
 					}
 				}
-				PersistentSetKey cache_key;
 				bool cache_eligible = false;
 				if (!special_set1) {
 					bool has_output_alias = false;
 					for (uint32_t i = 0; i < count; ++i) {
 						has_output_alias |= request->resources[bindings[i].resource_slot].output_alias_prepared;
 					}
+					thread_local PersistentSetKey tls_lookup_key;
 					if (!has_output_alias && !request->attachment->closing &&
-							production_persistent_set_build_key_locked(*request, unit_index, shader_set, bindings, count, cache_key)) {
+							production_persistent_set_build_key_locked(*request, unit_index, shader_set, bindings, count, tls_lookup_key)) {
 						cache_eligible = true;
-						PersistentSetEntry **found = request->attachment->persistent_set_lookup.getptr(cache_key);
+						PersistentSetEntry **found = request->attachment->persistent_set_lookup.getptr(tls_lookup_key);
 						if (found && *found && !(*found)->evicted && !(*found)->physical.use_closed.load()) {
 							PersistentSetEntry *entry = *found;
 							const Error attach_err = slot.uses[0].attach(entry->physical, *request, request->serial);

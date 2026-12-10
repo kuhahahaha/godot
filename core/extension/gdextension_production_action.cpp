@@ -1050,28 +1050,64 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 	// Pending inherited wrapper sources can change after reservation. Recheck
 	// all still-unissued graph edges before entering any actual append effect.
 	const uint32_t uncaptured_graphs = (request.capacity.graph_memberships - request.graph_count) + request.pending_graph_count;
-	uint32_t memberships = 0;
-	observed.error = production_membership_bound_locked(rd, uncaptured_graphs, request.native_workers_bound, memberships);
-	if (observed.error != OK) {
-		return observed;
-	}
-	if (request.native_count > request.capacity.native_memberships || memberships > request.capacity.native_memberships - request.native_count) {
-		if (request.native_count <= request.capacity.native_memberships) {
-			if (!rd.screen_swap_chains.is_empty()) {
-				observed.error = ERR_BUSY;
-				return observed;
-			}
-			if (rd.driver && rd.driver->qualification_pending_completion_record_count() > 0) {
-				uint32_t idle_memberships = 0;
-				if (production_membership_bound_idle_locked(rd, uncaptured_graphs, request.native_workers_bound, idle_memberships) == OK &&
-						idle_memberships <= request.capacity.native_memberships - request.native_count) {
+	const uint64_t active_frame_serial_pre = production_physical_frame_serial();
+	const uint64_t current_permission_epoch_pre = resource_permission_epoch.load(std::memory_order_acquire);
+	const bool val_cache_static_hit = active_frame_serial_pre != 0 &&
+			rd.production_resource_validation_cache.valid &&
+			rd.production_resource_validation_cache.request == &request &&
+			rd.production_resource_validation_cache.request_serial == request.serial &&
+			rd.production_resource_validation_cache.frame_serial == active_frame_serial_pre &&
+			rd.production_resource_validation_cache.permission_epoch == current_permission_epoch_pre &&
+			rd.production_resource_validation_cache.resource_count == request.resource_count &&
+			rd.production_resource_validation_cache.index_dependent_slots.is_empty();
+	struct MembershipBoundCache {
+		const ProductionRequest *request = nullptr;
+		const RenderingDevice *rd = nullptr;
+		uint64_t request_serial = 0;
+		uint64_t frame_serial = 0;
+		uint32_t workers_bound = 0;
+		uint32_t max_graphs = 0;
+		uint32_t max_native_count = 0;
+		uint32_t native_cap = 0;
+	};
+	static thread_local MembershipBoundCache mb_cache;
+	const bool mb_cache_hit = val_cache_static_hit &&
+			request.pending_graph_count == 0 &&
+			mb_cache.request == &request &&
+			mb_cache.rd == &rd &&
+			mb_cache.request_serial == request.serial &&
+			mb_cache.frame_serial == active_frame_serial_pre &&
+			mb_cache.workers_bound == request.native_workers_bound &&
+			mb_cache.native_cap == request.capacity.native_memberships &&
+			uncaptured_graphs <= mb_cache.max_graphs &&
+			request.native_count <= mb_cache.max_native_count;
+	if (!mb_cache_hit) {
+		uint32_t memberships = 0;
+		observed.error = production_membership_bound_locked(rd, uncaptured_graphs, request.native_workers_bound, memberships);
+		if (observed.error != OK) {
+			return observed;
+		}
+		if (request.native_count > request.capacity.native_memberships || memberships > request.capacity.native_memberships - request.native_count) {
+			if (request.native_count <= request.capacity.native_memberships) {
+				if (!rd.screen_swap_chains.is_empty()) {
 					observed.error = ERR_BUSY;
 					return observed;
 				}
+				if (rd.driver && rd.driver->qualification_pending_completion_record_count() > 0) {
+					uint32_t idle_memberships = 0;
+					if (production_membership_bound_idle_locked(rd, uncaptured_graphs, request.native_workers_bound, idle_memberships) == OK &&
+							idle_memberships <= request.capacity.native_memberships - request.native_count) {
+						observed.error = ERR_BUSY;
+						return observed;
+					}
+				}
 			}
+			observed.error = ERR_PARAMETER_RANGE_ERROR;
+			return observed;
 		}
-		observed.error = ERR_PARAMETER_RANGE_ERROR;
-		return observed;
+		if (active_frame_serial_pre != 0 && request.pending_graph_count == 0) {
+			mb_cache = { &request, &rd, request.serial, active_frame_serial_pre, request.native_workers_bound, uncaptured_graphs, request.native_count, request.capacity.native_memberships };
+		}
 	}
 	auto &action = request.actions[index];
 	const uint32_t first_graph = request.graph_count;
@@ -1086,9 +1122,11 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 	if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
 		const auto &dispatch = action.dispatch;
 		pipeline = request.resources[dispatch.unit_slot].primary;
-		observed.error = production_dispatch_closure_locked(request, rd, action, dispatch);
-		if (observed.error != OK) {
-			return observed;
+		if (!(request.frozen && action.prepared && action.dispatch_closure_static_ok && val_cache_static_hit)) {
+			observed.error = production_dispatch_closure_locked(request, rd, action, dispatch);
+			if (observed.error != OK) {
+				return observed;
+			}
 		}
 	} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_READBACK_V1) {
 		if (action.readback_slot >= request.readback_count) {
@@ -1191,25 +1229,27 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 		}
 		return OK;
 	};
-	if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
-		const auto &dispatch = action.dispatch;
-		for (uint32_t set_index = 0; set_index < dispatch.set_count; ++set_index) {
-			const auto &set = request.resources[dispatch.first_set_slot + set_index];
-			const uint32_t b_start = (set.scene_depth_set1 ? set.scene_depth_lease_count : 0u) +
-					(set.curve_lut_set1 ? set.curve_lut_count : 0u) +
-					(set.record_ring_set1 ? 2u * set.record_ring_count : 0u);
-			for (uint32_t b = b_start; b < set.binding_count; ++b) {
-				if (check_transfer_resource(request.uses[set.first_binding + b].binding.resource_slot) == ERR_BUSY) {
+	if (rd.transfer_worker_pool_size > 0) {
+		if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
+			const auto &dispatch = action.dispatch;
+			for (uint32_t set_index = 0; set_index < dispatch.set_count; ++set_index) {
+				const auto &set = request.resources[dispatch.first_set_slot + set_index];
+				const uint32_t b_start = (set.scene_depth_set1 ? set.scene_depth_lease_count : 0u) +
+						(set.curve_lut_set1 ? set.curve_lut_count : 0u) +
+						(set.record_ring_set1 ? 2u * set.record_ring_count : 0u);
+				for (uint32_t b = b_start; b < set.binding_count; ++b) {
+					if (check_transfer_resource(request.uses[set.first_binding + b].binding.resource_slot) == ERR_BUSY) {
+						observed.error = ERR_BUSY;
+						return observed;
+					}
+				}
+			}
+		} else {
+			for (uint32_t u = 0; u < action.declaration.use_count; ++u) {
+				if (check_transfer_resource(request.uses[action.declaration.first_use + u].declaration.resource_slot) == ERR_BUSY) {
 					observed.error = ERR_BUSY;
 					return observed;
 				}
-			}
-		}
-	} else {
-		for (uint32_t u = 0; u < action.declaration.use_count; ++u) {
-			if (check_transfer_resource(request.uses[action.declaration.first_use + u].declaration.resource_slot) == ERR_BUSY) {
-				observed.error = ERR_BUSY;
-				return observed;
 			}
 		}
 	}
@@ -1309,37 +1349,39 @@ CheckedRecordAppend Registry::production_record_effect_locked(ProductionRequest 
 		return observed;
 	};
 	if (cache_hit) {
-		for (uint32_t k = 0; k < val_cache.index_dependent_slots.size(); ++k) {
-			if (!validate_slot(val_cache.index_dependent_slots[k])) {
-				return fail_unauthorized();
-			}
-		}
-		for (uint32_t u = 0; u < action.declaration.use_count; ++u) {
-			if (!validate_slot(request.uses[action.declaration.first_use + u].declaration.resource_slot)) {
-				return fail_unauthorized();
-			}
-		}
-		if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
-			const auto &dispatch = action.dispatch;
-			if (!validate_slot(dispatch.unit_slot)) {
-				return fail_unauthorized();
-			}
-			for (uint32_t s = 0; s < dispatch.set_count; ++s) {
-				if (!validate_slot(dispatch.first_set_slot + s)) {
+		if (!val_cache.index_dependent_slots.is_empty()) {
+			for (uint32_t k = 0; k < val_cache.index_dependent_slots.size(); ++k) {
+				if (!validate_slot(val_cache.index_dependent_slots[k])) {
 					return fail_unauthorized();
 				}
 			}
-		} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
-			if (!validate_slot(action.upload.destination_slot)) {
-				return fail_unauthorized();
+			for (uint32_t u = 0; u < action.declaration.use_count; ++u) {
+				if (!validate_slot(request.uses[action.declaration.first_use + u].declaration.resource_slot)) {
+					return fail_unauthorized();
+				}
 			}
-		} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_COPY_V1) {
-			if (!validate_slot(action.copy.source_slot) || !validate_slot(action.copy.destination_slot)) {
-				return fail_unauthorized();
-			}
-		} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_READBACK_V1) {
-			if (!validate_slot(request.readbacks[action.readback_slot].declaration.resource_slot)) {
-				return fail_unauthorized();
+			if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_DISPATCH_V1) {
+				const auto &dispatch = action.dispatch;
+				if (!validate_slot(dispatch.unit_slot)) {
+					return fail_unauthorized();
+				}
+				for (uint32_t s = 0; s < dispatch.set_count; ++s) {
+					if (!validate_slot(dispatch.first_set_slot + s)) {
+						return fail_unauthorized();
+					}
+				}
+			} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_UPLOAD_V1) {
+				if (!validate_slot(action.upload.destination_slot)) {
+					return fail_unauthorized();
+				}
+			} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_COPY_V1) {
+				if (!validate_slot(action.copy.source_slot) || !validate_slot(action.copy.destination_slot)) {
+					return fail_unauthorized();
+				}
+			} else if (action.declaration.action_kind == GDEXTENSION_PRODUCTION_READBACK_V1) {
+				if (!validate_slot(request.readbacks[action.readback_slot].declaration.resource_slot)) {
+					return fail_unauthorized();
+				}
 			}
 		}
 	} else {

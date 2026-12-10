@@ -1894,7 +1894,7 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	r->frames = fc;
 	r->command_count = uint32_t(request_quote.graph_slots);
 	r->frame_count = uint32_t(request_quote.graph_frames);
-	r->lazy_top_cells = is_native_output;
+	r->lazy_top_cells = true;
 	r->graphs_touched_hwm = 0;
 	r->action_count = action_count;
 	r->resource_count = resource_count;
@@ -1956,13 +1956,13 @@ Error Registry::production_reserve_metadata_rows_locked(ProductionAttachment &a,
 	claim(rc, c.resources);
 	claim(uc, c.resource_uses);
 	claim(bc, c.readbacks);
-	if (!is_native_output) {
+	if (!r->lazy_top_cells) {
 		claim(gc, c.graph_memberships);
 	}
-	// natives (and top-down native output graphs/commands/frames) use interval-tracked
+	// natives (and lazy graph/command/frame cells) use interval-tracked
 	// zero-backed allocation to avoid faulting unused headroom pages.
 	claim(tc, c.return_cells);
-	if (!is_native_output) {
+	if (!r->lazy_top_cells) {
 		claim(cc, r->command_count);
 		claim(fc, r->frame_count);
 	}
@@ -2338,6 +2338,30 @@ GDExtensionDeviceSessionResultV1 Registry::production_prepare_dispatch_v2(GDExte
 	r->payload_used += bytes;
 	a->dispatch = value;
 	a->prepared = true;
+	bool static_ok = !history_fallback && !r->native_history_fallback &&
+			r->resources[value.unit_slot].imported && !r->resources[value.unit_slot].retiring;
+	for (uint32_t si = 0; static_ok && si < value.set_count; ++si) {
+		const auto &set_slot = r->resources[value.first_set_slot + si];
+		if (!set_slot.imported || set_slot.creating || set_slot.retiring || set_slot.output_set_deferred ||
+				set_slot.scene_depth_set1 || set_slot.curve_lut_set1 || set_slot.record_ring_set1) {
+			static_ok = false;
+			break;
+		}
+		for (uint32_t bi = 0; bi < set_slot.binding_count; ++bi) {
+			const uint32_t rslot = r->uses[set_slot.first_binding + bi].binding.resource_slot;
+			if (rslot >= r->resource_count) {
+				static_ok = false;
+				break;
+			}
+			const auto &st = r->resources[rslot];
+			if (!st.imported || st.retiring || st.output_alias_prepared || st.output_guard_readonly ||
+					st.output_guard_history || !st.output_predecessor_view.is_empty()) {
+				static_ok = false;
+				break;
+			}
+		}
+	}
+	a->dispatch_closure_static_ok = static_ok;
 	return result(OK);
 }
 GDExtensionDeviceSessionResultV1 Registry::production_prepare_copy_v2(GDExtensionProductionRequestRefV1 ref, const GDExtensionProductionCopyV2 *input, uint32_t expected_contract) {
@@ -3342,7 +3366,7 @@ Error Registry::production_poll_native_locked(ProductionRequest &r, RDD &driver,
 	return OK;
 }
 
-void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd) {
+void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, bool p_allow_pure_compute_wait) {
 	production_persistent_sets_reap_and_retire_rt(&p_rd, false);
 	if (!p_rd.driver || p_rd.native_disposal_active || p_rd.frame_wait_draining || p_rd.render_thread_id != Thread::get_caller_id()) {
 		return;
@@ -3356,7 +3380,7 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd) {
 			}
 			const auto &slot = p_rd.frames[f];
 			if (slot.download_buffer_get_data_requests.is_empty() || slot.disposal.active ||
-					!slot.download_texture_get_data_requests.is_empty() || !slot.qualification_tickets.is_empty() ||
+					!slot.download_texture_get_data_requests.is_empty() ||
 					!slot.fence_signaled || slot.chain_reports.is_empty() ||
 					!slot.chain_reports[slot.chain_reports.size() - 1].submission_serial) {
 				continue;
@@ -3364,30 +3388,59 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd) {
 			bool eligible = true;
 			{
 				Lock lock(*this);
+				HashMap<const BufferReadbackSourceCapture *, uint64_t> expected_offsets;
 				for (const auto &rb : slot.download_buffer_get_data_requests) {
-					if (!rb.capture || rb.capture->registry != this || !rb.capture->state ||
-							rb.result_offset > 0 || rb.result_offset != rb.capture->state->returned) {
+					if (!rb.capture) {
+						if (rb.result.is_valid() && rb.result->qualification_owned) {
+							continue;
+						}
 						eligible = false;
 						break;
 					}
-					for (uint32_t other_f = 0; other_f < p_rd.frames.size() && eligible; ++other_f) {
-						if (other_f == f) {
-							continue;
+					if (rb.capture->registry != this || !rb.capture->state) {
+						eligible = false;
+						break;
+					}
+					uint64_t *exp_ptr = expected_offsets.getptr(rb.capture);
+					if (!exp_ptr) {
+						if (rb.result_offset != rb.capture->state->returned) {
+							eligible = false;
+							break;
 						}
-						for (const auto &other_rb : p_rd.frames[other_f].download_buffer_get_data_requests) {
-							if (other_rb.capture == rb.capture) {
-								eligible = false;
-								break;
+						for (uint32_t other_f = 0; other_f < p_rd.frames.size() && eligible; ++other_f) {
+							if (other_f == f) {
+								continue;
+							}
+							for (const auto &other_rb : p_rd.frames[other_f].download_buffer_get_data_requests) {
+								if (other_rb.capture == rb.capture) {
+									eligible = false;
+									break;
+								}
 							}
 						}
-					}
-					if (!eligible) {
-						break;
+						if (!eligible) {
+							break;
+						}
+						expected_offsets.insert(rb.capture, uint64_t(rb.result_offset) + uint64_t(rb.size));
+					} else {
+						if (rb.result_offset != *exp_ptr) {
+							eligible = false;
+							break;
+						}
+						*exp_ptr += uint64_t(rb.size);
 					}
 				}
 			}
 			if (eligible) {
-				(void)p_rd._stall_for_frame(int(f), true);
+				Error stall_err = p_rd._stall_for_frame(int(f), true);
+				if (stall_err == ERR_BUSY && p_allow_pure_compute_wait && p_rd.frames.size() >= 3 &&
+						p_rd.has_presented_frame && slot.swap_chains_to_present.is_empty() &&
+						slot.qualification_tickets.is_empty() && slot.download_texture_get_data_requests.is_empty()) {
+					// Phase-lock pure-compute production readback completion before main_loop->process()
+					// when CAMetalLayer returned an early spare drawable (~1-2ms wait on first frame;
+					// steady-state frames then hit non-blocking OK with 0ms wait at full 60Hz).
+					p_rd._stall_for_frame(int(f), false);
+				}
 			}
 		}
 	}
@@ -3791,12 +3844,14 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_v2(GDExtensionProd
 			}
 			trace_release_busy(1, "unrecorded_suffix"); return result(ERR_BUSY, 16);
 		}
-		for (uint32_t i = 0; i < request->capacity.resource_uses; ++i) {
-			if (request->uses[i].output_consumer) {
-				if (report->cause.native_error == OK) {
-					report->cause = result(ERR_BUSY, 16);
+		if (request->output_consumer_count > 0) {
+			for (uint32_t i = 0, end = request->uses_touched_end(); i < end; ++i) {
+				if (request->uses[i].output_consumer) {
+					if (report->cause.native_error == OK) {
+						report->cause = result(ERR_BUSY, 16);
+					}
+					trace_release_busy(2, "output_consumer", i, &request->uses[i]); return result(ERR_BUSY, 16); // Do not publish cleanup while native last-use owns the arena.
 				}
-				trace_release_busy(2, "output_consumer", i, &request->uses[i]); return result(ERR_BUSY, 16); // Do not publish cleanup while native last-use owns the arena.
 			}
 		}
 		auto &cell = request->control;
@@ -4098,7 +4153,7 @@ Error Registry::production_output_pin_borrow_locked(const ProductionOutputPin &s
 		pin.serial = serial;
 		pin.cell_index = i;
 		cell.output_role = ProductionUseCell::OutputRole::NATIVE_CONSUMER;
-		cell.output_consumer = &pin;
+		request.set_use_output_consumer(cell, &pin);
 		cell.output_pin_serial = serial;
 		request.note_use_touched(i);
 		return OK;
@@ -4496,7 +4551,7 @@ Error Registry::production_output_unpin_locked(ProductionOutputPin &pin) {
 	cell.output_demand_ready = false;
 	cell.output_demand = {};
 	cell.output_role = ProductionUseCell::OutputRole::UNUSED;
-	cell.output_consumer = nullptr;
+	request.set_use_output_consumer(cell, nullptr);
 	cell.output_pin_serial = 0;
 	request.note_output_pin_freed(pin.cell_index);
 	pin.registry = nullptr;
@@ -4586,9 +4641,11 @@ bool Registry::production_release_owner_tail_locked(const ProductionRequest &r, 
 	if (r.resource_count > r.capacity.resources || r.action_count > r.capacity.suboperations || r.graph_count > r.capacity.graph_memberships || r.native_count > r.capacity.native_memberships || r.readback_count > r.capacity.readbacks) {
 		return false;
 	}
-	for (uint32_t i = 0, end = r.uses_touched_end(); i < end; ++i) {
-		if (r.uses[i].output_consumer) {
-			return false;
+	if (r.output_consumer_count > 0) {
+		for (uint32_t i = 0, end = r.uses_touched_end(); i < end; ++i) {
+			if (r.uses[i].output_consumer) {
+				return false;
+			}
 		}
 	}
 	for (uint32_t i = 0; i < r.resource_count; ++i) {
@@ -4701,7 +4758,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 			trace_release_busy(2, "material_pipeline_hold", i); return result(ERR_BUSY, 16);
 		}
 	}
-	if (r->uses) {
+	if (r->uses && r->output_consumer_count > 0) {
 		for (uint32_t i = 0, end = r->uses_touched_end(); i < end; ++i) {
 			if (r->uses[i].output_consumer) {
 				trace_release_busy(3, "output_consumer", i, &r->uses[i]); return result(ERR_BUSY, 16); // Actual consumer last-use still owns this arena.
@@ -5231,21 +5288,33 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 			new (&cells[i]) T();
 		}
 	};
-	reset_prefix(r->actions, r->action_count, r->capacity.suboperations);
-	reset_prefix(r->resources, r->resource_count, r->capacity.resources);
-	reset_prefix(r->uses, r->uses_touched_end(), r->capacity.resource_uses);
+	auto reset_prefix_fast = [](auto *cells, uint32_t used_count, uint32_t capacity_count) {
+		const uint32_t end = MIN(used_count, capacity_count);
+		for (uint32_t i = 0; i < end; ++i) {
+			cells[i].reset_fast();
+		}
+		for (uint32_t i = end; i < capacity_count; ++i) {
+			cells[i].request = nullptr;
+		}
+	};
+	reset_prefix_fast(r->actions, r->action_count, r->capacity.suboperations);
+	reset_prefix_fast(r->resources, r->resource_count, r->capacity.resources);
+	reset_prefix_fast(r->uses, r->uses_touched_end(), r->capacity.resource_uses);
 	reset_prefix(r->readbacks, r->readback_count, r->capacity.readbacks);
 	if (r->lazy_top_cells) {
 		static_assert(std::is_trivially_destructible_v<ProductionGraphCell>);
 		static_assert(std::is_trivially_destructible_v<ProductionCaptureCell>);
 		const uint32_t touched_graphs = MIN(MAX(r->graph_count, r->graphs_touched_hwm), r->capacity.graph_memberships);
 		if (touched_graphs) {
-			std::memset(r->graphs, 0, sizeof(ProductionGraphCell) * touched_graphs);
-			if (r->attachment && r->attachment->graphs) {
-				const uint32_t g_base = uint32_t(r->graphs - r->attachment->graphs);
-				for (uint32_t i = 0; i < touched_graphs && g_base + i < r->attachment->graphs_hwm; ++i) {
-					new (&r->graphs[i]) ProductionGraphCell();
-				}
+			const uint32_t g_base = (r->attachment && r->attachment->graphs) ? uint32_t(r->graphs - r->attachment->graphs) : UINT32_MAX;
+			const uint32_t low_end = (g_base < (r->attachment ? r->attachment->graphs_hwm : 0u))
+					? MIN(touched_graphs, r->attachment->graphs_hwm - g_base)
+					: 0u;
+			for (uint32_t i = 0; i < low_end; ++i) {
+				new (&r->graphs[i]) ProductionGraphCell();
+			}
+			if (low_end < touched_graphs) {
+				std::memset(&r->graphs[low_end], 0, sizeof(ProductionGraphCell) * (touched_graphs - low_end));
 			}
 		}
 	} else {
@@ -5254,7 +5323,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_release_locked(ProductionR
 	if (r->native_count) {
 		std::memset(r->natives, 0, sizeof(ProductionNativeCell) * r->native_count);
 	}
-	reset_prefix(r->returns, r->resource_count, r->capacity.return_cells);
+	reset_prefix_fast(r->returns, r->resource_count, r->capacity.return_cells);
 	if (!r->lazy_top_cells) {
 		reset(r->commands, r->command_count);
 		reset(r->frames, r->frame_count);
