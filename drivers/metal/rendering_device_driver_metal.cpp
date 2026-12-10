@@ -71,6 +71,7 @@ extern char **environ;
 #endif
 #endif
 
+Mutex RenderingDeviceDriverMetal::archive_disk_flush_mutex;
 thread_local LocalVector<RenderingDeviceDriverMetal::CompletionRecord *> *RenderingDeviceDriverMetal::active_completion_records = nullptr;
 thread_local uint64_t RenderingDeviceDriverMetal::active_native_serial = 0;
 thread_local uint32_t RenderingDeviceDriverMetal::active_native_serial_count = 0;
@@ -2807,6 +2808,11 @@ String RenderingDeviceDriverMetal::_pipeline_cache_fingerprint() const {
 	return String::utf8(buf);
 }
 
+String RenderingDeviceDriverMetal::_make_archive_temp_path(const String &p_cache_path) const {
+	const int pid = OS::get_singleton() != nullptr ? OS::get_singleton()->get_process_id() : 0;
+	return p_cache_path + vformat(".%d.%s.tmp", pid, String::num_uint64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this))));
+}
+
 void RenderingDeviceDriverMetal::_rotate_cache_generation_file(const String &p_cache_path, uint64_t p_cap_bytes) {
 	if (p_cache_path.is_empty()) {
 		return;
@@ -3250,7 +3256,17 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_acquire_pipeline_
 		if (_is_archive_cap_enforced() && cache_size >= 0 && static_cast<uint64_t>(cache_size) > archive_max_bytes) {
 			WARN_PRINT(vformat("Metal binary archive '%s' is %.1f MiB (exceeds %s MiB cap); purging oversized cache.",
 					p_path, cache_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes / (1024ull * 1024ull))));
+			MutexLock global_disk_lock(get_global_archive_disk_flush_mutex());
+			MutexLock disk_flush_lock(archive_disk_flush_mutex);
 			DirAccess::remove_absolute(p_path);
+			const String instance_tmp_path = _make_archive_temp_path(p_path);
+			if (FileAccess::exists(instance_tmp_path)) {
+				DirAccess::remove_absolute(instance_tmp_path);
+			}
+			const String legacy_tmp_path = p_path + ".tmp";
+			if (FileAccess::exists(legacy_tmp_path)) {
+				DirAccess::remove_absolute(legacy_tmp_path);
+			}
 			return nullptr;
 		}
 		NS::SharedPtr<MTL::BinaryArchiveDescriptor> d = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());
@@ -3367,7 +3383,7 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 	{
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		DirAccess::make_dir_recursive_absolute(p_cache_path.get_base_dir());
-		String tmp_path = p_cache_path + ".tmp." + String::num_uint64(reinterpret_cast<uintptr_t>(this));
+		String tmp_path = _make_archive_temp_path(p_cache_path);
 		CharString tmp_utf8 = tmp_path.utf8();
 		NS::String *ns_tmp = NS::String::string(tmp_utf8.get_data(), NS::UTF8StringEncoding);
 		NS::URL *target = NS::URL::fileURLWithPath(ns_tmp);
@@ -3385,7 +3401,9 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 					return;
 				}
 			}
-			DirAccess::rename_absolute(tmp_path, p_cache_path);
+			if (DirAccess::rename_absolute(tmp_path, p_cache_path) != OK) {
+				DirAccess::remove_absolute(tmp_path);
+			}
 		} else {
 			if (error != nullptr) {
 				WARN_PRINT(String("Metal binary archive serialize skipped: ") + error->localizedDescription()->utf8String());
@@ -3405,7 +3423,7 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 	{
 		NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		DirAccess::make_dir_recursive_absolute(p_cache_path.get_base_dir());
-		String tmp_path = p_cache_path + ".tmp." + String::num_uint64(reinterpret_cast<uintptr_t>(this));
+		String tmp_path = _make_archive_temp_path(p_cache_path);
 		CharString tmp_utf8 = tmp_path.utf8();
 		NS::String *ns_tmp = NS::String::string(tmp_utf8.get_data(), NS::UTF8StringEncoding);
 		NS::URL *target = NS::URL::fileURLWithPath(ns_tmp);
@@ -3421,7 +3439,9 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 				_rebuild_fresh_compute_archive_after_rotation(p_archive);
 				return;
 			}
-			DirAccess::rename_absolute(tmp_path, p_cache_path);
+			if (DirAccess::rename_absolute(tmp_path, p_cache_path) != OK) {
+				DirAccess::remove_absolute(tmp_path);
+			}
 		} else {
 			if (error != nullptr) {
 				WARN_PRINT(String("Metal compute binary archive serialize skipped: ") + error->localizedDescription()->utf8String());
@@ -3604,7 +3624,17 @@ NS::SharedPtr<MTL::BinaryArchive> RenderingDeviceDriverMetal::_ensure_compute_ar
 				WARN_PRINT(vformat("Metal compute binary archive '%s' is %.1f MiB (exceeds %s bytes cap); purging oversized cache.",
 						p_path, existing->get_length() / (1024.0 * 1024.0), String::num_uint64(compute_archive_max_disk_bytes)));
 				existing.unref();
+				MutexLock global_disk_lock(get_global_archive_disk_flush_mutex());
+				MutexLock disk_flush_lock(archive_disk_flush_mutex);
 				DirAccess::remove_absolute(p_path);
+				const String instance_tmp_path = _make_archive_temp_path(p_path);
+				if (FileAccess::exists(instance_tmp_path)) {
+					DirAccess::remove_absolute(instance_tmp_path);
+				}
+				const String legacy_tmp_path = p_path + ".tmp";
+				if (FileAccess::exists(legacy_tmp_path)) {
+					DirAccess::remove_absolute(legacy_tmp_path);
+				}
 				return nullptr;
 			}
 			existing.unref();
@@ -4073,7 +4103,17 @@ bool RenderingDeviceDriverMetal::pipeline_cache_create(const Vector<uint8_t> &p_
 		if (_is_archive_cap_enforced() && cache_size >= 0 && static_cast<uint64_t>(cache_size) > archive_max_bytes) {
 			WARN_PRINT(vformat("Metal binary archive '%s' is %.1f MiB (exceeds %s MiB cap); purging oversized cache.",
 					p_path, cache_size / (1024.0 * 1024.0), String::num_uint64(archive_max_bytes / (1024ull * 1024ull))));
+			MutexLock global_disk_lock(get_global_archive_disk_flush_mutex());
+			MutexLock disk_flush_lock(archive_disk_flush_mutex);
 			DirAccess::remove_absolute(p_path);
+			const String instance_tmp_path = _make_archive_temp_path(p_path);
+			if (FileAccess::exists(instance_tmp_path)) {
+				DirAccess::remove_absolute(instance_tmp_path);
+			}
+			const String legacy_tmp_path = p_path + ".tmp";
+			if (FileAccess::exists(legacy_tmp_path)) {
+				DirAccess::remove_absolute(legacy_tmp_path);
+			}
 			return nullptr;
 		}
 		NS::SharedPtr<MTL::BinaryArchiveDescriptor> d = NS::TransferPtr(MTL::BinaryArchiveDescriptor::alloc()->init());

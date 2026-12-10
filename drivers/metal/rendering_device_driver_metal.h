@@ -156,9 +156,10 @@ protected:
 
 	Mutex archive_mutex;
 	// Serializes disk serializeToURL() flushes across both render and compute archives
-	// so two archive serialization buffers never overlap in host RAM simultaneously (BUG-231).
+	// and across all RenderingDeviceDriverMetal instances in this process so two archive
+	// serialization buffers or cache writes never overlap on disk or in host RAM (BUG-231 / DEF-074).
 	// Strict lock order: archive_disk_flush_mutex -> archive_serialize_mutex -> compute_archive_serialize_mutex -> *_mutex.
-	Mutex archive_disk_flush_mutex;
+	static Mutex archive_disk_flush_mutex;
 	std::shared_mutex archive_serialize_mutex;
 	static constexpr uint32_t MAX_READONLY_ARCHIVE_LAYERS = 4;
 	NS::SharedPtr<MTL::BinaryArchive> archive_readonly_layers[MAX_READONLY_ARCHIVE_LAYERS];
@@ -725,6 +726,7 @@ private:
 	String _pipeline_get_air_cache_dir() const;
 	void _maybe_enqueue_render_air_cache_compile(const std::shared_ptr<MDLibrary> &p_library);
 #endif
+	String _make_archive_temp_path(const String &p_cache_path) const;
 	void _rotate_cache_generation_file(const String &p_cache_path, uint64_t p_cap_bytes);
 	void _rebuild_fresh_render_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
 	void _rebuild_fresh_compute_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
