@@ -214,6 +214,8 @@ protected:
 	uint32_t compute_archive_idle_frames = 0;
 	uint32_t compute_archive_open_frames = 0;
 	bool compute_archive_activity_this_frame = false;
+	uint64_t compute_archive_activity_epoch = 1;
+	std::atomic<uint32_t> compute_archive_active_compiles{ 0 };
 	bool compute_archive_dirty = false;
 	bool compute_archive_loaded_from_disk = false;
 	bool compute_archive_disk_backed = false;
@@ -735,7 +737,9 @@ private:
 	bool _can_add_to_pipeline_archive(MTL::BinaryArchive *p_archive, bool p_is_compute);
 	void _record_pipeline_archive_addition(MTL::BinaryArchive *p_archive, bool p_is_compute);
 	void _serialize_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path, uint32_t p_archive_count);
-	void _serialize_compute_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path);
+	bool _compute_archive_has_active_compiles() const;
+	bool _claim_idle_compute_archive_flush(MTL::BinaryArchive *p_archive, uint64_t p_idle_epoch);
+	void _serialize_compute_archive_to_path(MTL::BinaryArchive *p_archive, const String &p_cache_path, uint64_t p_idle_epoch = 0);
 	void _wait_archive_release_task();
 	void _wait_compute_archive_flush_task();
 	void _dispatch_pipeline_archive_release(NS::SharedPtr<MTL::BinaryArchive> p_archive, bool p_serialize, uint32_t p_archive_count = 0);
