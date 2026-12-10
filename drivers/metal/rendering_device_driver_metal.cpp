@@ -3389,6 +3389,10 @@ void RenderingDeviceDriverMetal::_serialize_archive_to_path(MTL::BinaryArchive *
 		NS::URL *target = NS::URL::fileURLWithPath(ns_tmp);
 		NS::Error *error = nullptr;
 		if (p_archive->serializeToURL(target, &error)) {
+			// Metal may report success without writing an archive.
+			if (!FileAccess::exists(tmp_path)) {
+				return;
+			}
 			if (enforce_cap) {
 				const int64_t serialized_size = FileAccess::get_size(tmp_path);
 				if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > archive_max_bytes) {
@@ -3429,6 +3433,9 @@ void RenderingDeviceDriverMetal::_serialize_compute_archive_to_path(MTL::BinaryA
 		NS::URL *target = NS::URL::fileURLWithPath(ns_tmp);
 		NS::Error *error = nullptr;
 		if (p_archive->serializeToURL(target, &error)) {
+			if (!FileAccess::exists(tmp_path)) {
+				return;
+			}
 			const int64_t serialized_size = FileAccess::get_size(tmp_path);
 			if (serialized_size >= 0 && static_cast<uint64_t>(serialized_size) > compute_archive_max_disk_bytes) {
 				print_verbose(vformat("Metal compute binary archive ('%s' %.1f MiB > %s bytes cap); rotating to .gen1 and starting fresh active archive.",
