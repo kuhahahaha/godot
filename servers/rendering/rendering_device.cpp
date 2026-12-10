@@ -17295,19 +17295,29 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 }
 
 void RenderingDevice::update_pipeline_cache(bool p_closing) {
-	_THREAD_SAFE_METHOD_
+	MutexLock lock(_thread_safe_);
+	if (!p_closing && production_finalization_started.load(std::memory_order_acquire)) {
+		return;
+	}
 
-	{
-		bool still_saving = pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(pipeline_cache_save_task);
-		if (still_saving) {
-			if (p_closing) {
-				WorkerThreadPool::get_singleton()->wait_for_task_completion(pipeline_cache_save_task);
-				pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
-			} else {
-				// We can't save until the currently running save is done. We'll retry next time; worst case, we'll save when exiting.
-				return;
-			}
+	if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		const bool still_saving = !pool->is_task_completed(pipeline_cache_save_task);
+		if (still_saving && !p_closing) {
+			return;
 		}
+		// Finalization has closed admission. Let the admitted save acquire the
+		// device mutex before joining it. Completed tasks also require reaping.
+		if (still_saving) {
+			lock.temp_unlock();
+		}
+		const Error wait_error = pool->wait_for_task_completion(pipeline_cache_save_task);
+		if (still_saving) {
+			lock.temp_relock();
+		}
+		CRASH_COND_MSG(p_closing && wait_error != OK, "Pipeline cache save did not complete during RenderingDevice finalization.");
+		ERR_FAIL_COND_MSG(wait_error != OK, "Pipeline cache save could not be reaped.");
+		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	}
 
 	{
