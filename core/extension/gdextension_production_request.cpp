@@ -3371,22 +3371,29 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, boo
 	if (!p_rd.driver || p_rd.native_disposal_active || p_rd.frame_wait_draining || p_rd.render_thread_id != Thread::get_caller_id()) {
 		return;
 	}
-	// Passively deliver production readbacks on any OTHER already-completed GPU frame slot
-	// without blocking, so readbacks do not wait frames.size()-1 swaps to be harvested.
-	if (p_rd.frames.size() > 1 && p_rd.failed_wait_frame < 0 && p_rd.frame_wait_error == OK && p_rd.frame_issue_error == OK) {
+	// Passively deliver production completions & readbacks on any OTHER already-completed
+	// GPU frame slot without blocking, including readback-elided (GPU-only) production
+	// frames whose download_buffer_get_data_requests is empty, so steady-state Metal
+	// simulation steps retire in 1 frame instead of waiting frames.size()-1 swaps.
+	const bool has_active_prod = [this]() {
+		Lock lock(*this);
+		const LocalVector<uint32_t> *active = production_active_attachment_slots(*this);
+		return active && !active->is_empty();
+	}();
+	if (has_active_prod && p_rd.frames.size() > 1 && p_rd.failed_wait_frame < 0 && p_rd.frame_wait_error == OK && p_rd.frame_issue_error == OK) {
 		for (uint32_t f = 0; f < p_rd.frames.size(); ++f) {
 			if (f == uint32_t(p_rd.frame)) {
 				continue;
 			}
 			const auto &slot = p_rd.frames[f];
-			if (slot.download_buffer_get_data_requests.is_empty() || slot.disposal.active ||
+			if (slot.disposal.active ||
 					!slot.download_texture_get_data_requests.is_empty() ||
 					!slot.fence_signaled || slot.chain_reports.is_empty() ||
 					!slot.chain_reports[slot.chain_reports.size() - 1].submission_serial) {
 				continue;
 			}
 			bool eligible = true;
-			{
+			if (!slot.download_buffer_get_data_requests.is_empty()) {
 				Lock lock(*this);
 				HashMap<const BufferReadbackSourceCapture *, uint64_t> expected_offsets;
 				for (const auto &rb : slot.download_buffer_get_data_requests) {
@@ -3433,7 +3440,8 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, boo
 			}
 			if (eligible) {
 				Error stall_err = p_rd._stall_for_frame(int(f), true);
-				if (stall_err == ERR_BUSY && p_allow_pure_compute_wait && p_rd.frames.size() >= 3 &&
+				if (stall_err == ERR_BUSY && p_allow_pure_compute_wait &&
+						!slot.download_buffer_get_data_requests.is_empty() && p_rd.frames.size() >= 3 &&
 						p_rd.has_presented_frame && slot.swap_chains_to_present.is_empty() &&
 						slot.qualification_tickets.is_empty() && slot.download_texture_get_data_requests.is_empty()) {
 					// Phase-lock pure-compute production readback completion before main_loop->process()

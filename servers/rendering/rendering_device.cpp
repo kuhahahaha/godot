@@ -14473,19 +14473,22 @@ void RenderingDevice::pump_qualification_frame_if_idle() {
 		}
 	}
 	bool has_production_readbacks = false;
+	bool has_pending_qualification_tickets = false;
 	for (const auto &slot : frames) {
-		for (const auto &req : slot.download_buffer_get_data_requests) {
-			if (req.capture != nullptr && req.capture->registry != nullptr &&
-					req.capture->registry->production_readback_ready_to_pump(*req.capture)) {
-				has_production_readbacks = true;
-				break;
+		if (!slot.qualification_tickets.is_empty()) {
+			has_pending_qualification_tickets = true;
+		}
+		if (!has_production_readbacks) {
+			for (const auto &req : slot.download_buffer_get_data_requests) {
+				if (req.capture != nullptr && req.capture->registry != nullptr &&
+						req.capture->registry->production_readback_ready_to_pump(*req.capture)) {
+					has_production_readbacks = true;
+					break;
+				}
 			}
 		}
-		if (has_production_readbacks) {
-			break;
-		}
 	}
-	if (!frames[frame].qualification_tickets.is_empty() || has_production_readbacks || qualification_frame_advance_pending.load() || native_disposal_active.load() ||
+	if (has_pending_qualification_tickets || has_production_readbacks || qualification_frame_advance_pending.load() || native_disposal_active.load() ||
 			natural_close_pending) {
 		(void)_native_disposal_maintenance();
 	}

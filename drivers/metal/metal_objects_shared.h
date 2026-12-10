@@ -895,6 +895,17 @@ public:
 
 	virtual bool retire_ready_nonblocking() const { return true; }
 	virtual void start_async_compile(dispatch_group_t p_group = nullptr) {}
+	struct AirCacheSpec {
+		String path;
+		uint32_t msl_version = 0;
+		bool position_invariant = false;
+		bool disable_fast_math = false;
+	};
+	virtual void set_air_cache_spec(const AirCacheSpec &p_spec) {}
+	virtual const AirCacheSpec *get_air_cache_spec() const { return nullptr; }
+	virtual bool was_loaded_from_air_cache() const { return false; }
+	virtual bool try_claim_air_compile() { return false; }
+	virtual bool copy_decompressed_source(Vector<uint8_t> &r_out) const { return false; }
 	const SHA256Digest *get_cache_key() const;
 	virtual MTL::Library *get_library() = 0;
 	virtual NS::SharedPtr<MTL::Library> acquire_library();

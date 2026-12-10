@@ -5806,6 +5806,13 @@ Error RenderForwardMobile::kick_external_particle_render_pipeline_shaders(RID p_
 			color_version = SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK;
 		}
 		kick_version(color_version);
+		if (!transparent) {
+			const SceneShaderForwardMobile::ShaderVersion alt_opaque_version =
+					(color_version == SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK)
+							? SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS
+							: SceneShaderForwardMobile::SHADER_VERSION_COLOR_FOG_MASK;
+			kick_version(alt_opaque_version);
+		}
 		if (transparent && color_version != SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS) {
 			kick_version(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS);
 		}

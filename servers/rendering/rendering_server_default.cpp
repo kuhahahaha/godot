@@ -631,6 +631,25 @@ void RenderingServerDefault::poll_completed_production_frames_nonblocking() {
 	}
 }
 
+namespace GDExtensionDeviceExit {
+int32_t ange_poll_completed_production_frames_v1(void) {
+	RenderingServerDefault *rs_default = Object::cast_to<RenderingServerDefault>(RenderingServer::get_singleton());
+	if (!rs_default) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	rs_default->poll_completed_production_frames_nonblocking();
+	return int32_t(OK);
+}
+int32_t ange_flush_command_queue_v1(void) {
+	RenderingServerDefault *rs_default = Object::cast_to<RenderingServerDefault>(RenderingServer::get_singleton());
+	if (!rs_default) {
+		return int32_t(ERR_UNAVAILABLE);
+	}
+	rs_default->flush_command_queue_only();
+	return int32_t(OK);
+}
+} // namespace GDExtensionDeviceExit
+
 void RenderingServerDefault::wait_submitted_frames_for_capture() {
 	if (create_thread) {
 		if (RenderingDevice::get_singleton()) {

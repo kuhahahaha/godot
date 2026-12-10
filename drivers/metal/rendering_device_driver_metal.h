@@ -145,13 +145,14 @@ protected:
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_FRAMES = 120;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_PIPELINES = 512;
 	static constexpr uint32_t ARCHIVE_WARMUP_MAX_COMPUTE_PIPELINES = 64;
-	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 32ull * 1024ull * 1024ull;
+	static constexpr uint64_t ARCHIVE_MAX_BYTES_DEFAULT = 64ull * 1024ull * 1024ull;
 	static constexpr uint64_t ARCHIVE_MAX_DISK_BYTES = ARCHIVE_MAX_BYTES_DEFAULT;
 	static constexpr uint32_t ARCHIVE_MAX_ENTRIES = 4096;
-	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 512;
-	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 64ull * 1024ull * 1024ull;
+	static constexpr uint32_t COMPUTE_ARCHIVE_MAX_PIPELINES = 4096;
+	static constexpr uint64_t COMPUTE_ARCHIVE_MAX_DISK_BYTES = 128ull * 1024ull * 1024ull;
 	static constexpr uint32_t COMPUTE_ARCHIVE_FLUSH_IDLE_FRAMES = 12;
 	static constexpr uint32_t COMPUTE_ARCHIVE_WARMUP_MAX_FRAMES = 120;
+	static constexpr uint32_t PERSIST_ARCHIVE_FLUSH_IDLE_FRAMES = 60;
 
 	Mutex archive_mutex;
 	// Serializes disk serializeToURL() flushes across both render and compute archives
@@ -159,6 +160,10 @@ protected:
 	// Strict lock order: archive_disk_flush_mutex -> archive_serialize_mutex -> compute_archive_serialize_mutex -> *_mutex.
 	Mutex archive_disk_flush_mutex;
 	std::shared_mutex archive_serialize_mutex;
+	static constexpr uint32_t MAX_READONLY_ARCHIVE_LAYERS = 4;
+	NS::SharedPtr<MTL::BinaryArchive> archive_readonly_layers[MAX_READONLY_ARCHIVE_LAYERS];
+	uint32_t archive_readonly_count = 0;
+	uint32_t archive_write_layer_index = 0;
 	NS::SharedPtr<MTL::BinaryArchive> archive;
 	std::atomic<bool> archive_active{ false };
 	std::atomic<bool> archive_disk_enabled{ false };
@@ -169,6 +174,8 @@ protected:
 	uint32_t archive_added_pipelines = 0;
 	uint32_t archive_added_compute_pipelines = 0;
 	bool archive_dirty = false;
+	std::atomic<bool> archive_dirty_flag{ false };
+	std::atomic<uint32_t> archive_pending_flushes{ 0 };
 	bool archive_loaded_from_disk = false;
 	bool archive_activity_this_frame = false;
 	uint32_t archive_idle_frames = 0;
@@ -191,8 +198,12 @@ protected:
 	// by serializing and releasing the in-memory MTL::BinaryArchive after warmup without
 	// lazy-reopening multi-GB archive heaps mid-gameplay, while keeping 256-entry LRU
 	// PSO caches and zero exit RSS spike (BUG-155B).
+	Mutex compute_archive_init_mutex;
 	Mutex compute_archive_mutex;
 	std::shared_mutex compute_archive_serialize_mutex;
+	NS::SharedPtr<MTL::BinaryArchive> compute_archive_readonly_layers[MAX_READONLY_ARCHIVE_LAYERS];
+	uint32_t compute_archive_readonly_count = 0;
+	uint32_t compute_archive_write_layer_index = 0;
 	NS::SharedPtr<MTL::BinaryArchive> compute_archive;
 	std::atomic<bool> compute_archive_active{ false };
 	std::atomic<bool> compute_archive_disk_enabled{ false };
@@ -323,7 +334,7 @@ protected:
 	};
 
 	static constexpr uint32_t MAX_RENDER_PSO_CACHE_ENTRIES = 128;
-	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 128;
+	static constexpr uint32_t MAX_COMPUTE_PSO_CACHE_ENTRIES = 2048;
 	mutable Mutex pipeline_state_cache_mutex;
 	uint64_t render_pso_cache_lru_clock = 0;
 	uint64_t compute_pso_cache_lru_clock = 0;
@@ -470,7 +481,7 @@ protected:
 	 * To prevent unbounded growth of the cache, cache entries are automatically freed when
 	 * there are no more references to the MDLibrary associated with the cache entry.
 	 */
-	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 64u;
+	static constexpr uint32_t MAX_PREWARMED_COMPUTE_LIBRARIES = 256u;
 	HashMap<SHA256Digest, ShaderCacheEntry *> _shader_cache;
 	HashMap<SHA256Digest, std::shared_ptr<MDLibrary>> _prewarmed_libraries;
 	LocalVector<SHA256Digest> _prewarmed_order;
@@ -705,6 +716,15 @@ private:
 		return !archive_fail_on_miss && pipeline_cache_mode != PipelineCacheMode::PERSIST;
 	}
 	String _pipeline_get_compute_cache_path() const;
+#if TARGET_OS_OSX
+	static constexpr uint32_t RENDER_AIR_CACHE_MIN_SOURCE_BYTES = 0u;
+	static constexpr uint64_t RENDER_AIR_CACHE_MAX_DIR_BYTES = 64ull * 1024ull * 1024ull;
+	dispatch_group_t _air_compile_group = nullptr;
+	Mutex air_compile_mutex;
+	HashSet<String> air_compile_dispatched;
+	String _pipeline_get_air_cache_dir() const;
+	void _maybe_enqueue_render_air_cache_compile(const std::shared_ptr<MDLibrary> &p_library);
+#endif
 	void _rotate_cache_generation_file(const String &p_cache_path, uint64_t p_cap_bytes);
 	void _rebuild_fresh_render_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
 	void _rebuild_fresh_compute_archive_after_rotation(MTL::BinaryArchive *p_overflowed);
@@ -905,8 +925,8 @@ public:
 	static uint64_t get_total_compute_pso_cache_evictions() { return total_compute_pso_cache_evictions.load(std::memory_order_relaxed); }
 	static constexpr uint32_t LAZY_LIB_IDLE_FRAMES = 4u;
 	static constexpr uint32_t MAX_WARM_LAZY_LIBRARIES = 64u;
-	static constexpr uint32_t RENDER_LAZY_LIB_IDLE_FRAMES = 8u;
-	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES = 16u;
+	static constexpr uint32_t RENDER_LAZY_LIB_IDLE_FRAMES = 60u;
+	static constexpr uint32_t MAX_WARM_RENDER_LAZY_LIBRARIES = 64u;
 	static uint64_t get_total_compute_libraries_released() { return total_compute_libraries_released.load(std::memory_order_relaxed); }
 	static uint64_t get_total_render_libraries_released() { return total_render_libraries_released.load(std::memory_order_relaxed); }
 	static uint64_t get_total_lazy_libraries_unloaded() { return total_lazy_libraries_unloaded.load(std::memory_order_relaxed); }

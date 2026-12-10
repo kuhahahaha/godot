@@ -31,6 +31,8 @@
 #include "metal_objects_shared.h"
 
 #include "core/io/compression.h"
+#include "core/io/dir_access.h"
+#include "core/io/file_access.h"
 #include "drivers/metal/rendering_device_driver_metal.h"
 #include "servers/rendering/rendering_shader_container.h"
 
@@ -865,6 +867,9 @@ class MDLazyLibrary final : public MDLibrary {
 	std::atomic<bool> _async_started{ false };
 	std::atomic<bool> _async_in_flight{ false };
 	std::atomic<bool> _async_cancelled{ false };
+	AirCacheSpec _air_cache_spec;
+	std::atomic<bool> _air_cache_hit{ false };
+	std::atomic<bool> _air_compile_claimed{ false };
 
 	void _store_uncompressed_bytes(const uint8_t *p_bytes, uint32_t p_size);
 	void _load_locked();
@@ -885,6 +890,20 @@ public:
 
 	bool retire_ready_nonblocking() const override { return !_async_in_flight.load(std::memory_order_acquire); }
 	void start_async_compile(dispatch_group_t p_group = nullptr) override;
+	void set_air_cache_spec(const AirCacheSpec &p_spec) override {
+		std::unique_lock<std::shared_mutex> lock(_mu);
+		_air_cache_spec = p_spec;
+	}
+	const AirCacheSpec *get_air_cache_spec() const override {
+		return _air_cache_spec.path.is_empty() ? nullptr : &_air_cache_spec;
+	}
+	bool was_loaded_from_air_cache() const override {
+		return _air_cache_hit.load(std::memory_order_acquire);
+	}
+	bool try_claim_air_compile() override {
+		return !_air_compile_claimed.exchange(true, std::memory_order_acq_rel);
+	}
+	bool copy_decompressed_source(Vector<uint8_t> &r_out) const override;
 	MTL::Library *get_library() override;
 	NS::SharedPtr<MTL::Library> acquire_library() override;
 	bool release_loaded_library() override;
@@ -984,6 +1003,36 @@ void MDLazyLibrary::_load_locked() {
 	}
 
 	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+#if TARGET_OS_OSX
+	if (!_air_cache_spec.path.is_empty() && FileAccess::exists(_air_cache_spec.path)) {
+		Ref<FileAccess> air_file = FileAccess::open(_air_cache_spec.path, FileAccess::READ);
+		if (air_file.is_valid()) {
+			const uint64_t air_len = air_file->get_length();
+			if (air_len > 0 && air_len <= 64ull * 1024ull * 1024ull) {
+				Vector<uint8_t> air_bytes = air_file->get_buffer(air_len);
+				if (uint64_t(air_bytes.size()) == air_len) {
+					dispatch_data_t binary = dispatch_data_create(air_bytes.ptr(), air_bytes.size(), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+					NS::Error *bin_err = nullptr;
+					_library = NS::TransferPtr(_device->newLibrary(binary, &bin_err));
+					dispatch_release(binary);
+					if (_library && bin_err == nullptr) {
+						_error.reset();
+						_air_cache_hit.store(true, std::memory_order_release);
+						_load_count.fetch_add(1, std::memory_order_relaxed);
+						total_lazy_libraries_loaded.fetch_add(1, std::memory_order_relaxed);
+						_loaded = true;
+						_has_library_atomic.store(true, std::memory_order_release);
+						_loaded_atomic.store(true, std::memory_order_release);
+						return;
+					}
+					_library.reset();
+				}
+			}
+			// Remove corrupt or incompatible cached metallib and fall back to MSL compile.
+			DirAccess::remove_absolute(_air_cache_spec.path);
+		}
+	}
+#endif
 	LocalVector<uint8_t> decompressed_scratch;
 	const uint8_t *source_ptr = nullptr;
 	if ((_compression_flags & RenderingShaderContainer::COMPRESSION_FLAG_ZSTD) != 0) {
@@ -1112,7 +1161,12 @@ NS::SharedPtr<MTL::Library> MDLazyLibrary::acquire_library() {
 bool MDLazyLibrary::release_loaded_library() {
 	NS::SharedPtr<MTL::Library> dropped;
 	{
-		std::unique_lock<std::shared_mutex> lock(_mu);
+		// Never block the render/main thread on an in-flight async/worker Metal compile;
+		// opportunistic eviction simply skips busy libraries and retries on the next sweep.
+		std::unique_lock<std::shared_mutex> lock(_mu, std::try_to_lock);
+		if (!lock.owns_lock()) {
+			return false;
+		}
 		if (!_library) {
 			if (_async_in_flight.load(std::memory_order_acquire)) {
 				_async_cancelled.store(true, std::memory_order_release);
@@ -1141,6 +1195,35 @@ bool MDLazyLibrary::is_library_loaded() const {
 uint32_t MDLazyLibrary::get_stored_source_bytes() const {
 	std::shared_lock<std::shared_mutex> lock(_mu);
 	return uint32_t(_compressed_source.size());
+}
+
+bool MDLazyLibrary::copy_decompressed_source(Vector<uint8_t> &r_out) const {
+	std::shared_lock<std::shared_mutex> lock(_mu);
+	if (_source_size == 0 || _compressed_source.is_empty()) {
+		return false;
+	}
+	if ((_compression_flags & RenderingShaderContainer::COMPRESSION_FLAG_ZSTD) != 0) {
+		if (_decompressed_size == 0 || _source_size > _decompressed_size) {
+			return false;
+		}
+		Vector<uint8_t> scratch;
+		scratch.resize(_decompressed_size);
+		const int64_t written = Compression::decompress(scratch.ptrw(), _decompressed_size, _compressed_source.ptr(), _compressed_source.size(), Compression::MODE_ZSTD);
+		if (written != int64_t(_decompressed_size)) {
+			return false;
+		}
+		if (_source_size < _decompressed_size) {
+			scratch.resize(_source_size);
+		}
+		r_out = std::move(scratch);
+		return true;
+	}
+	if (_source_size > uint32_t(_compressed_source.size())) {
+		return false;
+	}
+	r_out.resize(_source_size);
+	memcpy(r_out.ptrw(), _compressed_source.ptr(), _source_size);
+	return true;
 }
 
 MTL::Library *MDLazyLibrary::get_library() {
