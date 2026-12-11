@@ -8230,6 +8230,7 @@ RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_uniform_set_r
 			p_transfers[result.transfer_count++] = transfer;
 		}
 	}
+	_track_native_disposal_uniform_set_use(p_uniform_set);
 
 	const auto &previous = draw_list.state.sets[p_index];
 	result.state_changed = p_index > draw_list.state.set_count || previous.uniform_set_driver_id != uniform_set->driver_id || previous.bound || previous.uniform_set_format != uniform_set->format || previous.uniform_set != p_uniform_set;
@@ -8261,6 +8262,54 @@ RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_uniform_set_r
 	result.state_accepted = true;
 	result.capture_complete = p_capture;
 	return result;
+}
+
+void RenderingDevice::_track_native_disposal_uniform_set_use(RID p_uniform_set) {
+	if (p_uniform_set.is_null() || frames.is_empty() || uint32_t(frame) >= frames.size()) {
+		return;
+	}
+	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
+	if (!uniform_set || !uniform_set->driver_id) {
+		return;
+	}
+	// Ordinary descriptor sets stay on the conservative retirement path. This
+	// ledger is only for a request-qualified SET with its exact physical cell.
+	if (!uniform_set->qualification_return || uniform_set->native_disposal.cell.is_valid() || uniform_set->native_external_access ||
+			uniform_set->native_immutable_holds || uniform_set->native_immutable_retire_requested || uniform_set->qualification_users ||
+			!uniform_set->production_output_dependencies.is_empty() || uniform_set->production_disposal_uses) {
+		return;
+	}
+	auto *cell = uniform_set->qualification_return;
+	if (!cell->rid || cell->rid != p_uniform_set.get_id() || !cell->serial || cell->uses.size() || cell->dependent_children.load()) {
+		return;
+	}
+	const auto *first_use = cell->production_uses;
+	const auto *owner = first_use ? first_use->request : nullptr;
+	const uint64_t owner_serial = first_use ? first_use->request_serial : 0;
+	if (!owner || !owner_serial) {
+		return;
+	}
+	for (const auto *dependency : uniform_set->qualification_dependencies) {
+		if (!dependency || !dependency->production_uses) {
+			return;
+		}
+		for (auto *use = dependency->production_uses; use; use = use->next) {
+			if (use->request != owner || use->request_serial != owner_serial || !use->same_physical() || !use->linked()) {
+				return;
+			}
+		}
+	}
+	for (const Frame::NativeUniformSetUse &use : frames[frame].native_uniform_set_uses) {
+		if (use.driver_id == uniform_set->driver_id && use.physical_cell == cell && use.rid == p_uniform_set.get_id() &&
+				use.qualification_serial == cell->serial && use.owner == owner && use.owner_serial == owner_serial && use.frame_epoch == frames[frame].qualification_epoch) {
+			return;
+		}
+	}
+	if (frames[frame].native_uniform_set_uses.size() >= 128) {
+		frames[frame].native_uniform_set_use_tracking_overflow = true;
+		return;
+	}
+	frames[frame].native_uniform_set_uses.push_back({ uniform_set->driver_id, cell, p_uniform_set.get_id(), cell->serial, owner, owner_serial, frames[frame].qualification_epoch });
 }
 
 void RenderingDevice::draw_list_bind_vertex_array(DrawListID p_list, RID p_vertex_array) {
@@ -9484,6 +9533,7 @@ void RenderingDevice::raytracing_list_bind_uniform_set(RaytracingListID p_list, 
 	ERR_FAIL_NULL(uniform_set);
 	ERR_FAIL_COND_MSG(_native_immutable_uniform_set_writes(*uniform_set), "An immutable native backing cannot be bound for shader writes.");
 	ERR_FAIL_COND((!uniform_set->qualification_dependencies.is_empty() || uniform_set->qualification_return) && !qualification_recording);
+	_track_native_disposal_uniform_set_use(p_uniform_set);
 
 #ifdef DEBUG_ENABLED
 	// Validate the acceleration structures.
@@ -9774,6 +9824,7 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 	ERR_FAIL_NULL(uniform_set);
 	ERR_FAIL_COND_MSG(_native_immutable_uniform_set_writes(*uniform_set), "An immutable native backing cannot be bound for shader writes.");
 	ERR_FAIL_COND((!uniform_set->qualification_dependencies.is_empty() || uniform_set->qualification_return) && !qualification_recording && !_production_resource_permitted(p_uniform_set));
+	_track_native_disposal_uniform_set_use(p_uniform_set);
 
 	if (p_index > compute_list.state.set_count) {
 		compute_list.state.set_count = p_index;
@@ -13797,6 +13848,8 @@ Error RenderingDevice::_native_disposal_maintenance_step(const NativeDisposalBud
 			draw_graph.begin(true);
 			f.native_height_ranges.clear();
 			f.qualification_epoch = next_qualification_frame_epoch++;
+			f.native_uniform_set_uses.clear();
+			f.native_uniform_set_use_tracking_overflow = false;
 			if (cursor.in_place_no_disposal) {
 				bool all_frames_idle = true;
 				for (const auto &slot_frame : frames) {
@@ -14209,6 +14262,10 @@ Error RenderingDevice::_native_disposal_stall_step(uint32_t p_frame) {
 					}
 				}
 			}
+			// The submitted command buffer is no longer in flight. Drop the
+			// per-epoch SET identities before this frame slot can be reused.
+			f.native_uniform_set_uses.clear();
+			f.native_uniform_set_use_tracking_overflow = false;
 		}
 		cursor.ready = false;
 		cursor.phase = 4;
@@ -16050,6 +16107,8 @@ Error RenderingDevice::_begin_frame(bool p_presented, bool p_nonblocking) {
 	}
 
 	frames[frame].native_height_ranges.clear();
+	frames[frame].native_uniform_set_uses.clear();
+	frames[frame].native_uniform_set_use_tracking_overflow = false;
 	frames[frame].qualification_epoch = next_qualification_frame_epoch++;
 	// A refused free retained its exact original owner and edges. Retry only
 	// after a real frame return, in a fresh recording epoch with no old ticket

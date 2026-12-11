@@ -3939,6 +3939,31 @@ Error RenderingDevice::_production_mq_drain_owned_disposals_step(const GDExtensi
 	auto owns_set = [&](const UniformSet &set) -> bool {
 		return owns_disposal(set.production_disposal_uses, 4, set.driver_id.id) || owns_qual_return(set.qualification_return);
 	};
+	auto selective_set_only = [&](const UniformSet &set) -> bool {
+		auto *cell = set.qualification_return;
+		if (!cell || !owns_qual_return(cell) || set.native_disposal.cell.is_valid() || set.native_external_access || set.native_immutable_holds ||
+				set.qualification_users ||
+				!set.production_output_dependencies.is_empty() || set.production_disposal_uses || !cell->rid || !cell->serial ||
+				!cell->uses.is_empty() || cell->dependent_children.load()) {
+			return false;
+		}
+		for (auto *use = cell->production_uses; use; use = use->next) {
+			if (use->physical != cell || use->request != &p_request || use->request_serial != p_request.serial || !use->same_physical()) {
+				return false;
+			}
+		}
+		for (auto *dependency : set.qualification_dependencies) {
+			if (!dependency || !dependency->production_uses) {
+				return false;
+			}
+			for (auto *use = dependency->production_uses; use; use = use->next) {
+				if (use->request != &p_request || use->request_serial != p_request.serial || !use->same_physical()) {
+					return false;
+				}
+			}
+		}
+		return true;
+	};
 
 	auto owns_fb = [&](const GDExtensionDeviceExit::QualificationPhysicalReturn *p_phys) -> bool {
 		if (!p_phys) {
@@ -4023,16 +4048,66 @@ Error RenderingDevice::_production_mq_drain_owned_disposals_step(const GDExtensi
 
 	const uint32_t initial_passes = r_usage.passes;
 	bool any_owned = false;
-	for (uint32_t fi = 0; fi < frames.size() && !any_owned; ++fi) {
-		any_owned = frame_has_owned(frames[fi]);
+	bool selective_set_dependencies = true;
+	LocalVector<Frame::NativeUniformSetUse> owned_set_identities;
+	for (const Frame &f : frames) {
+		any_owned |= frame_has_owned(f);
+		for (auto *elem = f.uniform_sets_to_dispose_of.front(); elem; elem = elem->next()) {
+			const UniformSet &set = elem->get();
+			if (!owns_set(set)) {
+				continue;
+			}
+			if (!selective_set_only(set)) {
+				selective_set_dependencies = false;
+				continue;
+			}
+			auto *cell = set.qualification_return;
+			owned_set_identities.push_back({ set.driver_id, cell, cell->rid, cell->serial, &p_request, p_request.serial, 0 });
+		}
 	}
 	if (!any_owned) {
 		return OK;
 	}
+	// A SET can be consumed by a command list on a different frame slot than
+	// the slot that owns its logical disposal. Track only exact driver SET IDs
+	// recorded in that frame. If the bounded ledger overflows, preserve the old
+	// conservative all-frame wait rather than risking an early return.
+	auto frame_uses_owned_set = [&](const Frame &p_frame) {
+		for (const Frame::NativeUniformSetUse &used : p_frame.native_uniform_set_uses) {
+			for (const Frame::NativeUniformSetUse &owned : owned_set_identities) {
+				if (used.driver_id == owned.driver_id && used.physical_cell == owned.physical_cell && used.rid == owned.rid &&
+						used.qualification_serial == owned.qualification_serial && used.owner == owned.owner && used.owner_serial == owned.owner_serial) {
+					return true;
+				}
+			}
+		}
+		return p_frame.native_uniform_set_use_tracking_overflow;
+	};
+	auto frame_has_open_owned_set_use = [&](const Frame &p_frame) {
+		for (const Frame::NativeUniformSetUse &used : p_frame.native_uniform_set_uses) {
+			for (const Frame::NativeUniformSetUse &owned : owned_set_identities) {
+				if (used.driver_id == owned.driver_id && used.physical_cell == owned.physical_cell && used.rid == owned.rid &&
+						used.qualification_serial == owned.qualification_serial && used.owner == owned.owner && used.owner_serial == owned.owner_serial) {
+					if (!p_frame.fence_signaled && !(p_frame.maintenance_wait.phase == 4 && p_frame.maintenance_wait.fence_returned)) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	};
+	for (const Frame &f : frames) {
+		if (frame_has_open_owned_set_use(f)) {
+			return ERR_BUSY;
+		}
+	}
 	for (uint32_t fi = 0; fi < frames.size(); ++fi) {
-		if (frames[fi].fence_signaled ||
+		if ((frames[fi].fence_signaled ||
 				(frames[fi].maintenance_wait.phase == 4 && frames[fi].maintenance_wait.fence_returned &&
-						!frames[fi].download_buffer_get_data_requests.is_empty())) {
+						!frames[fi].download_buffer_get_data_requests.is_empty())) && (!selective_set_dependencies || frame_has_owned(frames[fi]) || frame_uses_owned_set(frames[fi]))) {
+			if (!frame_has_owned(frames[fi]) && !frame_uses_owned_set(frames[fi])) {
+				continue;
+			}
 			const Error poll_err = _native_disposal_stall_step(fi);
 			if (poll_err != OK) {
 				return poll_err;

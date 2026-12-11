@@ -2021,6 +2021,134 @@ struct Access {
 		REQUIRE(e.registry->production_close(attachment).native_error == OK);
 		return observed;
 	}
+	enum class SetFrameDependency {
+		UNRELATED_BUSY,
+		DISPOSAL_SLOT_BUSY,
+		ACTUAL_USE_SLOT_BUSY,
+	};
+	static void owned_set_retire_independently_of_busy_slot(SetFrameDependency dependency) {
+		using namespace GDExtensionDeviceExit;
+		Enrollment e;
+		e.driver.complete = true;
+		auto *request = owned_setup(e, true);
+		REQUIRE(request != nullptr);
+		const GDExtensionProductionRequestRefV1 ref{ Enrollment::INSTANCE, request->serial };
+		const GDExtensionProductionAttachmentRefV1 attachment{ Enrollment::INSTANCE, request->attachment->serial };
+		e.rd.frames.resize(3);
+		for (uint32_t slot = 1; slot < 3; ++slot) {
+			e.rd.frames[slot].qualification_epoch = slot + 1;
+			e.rd.frames[slot].fence = RDD::FenceID(93);
+		}
+		e.rd.next_qualification_frame_epoch = 4;
+		const bool used_on_other_slot = dependency == SetFrameDependency::ACTUAL_USE_SLOT_BUSY;
+		const bool should_wait = dependency != SetFrameDependency::UNRELATED_BUSY;
+		if (used_on_other_slot) {
+			// A pre-append auxiliary dispatch can use a qualified SET without
+			// leaving a production graph membership on its creating request.
+			e.rd.production_output_fast_refresh.aux_pre_append_active = true;
+			const auto list = e.rd.compute_list_begin();
+			REQUIRE(list != RenderingDevice::ComputeListID(RenderingDevice::INVALID_ID));
+			e.rd.compute_list_bind_compute_pipeline(list, e.original_pipeline);
+			e.rd.compute_list_bind_uniform_set(list, request->resources[2].primary, 0);
+			const uint32_t push[] = { 7, 11, 13, 17 };
+			e.rd.compute_list_set_push_constant(list, push, sizeof(push));
+			e.rd.compute_list_dispatch(list, 2, 3, 4);
+			e.rd.compute_list_end();
+			e.rd.production_output_fast_refresh.aux_pre_append_active = false;
+			REQUIRE(e.rd._end_frame(true) == OK);
+			REQUIRE(e.rd._execute_frame(false) == OK);
+			REQUIRE(e.driver.dispatches == 1);
+			REQUIRE(e.driver.set_binds == 1);
+			REQUIRE(e.rd.frames[0].fence_signaled);
+			REQUIRE(e.rd.frames[0].chain_reports.size() == 1);
+			REQUIRE(e.rd.frames[0].chain_reports[0].calls.size() == 1);
+			REQUIRE(request->graph_count == 0);
+		}
+		e.rd.frame = 1;
+		REQUIRE(e.registry->production_cancel(ref).native_error == OK);
+		turn(e, *request, ProductionControlKind::OBSERVE, budget(1, 1));
+		auto &physical = request->resources[2].owned_physical;
+		REQUIRE(physical.enqueued);
+		REQUIRE(physical.frame_slot == 1);
+		REQUIRE(physical.frame_epoch == e.rd.frames[1].qualification_epoch);
+		REQUIRE(physical.free_event == 0);
+		REQUIRE(e.rd.frames[1].uniform_sets_to_dispose_of.size() == 1);
+
+		// Slots 0 and 1 are submitted. Keep one exact native source incomplete.
+		e.rd.frame = 2;
+		for (uint32_t slot = used_on_other_slot ? 1 : 0; slot < 2; ++slot) {
+			const uint64_t serial = slot + 17;
+			RDD::NativeCallFact call;
+			call.serial = serial;
+			call.completion_serial = serial + 1000;
+			call.queue_index = 1;
+			call.issue = RDD::IssueFact::KnownAccepted;
+			call.completion = RDD::CompletionCapability::Fence;
+			RDD::QueueCallReport report;
+			report.issued = true;
+			report.native_issue_count = 1;
+			report.submission_serial = serial + 2000;
+			report.calls.push_back(call);
+			e.rd.frames[slot].chain_reports.push_back(report);
+			e.rd.frames[slot].fence_signaled = true;
+		}
+		const uint32_t busy_slot = dependency == SetFrameDependency::DISPOSAL_SLOT_BUSY ? 1 : 0;
+		e.driver.hidden_serial = e.rd.frames[busy_slot].chain_reports[0].calls[0].serial;
+		e.driver.hidden_ready = false;
+
+		const auto before = e.driver.set_frees;
+		const auto allowance = budget(16, 16);
+		RenderingDevice::NativeDisposalBudget native{ allowance.receipts, allowance.passes, allowance.deadline_micros };
+		RenderingDevice::NativeDisposalUsage used;
+		{
+			BudgetDriverGuard guard(e.driver);
+			const Error result = e.rd._production_mq_drain_owned_disposals_step(*request, nullptr, 0, native, used);
+			CHECK(result == (should_wait ? ERR_BUSY : OK));
+		}
+		CHECK(used.passes <= native.passes);
+		CHECK(e.driver.set_frees == before + (should_wait ? 0u : 1u));
+		CHECK((physical.free_event != 0) == !should_wait);
+		CHECK(e.rd.frames[1].uniform_sets_to_dispose_of.is_empty() == !should_wait);
+		if (!should_wait) {
+			CHECK(e.rd.frames[0].fence_signaled);
+			CHECK_FALSE(e.rd.frames[0].chain_reports[0].calls[0].source_owner_returned);
+		}
+
+		// Complete both slots through the original stall path before fixture teardown.
+		e.driver.hidden_ready = true;
+		CHECK(e.rd._native_disposal_stall_step(0) == OK);
+		CHECK(e.rd._native_disposal_stall_step(1) == OK);
+		auto fresh = budget(16, 16);
+		RenderingDevice::NativeDisposalBudget cleanup{ fresh.receipts, fresh.passes, fresh.deadline_micros };
+		RenderingDevice::NativeDisposalUsage cleanup_used;
+		{
+			BudgetDriverGuard guard(e.driver);
+			REQUIRE(e.rd._production_mq_drain_owned_disposals_step(*request, nullptr, 0, cleanup, cleanup_used) == OK);
+		}
+		CHECK(e.driver.set_frees == before + 1);
+		REQUIRE(physical.free_event != 0);
+
+		// The additional slots only model submitted work. Restore the original
+		// one-slot command pool before testing the logical return and release.
+		for (uint32_t slot = 0; slot < 2; ++slot) {
+			REQUIRE_FALSE(e.rd.frames[slot].fence_signaled);
+			REQUIRE(e.rd.frames[slot].maintenance_wait.fence_returned);
+			REQUIRE(e.rd.frames[slot].chain_reports[0].calls[0].source_owner_returned);
+		}
+		REQUIRE(e.rd.frames[1].uniform_sets_to_dispose_of.is_empty());
+		e.rd.frame = 0;
+		e.rd.frames.resize(1);
+		if (used_on_other_slot) {
+			REQUIRE(e.rd._begin_frame(false, true) == OK);
+		}
+		turn(e, *request, ProductionControlKind::OBSERVE, budget());
+		CHECK(request->resources[2].returned);
+		CHECK_FALSE(request->returns[2].pending);
+		REQUIRE(return_owned_storage(e, *request, 1));
+		REQUIRE(finish_owned_maintenance(e, *request, budget()));
+		REQUIRE(turn(e, *request, ProductionControlKind::RELEASE, budget()).owner_return.native_error == OK);
+		REQUIRE(e.registry->production_close(attachment).native_error == OK);
+	}
 	static void owned_set_dispatch(uint32_t logical_use = 0, bool honors_barriers = false) {
 		using namespace GDExtensionDeviceExit;
 		Enrollment e;
@@ -10013,6 +10141,21 @@ TEST_CASE("[ProductionNativeObserve][OwnSetSelective] original SET return preser
 	const auto expected = Access::own_set_with_ordinary_disposal(true);
 	const auto actual = Access::own_set_with_ordinary_disposal(false);
 	CHECK(actual == expected);
+}
+
+TEST_CASE("[ProductionNativeObserve][OwnSetFrame] SET return progresses while an unrelated slot is busy") {
+	using Access = TestProductionNativeObserve::Access;
+	Access::owned_set_retire_independently_of_busy_slot(Access::SetFrameDependency::UNRELATED_BUSY);
+}
+
+TEST_CASE("[ProductionNativeObserve][OwnSetFrame] SET return waits for its own submitted frame") {
+	using Access = TestProductionNativeObserve::Access;
+	Access::owned_set_retire_independently_of_busy_slot(Access::SetFrameDependency::DISPOSAL_SLOT_BUSY);
+}
+
+TEST_CASE("[ProductionNativeObserve][OwnSetFrame] SET return waits for a dispatch on a different submitted frame") {
+	using Access = TestProductionNativeObserve::Access;
+	Access::owned_set_retire_independently_of_busy_slot(Access::SetFrameDependency::ACTUAL_USE_SLOT_BUSY);
 }
 
 TEST_CASE("[ProductionNativeObserve][BUG-69] ordinary _stall_for_frame retains unretained production frame sources before fence recycle") {

@@ -2939,6 +2939,20 @@ private:
 		LocalVector<RDD::BufferID> download_buffer_staging_buffers;
 		LocalVector<RDD::BufferCopyRegion> download_buffer_copy_regions;
 		LocalVector<BufferGetDataRequest> download_buffer_get_data_requests;
+		// Native SETs consumed by lists submitted in this frame. Request-owned
+		// retirement uses this authenticated list to avoid waiting on unrelated
+		// frame slots.
+		struct NativeUniformSetUse {
+			RDD::UniformSetID driver_id;
+			const void *physical_cell = nullptr;
+			uint64_t rid = 0;
+			uint64_t qualification_serial = 0;
+			const GDExtensionDeviceExit::ProductionRequest *owner = nullptr;
+			uint64_t owner_serial = 0;
+			uint64_t frame_epoch = 0;
+		};
+		LocalVector<NativeUniformSetUse> native_uniform_set_uses;
+		bool native_uniform_set_use_tracking_overflow = false;
 
 		// Pending asynchronous data transfer for textures.
 		LocalVector<RDD::BufferID> download_texture_staging_buffers;
@@ -3062,6 +3076,7 @@ private:
 	Error _fail_frame_issue(Error p_error);
 	void _seal_buffer_readback_records();
 	void _observe_buffer_readback_issue(uint32_t p_slot, RDD::CommandBufferID p_command_buffer, Error p_error, const RDD::QueueCallReport &p_report);
+	void _track_native_disposal_uniform_set_use(RID p_uniform_set);
 
 	uint64_t texture_memory = 0;
 	uint64_t buffer_memory = 0;
