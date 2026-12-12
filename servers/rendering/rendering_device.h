@@ -3014,6 +3014,7 @@ private:
 		uint64_t index = 0;
 	};
 
+	void _insert_recorded_timestamp(const String &p_name);
 	uint32_t max_timestamp_query_elements = 0;
 
 	int frame = 0;

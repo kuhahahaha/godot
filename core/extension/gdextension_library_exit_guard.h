@@ -1334,6 +1334,7 @@ public:
 	GDExtensionDeviceSessionResultV1 production_prepare_readback_v2(GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, uint32_t slot, uint32_t expected_contract = 2);
 	GDExtensionDeviceSessionResultV1 production_read_revision(ProductionPhysicalContextRef, GDExtensionProductionRequestRefV1, uint64_t *);
 	GDExtensionDeviceSessionResultV1 production_append_v2(ProductionPhysicalContextRef context, GDExtensionProductionRequestRefV1 ref, uint64_t ordinal, uint64_t revision, GDExtensionProductionAppendV2 *out, uint32_t expected_contract = 2);
+	void production_begin_simulation_timestamp(ProductionPhysicalContextRef, GDExtensionProductionRequestRefV1, uint32_t);
 	GDExtensionDeviceSessionResultV1 production_close_segment_v2(ProductionPhysicalContextRef context, GDExtensionProductionRequestRefV1 ref, GDExtensionProductionSegmentV2 *out, uint32_t expected_contract = 2);
 	GDExtensionDeviceSessionResultV1 production_record_consume_v2(GDExtensionProductionRequestRefV1 ref, uint64_t serial, GDExtensionProductionRecordReportV2 *out, uint32_t expected_contract = 2);
 	GDExtensionDeviceSessionResultV1 production_stage_output_plan_with_predecessor_v2(GDExtensionProductionRequestRefV1, const GDExtensionProductionOutputPlanV2 *, const GDExtensionProductionServiceBudgetV1 *, const GDExtensionProductionServiceBudgetV1 *);

@@ -76,6 +76,10 @@ struct Registry::ProductionPhysicalFrame {
 	uint64_t serial = 0, control = 0;
 	uint32_t append_calls = 0;
 	uint64_t scene_occurrence = 0;
+	int profile_frame = -1;
+	uint64_t profile_epoch = 0;
+	uint32_t profile_id = 0;
+	uint32_t profile_graph_begin = 0;
 };
 thread_local Registry::ProductionPhysicalFrame *Registry::production_physical_frame = nullptr;
 
@@ -818,7 +822,15 @@ Error Registry::production_record_receive_locked(ProductionRequest &request, Ren
 				request.control.output.record_pause = request.control.output.append.state == GDEXTENSION_PRODUCTION_KNOWN_PREFIX_V1 ? ProductionRecordPause::UPLOAD_PREFIX : frame.append_calls >= append_limit ? ProductionRecordPause::APPEND_LIMIT
 																																																				: ProductionRecordPause::SCOPE_RETURN;
 			}
+			const bool profile_progress = frame.profile_frame >= 0 && request.graph_count > frame.profile_graph_begin;
 			unlock_mutex_for_call();
+			if (profile_progress && frame.profile_frame == device.frame && uint32_t(device.frame) < device.frames.size() &&
+					frame.profile_epoch == device.frames[device.frame].qualification_epoch &&
+					device._recording_error() == OK && !device.compute_list.active && !device.draw_list.active &&
+					!device.raytracing_list.active &&
+					device.frames[device.frame].timestamp_count < device.max_timestamp_query_elements) {
+				device._insert_recorded_timestamp("ange_vfx_sim_e_" + itos(frame.profile_id));
+			}
 			if (frame.scene_occurrence) {
 				relock_mutex_after_call();
 				for (uint32_t i = 0; i < request.action_count; ++i) {
@@ -2134,6 +2146,32 @@ GDExtensionDeviceSessionResultV1 Registry::production_close_segment(ProductionPh
 		*out = production_legacy_projection(value, begin);
 	}
 	return result;
+}
+
+void Registry::production_begin_simulation_timestamp(ProductionPhysicalContextRef context, GDExtensionProductionRequestRefV1 ref, uint32_t profile_id) {
+	Lock lock(*this);
+	ProductionRequest *request = nullptr;
+	RenderingDevice *device = nullptr;
+	if (profile_id >= 64 || production_physical_request_locked(context, ref, request, device, true) != OK) {
+		return;
+	}
+	auto &scope = *production_physical_frame;
+	if (request->next_action >= request->action_count || scope.profile_frame >= 0 ||
+			uint32_t(device->frame) >= device->frames.size() ||
+			device->_recording_error() != OK || device->compute_list.active ||
+			device->draw_list.active || device->raytracing_list.active) {
+		return;
+	}
+	const auto &gpu_frame = device->frames[device->frame];
+	if (!gpu_frame.timestamp_pool || gpu_frame.timestamp_count >= device->max_timestamp_query_elements ||
+			device->max_timestamp_query_elements - gpu_frame.timestamp_count < 2) {
+		return;
+	}
+	scope.profile_frame = device->frame;
+	scope.profile_epoch = gpu_frame.qualification_epoch;
+	scope.profile_id = profile_id;
+	scope.profile_graph_begin = request->graph_count;
+	device->_insert_recorded_timestamp("ange_vfx_sim_b_" + itos(profile_id));
 }
 
 GDExtensionDeviceSessionResultV1 Registry::production_close_segment_v2(ProductionPhysicalContextRef context, GDExtensionProductionRequestRefV1 ref, GDExtensionProductionSegmentV2 *out, uint32_t expected_contract) {

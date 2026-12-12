@@ -8303,6 +8303,18 @@ typedef GDExtensionDeviceSessionResultV1 (*GDExtensionInterfaceDeviceSessionProd
 typedef GDExtensionDeviceSessionResultV1 (*GDExtensionInterfaceDeviceSessionProductionAppendV2)(GDExtensionProductionPhysicalContextRefV1 physical_context, GDExtensionProductionRequestRefV1 request, uint64_t action_ordinal, uint64_t revision, GDExtensionProductionAppendV2 *out_append);
 
 /**
+ * @name device_session_production_begin_simulation_timestamp_v1
+ * @since 4.7
+ *
+ * Starts an optional GPU simulation timestamp in the original protected RECORD callback. Core writes the paired timestamp at protected return after closing the original lists. A profile sample never affects recording, segment ownership, or result publication.
+ *
+ * @param physical_context The current protected RECORD context.
+ * @param request The exact request owned by that context.
+ * @param profile_id Per-frame profiling identifier in the range 0 to 63.
+ */
+typedef void (*GDExtensionInterfaceDeviceSessionProductionBeginSimulationTimestampV1)(GDExtensionProductionPhysicalContextRefV1 physical_context, GDExtensionProductionRequestRefV1 request, uint32_t profile_id);
+
+/**
  * @name device_session_production_close_segment_v2
  * @since 4.7
  *

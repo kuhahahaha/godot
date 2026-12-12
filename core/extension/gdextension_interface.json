@@ -25125,6 +25125,36 @@
             }
         },
         {
+            "name": "device_session_production_begin_simulation_timestamp_v1",
+            "since": "4.7",
+            "description": [
+                "Starts an optional GPU simulation timestamp in the original protected RECORD callback. Core writes the paired timestamp at protected return after closing the original lists. A profile sample never affects recording, segment ownership, or result publication."
+            ],
+            "arguments": [
+                {
+                    "name": "physical_context",
+                    "type": "GDExtensionProductionPhysicalContextRefV1",
+                    "description": [
+                        "The current protected RECORD context."
+                    ]
+                },
+                {
+                    "name": "request",
+                    "type": "GDExtensionProductionRequestRefV1",
+                    "description": [
+                        "The exact request owned by that context."
+                    ]
+                },
+                {
+                    "name": "profile_id",
+                    "type": "uint32_t",
+                    "description": [
+                        "Per-frame profiling identifier in the range 0 to 63."
+                    ]
+                }
+            ]
+        },
+        {
             "name": "device_session_production_close_segment_v2",
             "since": "4.7",
             "description": [

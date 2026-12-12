@@ -394,6 +394,28 @@ struct Access {
 			return OK;
 		}
 		uint32_t dispatches = 0, pipeline_binds = 0, pushed[4] = {};
+
+		bool simulation_timestamp_test = false;
+		uint32_t simulation_timestamp_writes = 0;
+		void command_timestamp_write(CommandBufferID, QueryPoolID p_pool, uint32_t p_index) override {
+			REQUIRE(simulation_timestamp_test);
+			CHECK(p_pool == QueryPoolID(1));
+			CHECK(p_index == simulation_timestamp_writes);
+			CHECK(dispatches == p_index);
+			++simulation_timestamp_writes;
+		}
+		void timestamp_query_pool_get_results(QueryPoolID p_pool, uint32_t p_count, uint64_t *r_results) override {
+			REQUIRE(simulation_timestamp_test);
+			CHECK(p_pool == QueryPoolID(1));
+			REQUIRE(p_count == 2);
+			r_results[0] = 1;
+			r_results[1] = 2;
+		}
+		void command_timestamp_query_pool_reset(CommandBufferID, QueryPoolID p_pool, uint32_t p_count) override {
+			REQUIRE(simulation_timestamp_test);
+			CHECK(p_pool == QueryPoolID(1));
+			CHECK(p_count == 2);
+		}
 		uint64_t limit_get(Limit limit) override {
 			CHECK((limit == LIMIT_MAX_PUSH_CONSTANT_SIZE || limit == LIMIT_MAX_BOUND_UNIFORM_SETS || limit == LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X || limit == LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_Y || limit == LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_Z));
 			return limit == LIMIT_MAX_PUSH_CONSTANT_SIZE ? 128 : 64;
@@ -7991,13 +8013,14 @@ struct Access {
 	static void bug186a_record_receive_gates_transient_disposal_busy() {
 		using namespace GDExtensionDeviceExit;
 		Enrollment e;
-		auto c = capacity(4);
-		c.requests = 2;
+		auto c = capacity(8);
+		c.requests = 3;
 		const auto att_ref = e.accept(c);
 		REQUIRE(att_ref.handle_serial != 0);
 
 		Request *r = nullptr;
 		Request *r_ctrl = nullptr;
+		Request *r_foreign = nullptr;
 		auto c_req = capacity(4);
 		c_req.requests = 1;
 		GDExtensionProductionCapacityV1 c_ctrl = {};
@@ -8005,6 +8028,7 @@ struct Access {
 		c_ctrl.requests = 1;
 		const GDExtensionProductionOperationV1 op{ production_dto_abi<GDExtensionProductionOperationV1>(), 18601, 1, 10, 11 };
 		const GDExtensionProductionOperationV1 op_ctrl{ production_dto_abi<GDExtensionProductionOperationV1>(), 18602, 1, 10, 11 };
+		const GDExtensionProductionOperationV1 op_foreign{ production_dto_abi<GDExtensionProductionOperationV1>(), 18603, 1, 10, 11 };
 		const GDExtensionProductionActionV2 row{ 0, 10, 0, 0, GDEXTENSION_PRODUCTION_MATERIAL_QUALIFICATION_V1, UINT32_MAX, 0, 0, GDEXTENSION_PRODUCTION_LIST_CLOSE_AFTER_V1, UINT32_MAX };
 		struct ReceiverState {
 			uint32_t calls = 0;
@@ -8021,6 +8045,7 @@ struct Access {
 			a->record_receiver_userdata = &state;
 			REQUIRE(e.registry->production_reserve_metadata_rows_locked(*a, op, c_req, { nullptr, &row }, 1, nullptr, 0, nullptr, 0, {}, 0, r, 2) == OK);
 			REQUIRE(e.registry->production_reserve_metadata_rows_locked(*a, op_ctrl, c_ctrl, {}, 0, nullptr, 0, nullptr, 0, {}, 0, r_ctrl, 2) == OK);
+			REQUIRE(e.registry->production_reserve_metadata_rows_locked(*a, op_foreign, c_req, { nullptr, &row }, 1, nullptr, 0, nullptr, 0, {}, 0, r_foreign, 2) == OK);
 		}
 		REQUIRE(r != nullptr);
 		REQUIRE(r->action_count == 1);
@@ -8028,6 +8053,9 @@ struct Access {
 		REQUIRE(r_ctrl->action_count == 0);
 		const GDExtensionProductionRequestRefV1 ref{ Enrollment::INSTANCE, r->serial };
 		const GDExtensionProductionRequestRefV1 ctrl_ref{ Enrollment::INSTANCE, r_ctrl->serial };
+		REQUIRE(r_foreign != nullptr);
+		REQUIRE(r_foreign->next_action < r_foreign->action_count);
+		const GDExtensionProductionRequestRefV1 foreign_ref{ Enrollment::INSTANCE, r_foreign->serial };
 
 		// 1. Transient disposal_active=1 with action_count > 0 && request.frozen=true (actual RD recording)
 		//    returns ERR_BUSY BEFORE invoking record_receiver (eliminating ERROR: Recording is transiently busy spam).
@@ -8095,10 +8123,79 @@ struct Access {
 		}
 		CHECK(state.calls == 4);
 
+		// The fake device queues graph metadata but never submits GPU work.
+		graph_initialize(e);
+		auto &gpu_frame = e.rd.frames[0];
+		gpu_frame.timestamp_pool = RDD::QueryPoolID(1);
+		e.rd.max_timestamp_query_elements = 2;
+		gpu_frame.timestamp_names.resize(2);
+		gpu_frame.timestamp_cpu_values.resize(2);
+
+		struct TimestampReceiverState {
+			Registry &registry;
+			GDExtensionProductionRequestRefV1 profile_request = {};
+		} profile{ *e.registry };
+		{
+			Registry::Lock lock(*e.registry);
+			r->attachment->record_receiver = [](void *p_userdata, GDExtensionProductionPhysicalContextRefV1 p_context, GDExtensionProductionRequestRefV1 p_request, const GDExtensionProductionOperationV1 *) {
+				auto &profile = *static_cast<TimestampReceiverState *>(p_userdata);
+				const auto requested = profile.profile_request.handle_serial ? profile.profile_request : p_request;
+				profile.registry.production_begin_simulation_timestamp(p_context, requested, 5);
+			};
+			r->attachment->record_receiver_userdata = &profile;
+		}
+
+		const auto receive_profile = [&](Request &p_request, uint64_t p_control, bool p_cleanup = false) {
+			Registry::Lock lock(*e.registry);
+			p_request.control.serial = p_control;
+			p_request.control.state = ProductionControlState::EXECUTING;
+			p_request.control.input.kind = ProductionControlKind::RECORD;
+			p_request.control.input.output_cancel = p_cleanup;
+			CHECK(e.registry->production_record_receive_locked(p_request, e.rd) == OK);
+			p_request.control.input.output_cancel = false;
+			p_request.control.state = ProductionControlState::OWNER_CONSUMED;
+		};
+		const auto graph_count_before = e.rd.draw_graph.qualification_command_count();
+		const auto check_refused = [&]() {
+			CHECK(gpu_frame.timestamp_count == 0);
+			CHECK(e.rd.draw_graph.qualification_command_count() == graph_count_before);
+		};
+
+		// Ready device and valid physical callback, but no remaining action.
+		receive_profile(*r_ctrl, 11);
+		check_refused();
+		const auto first_action = r->next_action;
+		r->frozen = true;
+		r->next_action = r->action_count;
+		receive_profile(*r, 12);
+		r->next_action = first_action;
+		check_refused();
+
+		// The same live request can run cleanup without append authority.
+		receive_profile(*r, 13, true);
+		check_refused();
+
+		// Another allocated request with pending work cannot borrow this callback's context.
+		profile.profile_request = foreign_ref;
+		receive_profile(*r, 14);
+		check_refused();
+
+		// The original context does admit a begin for pending work. This
+		// receiver performs no append, so no closing timestamp is emitted.
+		profile.profile_request = {};
+		receive_profile(*r, 15);
+		CHECK(gpu_frame.timestamp_count == 1);
+		CHECK(gpu_frame.timestamp_names[0] == "ange_vfx_sim_b_5");
+		CHECK(e.rd.draw_graph.qualification_command_count() == graph_count_before + 1);
+		r->frozen = false;
+
+
 		REQUIRE(e.registry->production_cancel(ctrl_ref).native_error == OK);
 		REQUIRE(e.registry->production_release(ctrl_ref).native_error == OK);
 		REQUIRE(e.registry->production_cancel(ref).native_error == OK);
 		REQUIRE(e.registry->production_release(ref).native_error == OK);
+		REQUIRE(e.registry->production_cancel(foreign_ref).native_error == OK);
+		REQUIRE(e.registry->production_release(foreign_ref).native_error == OK);
 		REQUIRE(e.registry->production_close(att_ref).native_error == OK);
 	}
 	static void bug186c_bidirectional_readback_and_natives_placement_and_reclaim() {
@@ -8417,7 +8514,7 @@ struct Access {
 		}
 	}
 
-	static void bug195a_dispatch_war_raw_waw_clean_split_and_alias_canonicalization() {
+	static void bug195a_dispatch_war_raw_waw_clean_split_and_alias_canonicalization(bool p_timestamp_cutoff = false) {
 		using namespace GDExtensionDeviceExit;
 		Enrollment e;
 		e.driver.allow_second_set = true;
@@ -8551,8 +8648,54 @@ struct Access {
 			REQUIRE(e.registry->production_freeze_rd_locked(*r, &e.rd) == OK);
 		}
 
+		if (p_timestamp_cutoff) {
+			e.driver.simulation_timestamp_test = true;
+			auto &gpu_frame = e.rd.frames[0];
+			gpu_frame.timestamp_pool = RDD::QueryPoolID(1);
+			e.rd.max_timestamp_query_elements = 2;
+			gpu_frame.timestamp_names.resize(2);
+			gpu_frame.timestamp_cpu_values.resize(2);
+			gpu_frame.timestamp_result_names.resize(2);
+			gpu_frame.timestamp_cpu_result_values.resize(2);
+			gpu_frame.timestamp_result_values.resize(2);
+
+			{
+				Registry::Lock lock(*e.registry);
+				att->opened = true;
+				att->record_receiver_userdata = &e;
+				att->record_receiver = [](void *p_userdata, GDExtensionProductionPhysicalContextRefV1 p_context, GDExtensionProductionRequestRefV1 p_request, const GDExtensionProductionOperationV1 *) {
+					auto &fixture = *static_cast<Enrollment *>(p_userdata);
+					uint64_t revision = 0;
+					REQUIRE(fixture.registry->production_read_revision(p_context, p_request, &revision).native_error == OK);
+					fixture.registry->production_begin_simulation_timestamp(p_context, p_request, 5);
+					GDExtensionProductionAppendV2 append = {};
+					REQUIRE(fixture.registry->production_append_v2(p_context, p_request, 0, revision, &append).native_error == OK);
+					CHECK(append.state == GDEXTENSION_PRODUCTION_APPENDED_V1);
+					CHECK(fixture.rd.compute_list.active);
+					CHECK(fixture.rd.frames[0].timestamp_count == 1);
+					// Return after LIST_CONTINUE. Only the original protected
+					// callback epilogue may close this still-live list.
+				};
+				r->control.serial = 1;
+				r->control.state = ProductionControlState::EXECUTING;
+				r->control.input.kind = ProductionControlKind::RECORD;
+				CHECK(e.registry->production_record_receive_locked(*r, e.rd) == OK);
+				r->control.state = ProductionControlState::OWNER_CONSUMED;
+			}
+			CHECK(r->next_action == 1);
+			CHECK_FALSE(r->compute_list_open);
+			CHECK_FALSE(e.rd.compute_list.active);
+			CHECK(r->control.output.record_pause == ProductionRecordPause::SCOPE_RETURN);
+			CHECK(r->control.output.segment.end_action_ordinal == 1);
+			REQUIRE(gpu_frame.timestamp_count == 2);
+			CHECK(gpu_frame.timestamp_names[0] == "ange_vfx_sim_b_5");
+			CHECK(gpu_frame.timestamp_names[1] == "ange_vfx_sim_e_5");
+		}
+
 		void *saved_frame = nullptr;
-		e.registry->test_push_production_physical_frame(19501, saved_frame);
+		if (!p_timestamp_cutoff) {
+			e.registry->test_push_production_physical_frame(19501, saved_frame);
+		}
 		const uint32_t initial_epoch = r->dispatch_barrier_epoch;
 		const uint32_t expected_epoch_delta[kActions] = {
 			1u, // 0: fresh open
@@ -8568,7 +8711,8 @@ struct Access {
 			7u, // 10: aliased WAW (slot 3 vs canon slot 1 written by slot 1)
 		};
 
-		for (uint32_t i = 0; i < kActions; ++i) {
+		const uint32_t hazard_dispatches = p_timestamp_cutoff ? 0u : kActions;
+		for (uint32_t i = 0; i < hazard_dispatches; ++i) {
 			const auto obs = effect(e, *r, i);
 			REQUIRE(obs.error == OK);
 			REQUIRE(obs.state == CheckedRecordAppend::State::Appended);
@@ -8581,22 +8725,22 @@ struct Access {
 			}
 			CHECK(r->compute_list_open == (i + 1u < kActions));
 		}
-		e.registry->test_pop_production_physical_frame(saved_frame);
+		if (!p_timestamp_cutoff) {
+			e.registry->test_pop_production_physical_frame(saved_frame);
+		}
 
-		// Flush RDG via execute_transfers to verify BUG-195A + BUG-199B:
-		// - Exactly 11 dispatches executed,
-		// - Exactly 1 compute pass / 1 pipeline bind (ZERO encoder splits or dead rebinds!),
-		// - Exactly 6 intra-pass compute memory barriers (6 genuine hazards, ZERO false barriers),
-		// - Exactly 11 uniform-set binds.
+		// Execute the original graph and verify driver order and exactly one compute pass.
 		REQUIRE(e.registry->production_cancel(ref).native_error == OK);
 		e.driver.complete = true;
 		execute_transfers(e, *r, true);
-		CHECK(e.driver.dispatches == kActions);
+		const uint32_t expected_dispatches = p_timestamp_cutoff ? 1u : kActions;
+		CHECK(e.driver.dispatches == expected_dispatches);
 		CHECK(e.driver.pipeline_binds == 1u);
 		CHECK(e.driver.compute_pass_begins == 1u);
 		CHECK(e.driver.compute_pass_ends == 1u);
-		CHECK(e.driver.compute_memory_barriers == 6u);
-		CHECK(e.driver.set_binds == kActions);
+		CHECK(e.driver.compute_memory_barriers == (p_timestamp_cutoff ? 0u : 6u));
+		CHECK(e.driver.set_binds == expected_dispatches);
+		CHECK(e.driver.simulation_timestamp_writes == (p_timestamp_cutoff ? 2u : 0u));
 
 		const auto observed_done = turn(e, *r, ProductionControlKind::OBSERVE, budget());
 		CHECK(observed_done.report.known_obligations > 0);
@@ -10250,7 +10394,7 @@ TEST_CASE("[ProductionNativeObserve][BUG-185B] O(1) request lookup, per-pool fre
 	TestProductionNativeObserve::Access::bug185b_o1_request_lookup_free_cursor_and_dedup_validation();
 }
 
-TEST_CASE("[ProductionNativeObserve][BUG-186A] production_record_receive_locked gates transient disposal_active ERR_BUSY before record_receiver while permitting cleanup") {
+TEST_CASE("[ProductionNativeObserve][BUG-186A][SimulationTimestamp] protected RECORD preserves disposal and timestamp admission") {
 	TestProductionNativeObserve::Access::bug186a_record_receive_gates_transient_disposal_busy();
 }
 
@@ -10264,6 +10408,10 @@ TEST_CASE("[ProductionNativeObserve][BUG-195D-1] PersistentSetCache O(1) LRU tou
 
 TEST_CASE("[ProductionAction][BUG-195A] compute-list hazard tracker splits cleanly on WAR/RAW/WAW and canonicalized aliases with zero dead rebinds") {
 	TestProductionNativeObserve::Access::bug195a_dispatch_war_raw_waw_clean_split_and_alias_canonicalization();
+}
+
+TEST_CASE("[ProductionAction][SimulationTimestamp] protected RECORD closes a continued list before its exact end timestamp") {
+	TestProductionNativeObserve::Access::bug195a_dispatch_war_raw_waw_clean_split_and_alias_canonicalization(true);
 }
 
 TEST_CASE("[ProductionNativeObserve][BUG-196A] O(1) RDG record command resolution and inverted linear frame admission preserve exact parity") {

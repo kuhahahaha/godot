@@ -453,6 +453,10 @@ GDExtensionDeviceSessionResultV1 device_session_production_append_v2(GDExtension
 	return Registry::get_singleton().production_append_v2(physical_context, request, action_ordinal, revision, out_append);
 }
 static_assert(std::is_same_v<decltype(&device_session_production_append_v2), GDExtensionInterfaceDeviceSessionProductionAppendV2>);
+void device_session_production_begin_simulation_timestamp_v1(GDExtensionProductionPhysicalContextRefV1 context, GDExtensionProductionRequestRefV1 request, uint32_t profile_id) {
+	Registry::get_singleton().production_begin_simulation_timestamp(context, request, profile_id);
+}
+static_assert(std::is_same_v<decltype(&device_session_production_begin_simulation_timestamp_v1), GDExtensionInterfaceDeviceSessionProductionBeginSimulationTimestampV1>);
 GDExtensionDeviceSessionResultV1 device_session_production_close_segment_v2(GDExtensionProductionPhysicalContextRefV1 physical_context, GDExtensionProductionRequestRefV1 request, GDExtensionProductionSegmentV2 *out_segment) {
 	return Registry::get_singleton().production_close_segment_v2(physical_context, request, out_segment);
 }
@@ -705,6 +709,7 @@ void register_production_interfaces() {
 	GDExtension::register_interface_function("device_session_production_prepare_readback_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_prepare_readback_v2));
 	GDExtension::register_interface_function("device_session_production_read_revision_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_read_revision_v1));
 	GDExtension::register_interface_function("device_session_production_append_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_append_v2));
+	GDExtension::register_interface_function("device_session_production_begin_simulation_timestamp_v1", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_begin_simulation_timestamp_v1));
 	GDExtension::register_interface_function("device_session_production_close_segment_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_close_segment_v2));
 	GDExtension::register_interface_function("device_session_production_record_consume_v2", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_record_consume_v2));
 	GDExtension::register_interface_function("device_session_production_observe_v3", reinterpret_cast<GDExtensionInterfaceFunctionPtr>(&device_session_production_observe_v3));
