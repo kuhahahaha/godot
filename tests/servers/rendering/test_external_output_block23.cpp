@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "core/config/project_settings.h"
+#include "core/io/dir_access.h"
 #include "core/extension/gdextension.h"
 #include "core/extension/gdextension_library_exit_guard.h"
 #include "core/extension/gdextension_production_request.h"
@@ -2881,8 +2882,7 @@ void main() { x[0] += 1u; }
 	CHECK(metal_driver->is_compute_archive_active());
 
 	// 3. Subsequent compilation within normal cap persists cleanly to fresh active archive.
-	metal_driver->test_set_archive_caps(RenderingDeviceDriverMetal::ARCHIVE_MAX_DISK_BYTES,
-			RenderingDeviceDriverMetal::COMPUTE_ARCHIVE_MAX_DISK_BYTES);
+	metal_driver->test_set_archive_caps(64ull * 1024ull * 1024ull, 128ull * 1024ull * 1024ull);
 	const char *kComp2 = R"(#version 450
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) buffer B { uint x[]; };

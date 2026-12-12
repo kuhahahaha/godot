@@ -8258,7 +8258,7 @@ struct Access {
 
 	static void bug195d_persistent_set_lru_and_steady_state_reap() {
 		using namespace GDExtensionDeviceExit;
-		static_assert(ProductionAttachment::PERSISTENT_SET_MAX_LIVE == 16384u, "BUG-195D-1 cap");
+		static_assert(ProductionAttachment::PERSISTENT_SET_MAX_LIVE == 32768u, "BUG-195D-1 cap");
 		Enrollment e;
 		e.driver.allow_second_set = true;
 		auto c = capacity(4);
