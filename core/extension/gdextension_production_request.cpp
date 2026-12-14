@@ -3690,8 +3690,8 @@ Error Registry::production_poll_native_locked(ProductionRequest &r, RDD &driver,
 	return OK;
 }
 
-void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, bool p_allow_pure_compute_wait) {
-	production_persistent_sets_reap_and_retire_rt(&p_rd, false, !p_allow_pure_compute_wait);
+void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, ProductionObservation p_observation) {
+	production_persistent_sets_reap_and_retire_rt(&p_rd, false, p_observation == ProductionObservation::FRAME);
 	if (!p_rd.driver || p_rd.native_disposal_active || p_rd.frame_wait_draining || p_rd.render_thread_id != Thread::get_caller_id()) {
 		return;
 	}
@@ -3764,7 +3764,7 @@ void Registry::production_observe_completed_frames_rt(RenderingDevice &p_rd, boo
 			}
 			if (eligible) {
 				Error stall_err = p_rd._stall_for_frame(int(f), true);
-				if (stall_err == ERR_BUSY && p_allow_pure_compute_wait &&
+				if (stall_err == ERR_BUSY && p_observation == ProductionObservation::COMPUTE_PUMP &&
 						!slot.download_buffer_get_data_requests.is_empty() && p_rd.frames.size() >= 3 &&
 						p_rd.has_presented_frame && slot.swap_chains_to_present.is_empty() &&
 						slot.qualification_tickets.is_empty() && slot.download_texture_get_data_requests.is_empty()) {

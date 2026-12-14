@@ -30,6 +30,7 @@
 
 #include "rendering_shader_container_metal.h"
 
+#include "metal_compile_telemetry.h"
 #include "core/io/file_access.h"
 #include "core/io/marshalls.h"
 #include "core/os/os.h"
@@ -66,6 +67,14 @@ static void audit_offline_tool(const CharString &p_name, BitField<RenderingDevic
 }
 #endif
 
+// The SDK default may be newer than the profile supported by the reader.
+// Probe and compile with the same language version as the target device.
+static String metal_standard_argument(const MetalDeviceProfile &p_profile) {
+	uint32_t major, minor;
+	parse_msl_version(p_profile.features.msl_version, major, minor);
+	return vformat("-std=metal%d.%d", major, minor);
+}
+
 Error RenderingShaderContainerMetal::_initialize_toolchain_properties() {
 	if (compiler_props.is_valid()) {
 		return OK;
@@ -88,7 +97,7 @@ Error RenderingShaderContainerMetal::_initialize_toolchain_properties() {
 	Ref<FileAccess> source_file = FileAccess::create_temp(FileAccess::READ_WRITE, "godot_metal_properties", "metal", false, &source_error);
 	ERR_FAIL_COND_V(source_error != OK || source_file.is_null(), ERR_CANT_CREATE);
 	source_file->flush();
-	Vector<String> parts{ "-sdk", sdk, "metal", "-E", "-dM", "-x", "metal" };
+	Vector<String> parts{ "-sdk", sdk, "metal", "-E", "-dM", "-x", "metal", metal_standard_argument(*device_profile) };
 
 	switch (device_profile->platform) {
 		case MetalDeviceProfile::Platform::macOS: {
@@ -218,6 +227,7 @@ Error RenderingShaderContainerMetal::compile_metal_source(const char *p_source, 
 			}
 		}
 
+		args.push_back(metal_standard_argument(*device_profile));
 		append_compile_policy_arguments(args, p_stage_data);
 		args.push_back(source_file->get_path_absolute());
 		args.push_back("-o");
@@ -833,6 +843,7 @@ bool RenderingShaderContainerMetal::_set_code_from_spirv(const ReflectShader &p_
 			if (compiler_props.is_valid()) {
 				// Try to compile the Metal source code.
 				::Vector<uint8_t> library_data;
+				MetalCompileTelemetry::container_tool.fetch_add(1, std::memory_order_relaxed);
 				Error compile_err = compile_metal_source(source.c_str(), stage_data, library_data);
 				if (compile_err == OK) {
 					// If we successfully compiled to a `.metallib`, there are greater restrictions on target platforms,

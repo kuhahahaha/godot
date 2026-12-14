@@ -29,6 +29,8 @@
 /**************************************************************************/
 
 #include "rendering_device.h"
+#include "core/version.h"
+#include "servers/rendering/renderer_rd/shader_rd.h"
 #include "rendering_device.compat.inc"
 
 #ifdef TESTS_ENABLED
@@ -66,6 +68,10 @@
 
 #if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
 #include "servers/rendering/render_capture_test_hooks.h"
+#endif
+
+#ifdef METAL_ENABLED
+#include "drivers/metal/metal_compile_telemetry.h"
 #endif
 
 #ifdef MODULE_GLSLANG_ENABLED
@@ -417,15 +423,100 @@ static bool compute_container_cache_key(const RenderingDevice *p_rd, const Vecto
 		return false;
 	}
 	for (int i = 0; i < p_spirv.size(); ++i) {
-		const uint32_t st_meta[2] = { uint32_t(p_spirv[i].shader_stage), uint32_t(p_spirv[i].spirv.size()) };
+		const uint32_t st_meta[3] = { uint32_t(p_spirv[i].shader_stage), uint32_t(p_spirv[i].spirv.size()), uint32_t(p_spirv[i].dynamic_buffers.size()) };
 		if (ctx.update(reinterpret_cast<const uint8_t *>(st_meta), sizeof(st_meta)) != OK) {
 			return false;
 		}
 		if (!p_spirv[i].spirv.is_empty() && ctx.update(p_spirv[i].spirv.ptr(), size_t(p_spirv[i].spirv.size())) != OK) {
 			return false;
 		}
+		const Vector<uint64_t> &dynamic_buffers = p_spirv[i].dynamic_buffers;
+		if (!dynamic_buffers.is_empty() && ctx.update(reinterpret_cast<const uint8_t *>(dynamic_buffers.ptr()), dynamic_buffers.size() * sizeof(uint64_t)) != OK) {
+			return false;
+		}
 	}
 	return ctx.finish(r_key.data) == OK;
+}
+
+// Direct RenderingDevice shaders have no ShaderRD version or group. Keep
+// their baked stages in the same export directory, keyed independently of
+// the per-process RenderingDevice address used by the in-memory cache.
+#ifdef METAL_ENABLED
+static String direct_shader_file(const RenderingDevice *p_rd, const Sha256Key &p_key, const char *p_extension) {
+	if ((ShaderRD::get_shader_cache_res_dir().is_empty() && OS::get_singleton()->get_environment("ANGE_MTL_PIPELINE_CACHE") != "bake") || p_rd->get_device_api_name() != "Metal") {
+		return String();
+	}
+	const String target = String(GODOT_VERSION_FULL_CONFIG) + "_" + GODOT_VERSION_HASH + "_" + p_rd->get_device_pipeline_cache_uuid() + "_" + p_rd->get_device_name();
+	return "rd_" + target.sha256_text() + "_" + String::hex_encode_buffer(p_key.data, sizeof(p_key.data)) + p_extension;
+}
+
+static bool read_direct_shader(const String &p_name, Vector<uint8_t> &r_bytes) {
+	const String &root = ShaderRD::get_shader_cache_res_dir();
+	if (root.is_empty() || p_name.is_empty()) {
+		return false;
+	}
+	const String path = root.path_join(p_name);
+	if (!FileAccess::exists(path)) {
+		return false;
+	}
+	r_bytes = FileAccess::get_file_as_bytes(path);
+	return true;
+}
+
+static void bake_direct_shader(const String &p_name, const Vector<uint8_t> &p_bytes) {
+	if (p_name.is_empty() || p_bytes.is_empty() || OS::get_singleton()->get_environment("ANGE_MTL_PIPELINE_CACHE") != "bake") {
+		return;
+	}
+	const String &root = ShaderRD::get_shader_cache_user_dir();
+	ERR_FAIL_COND(root.is_empty());
+	static Mutex write_mutex;
+	MutexLock lock(write_mutex);
+	Ref<FileAccess> file = FileAccess::open(root.path_join(p_name), FileAccess::WRITE);
+	ERR_FAIL_COND(file.is_null() || !file->store_buffer(p_bytes));
+}
+#endif
+
+static Vector<uint8_t> compile_shader_binary(RenderingDevice &p_rd, const Vector<RenderingDevice::ShaderStageSPIRVData> &p_spirv, const String &p_shader_name, BitField<RenderingDevice::ShaderCompileFlags> p_flags, bool p_direct) {
+	ERR_FAIL_COND_V(p_spirv.is_empty(), Vector<uint8_t>());
+	ERR_FAIL_COND_V(!ShaderCompilePolicy::flags_valid(p_flags, RenderingDevice::SHADER_COMPILE_FLAG_DISABLE_FAST_MATH), Vector<uint8_t>());
+	const RenderingShaderContainerFormat &container_format = p_rd.get_device_driver()->get_shader_container_format();
+	ERR_FAIL_COND_V(!ShaderCompilePolicy::flags_valid(p_flags, container_format.supported_compile_flags()), Vector<uint8_t>());
+
+	Sha256Key cache_key;
+	const bool key_valid = compute_container_cache_key(&p_rd, p_spirv, p_shader_name, uint64_t(p_flags), cache_key);
+	if (key_valid) {
+		Vector<uint8_t> cached;
+		if (get_container_compile_cache().lookup(cache_key, cached)) {
+			return cached;
+		}
+	}
+
+#ifdef METAL_ENABLED
+	Sha256Key key;
+	const bool portable_key = p_direct && compute_container_cache_key(nullptr, p_spirv, p_shader_name, uint64_t(p_flags), key);
+	const String baked_file = portable_key ? direct_shader_file(&p_rd, key, ".grsc") : String();
+	Vector<uint8_t> baked;
+	if (read_direct_shader(baked_file, baked)) {
+		ERR_FAIL_COND_V(baked.is_empty(), Vector<uint8_t>());
+		return baked;
+	}
+#endif
+
+	Ref<RenderingShaderContainer> shader_container = container_format.create_container();
+	ERR_FAIL_COND_V(shader_container.is_null(), Vector<uint8_t>());
+
+	// Compile shader binary from SPIR-V.
+	bool code_compiled = shader_container->set_code_from_spirv(p_shader_name, p_spirv, p_flags);
+	ERR_FAIL_COND_V_MSG(!code_compiled, Vector<uint8_t>(), vformat("Failed to compile code to native for SPIR-V."));
+
+	Vector<uint8_t> bytes = shader_container->to_bytes();
+	if (key_valid && !bytes.is_empty()) {
+		get_container_compile_cache().insert(cache_key, bytes, &p_rd);
+	}
+#ifdef METAL_ENABLED
+	bake_direct_shader(baked_file, bytes);
+#endif
+	return bytes;
 }
 
 } // namespace
@@ -445,6 +536,9 @@ Vector<uint8_t> RenderingDevice::shader_compile_spirv_from_source(ShaderStage p_
 				if (key_valid) {
 					Vector<uint8_t> cached;
 					if (get_spirv_compile_cache().lookup(cache_key, cached)) {
+#ifdef METAL_ENABLED
+						MetalCompileTelemetry::spirv_hits.fetch_add(1, std::memory_order_relaxed);
+#endif
 						if (r_error != nullptr) {
 							r_error->clear();
 						}
@@ -452,9 +546,28 @@ Vector<uint8_t> RenderingDevice::shader_compile_spirv_from_source(ShaderStage p_
 					}
 				}
 			}
+#ifdef METAL_ENABLED
+			const String baked_file = key_valid ? direct_shader_file(this, cache_key, ".spv") : String();
+			Vector<uint8_t> baked;
+			if (read_direct_shader(baked_file, baked)) {
+				ERR_FAIL_COND_V(baked.is_empty(), Vector<uint8_t>());
+				get_spirv_compile_cache().insert(cache_key, baked);
+				if (r_error) {
+					r_error->clear();
+				}
+				MetalCompileTelemetry::spirv_hits.fetch_add(1, std::memory_order_relaxed);
+				return baked;
+			}
+			if (get_device_api_name() == "Metal") {
+				MetalCompileTelemetry::glslang.fetch_add(1, std::memory_order_relaxed);
+			}
+#endif
 			Vector<uint8_t> compiled = compile_glslang_shader(p_stage, expanded, language_version, spirv_version, r_error);
 			if (p_allow_cache && key_valid && !compiled.is_empty() && (r_error == nullptr || r_error->is_empty())) {
 				get_spirv_compile_cache().insert(cache_key, compiled);
+#ifdef METAL_ENABLED
+				bake_direct_shader(baked_file, compiled);
+#endif
 			}
 			return compiled;
 		}
@@ -469,7 +582,7 @@ RID RenderingDevice::shader_create_from_spirv(const Vector<ShaderStageSPIRVData>
 }
 
 RID RenderingDevice::shader_create_from_spirv_with_options(const Vector<ShaderStageSPIRVData> &p_spirv, const String &p_shader_name, BitField<ShaderCompileFlags> p_flags) {
-	Vector<uint8_t> bytecode = shader_compile_binary_from_spirv_with_options(p_spirv, p_shader_name, p_flags);
+	Vector<uint8_t> bytecode = compile_shader_binary(*this, p_spirv, p_shader_name, p_flags, true);
 	ERR_FAIL_COND_V(bytecode.is_empty(), RID());
 	return shader_create_from_bytecode(bytecode);
 }
@@ -5977,32 +6090,7 @@ Vector<uint8_t> RenderingDevice::shader_compile_binary_from_spirv(const Vector<S
 }
 
 Vector<uint8_t> RenderingDevice::shader_compile_binary_from_spirv_with_options(const Vector<ShaderStageSPIRVData> &p_spirv, const String &p_shader_name, BitField<ShaderCompileFlags> p_flags) {
-	ERR_FAIL_COND_V(p_spirv.is_empty(), Vector<uint8_t>());
-	ERR_FAIL_COND_V(!ShaderCompilePolicy::flags_valid(p_flags, SHADER_COMPILE_FLAG_DISABLE_FAST_MATH), Vector<uint8_t>());
-	const RenderingShaderContainerFormat &container_format = driver->get_shader_container_format();
-	ERR_FAIL_COND_V(!ShaderCompilePolicy::flags_valid(p_flags, container_format.supported_compile_flags()), Vector<uint8_t>());
-
-	Sha256Key cache_key;
-	const bool key_valid = compute_container_cache_key(this, p_spirv, p_shader_name, uint64_t(p_flags), cache_key);
-	if (key_valid) {
-		Vector<uint8_t> cached;
-		if (get_container_compile_cache().lookup(cache_key, cached)) {
-			return cached;
-		}
-	}
-
-	Ref<RenderingShaderContainer> shader_container = container_format.create_container();
-	ERR_FAIL_COND_V(shader_container.is_null(), Vector<uint8_t>());
-
-	// Compile shader binary from SPIR-V.
-	bool code_compiled = shader_container->set_code_from_spirv(p_shader_name, p_spirv, p_flags);
-	ERR_FAIL_COND_V_MSG(!code_compiled, Vector<uint8_t>(), vformat("Failed to compile code to native for SPIR-V."));
-
-	Vector<uint8_t> bytes = shader_container->to_bytes();
-	if (key_valid && !bytes.is_empty()) {
-		get_container_compile_cache().insert(cache_key, bytes, this);
-	}
-	return bytes;
+	return compile_shader_binary(*this, p_spirv, p_shader_name, p_flags, false);
 }
 
 RID RenderingDevice::shader_create_from_bytecode(const Vector<uint8_t> &p_shader_binary, RID p_placeholder) {
@@ -6013,15 +6101,15 @@ RID RenderingDevice::shader_create_from_bytecode(const Vector<uint8_t> &p_shader
 	return shader_create_from_bytecode_with_samplers(p_shader_binary, p_placeholder, immutable_samplers);
 }
 
-void RenderingDevice::shader_prewarm_container_async(const Vector<uint8_t> &p_shader_binary, bool p_wait_ready) {
+Error RenderingDevice::shader_prewarm_container_async(const Vector<uint8_t> &p_shader_binary, bool p_wait_ready) {
 	if (driver == nullptr || p_shader_binary.is_empty()) {
-		return;
+		return ERR_INVALID_PARAMETER;
 	}
 	Ref<RenderingShaderContainer> shader_container = driver->get_shader_container_format().create_container();
 	if (shader_container.is_null() || !shader_container->from_bytes(p_shader_binary)) {
-		return;
+		return ERR_INVALID_DATA;
 	}
-	driver->shader_prewarm_container_async(shader_container, p_wait_ready);
+	return driver->shader_prewarm_container_async(shader_container, p_wait_ready);
 }
 
 bool RenderingDevice::shader_prewarm_rid_async(RID p_shader) {
@@ -8081,6 +8169,9 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeli
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
 
 	const RenderPipeline *pipeline = render_pipeline_owner.get_or_null(p_render_pipeline);
+	if (!pipeline && !p_capture) {
+		draw_list.state.pipeline = RID();
+	}
 	ERR_FAIL_NULL_V(pipeline, result.failure(ERR_INVALID_PARAMETER));
 	ERR_FAIL_COND_V(pipeline->qualification_return && ((!qualification_recording && !_production_output_raster_permitted(p_render_pipeline)) || pipeline->qualification_return->use_closed.load()), result.failure(ERR_UNAUTHORIZED));
 	if (p_capture) {
@@ -8585,10 +8676,11 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_set_push_constant_
 	ERR_FAIL_COND_V_MSG(_recording_error() != OK, result.failure(_recording_error()), _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	ERR_FAIL_COND_V(draw_list.state.pipeline.is_null(), result.failure(ERR_INVALID_PARAMETER));
 
 	if (p_capture) {
 		ERR_FAIL_COND_V(p_list != (int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT), result.failure(ERR_INVALID_PARAMETER));
-		ERR_FAIL_COND_V(!draw_list.state.pipeline.is_valid() || p_data_size != draw_list.state.pipeline_push_constant_size || (p_data_size && !p_data), result.failure(ERR_INVALID_PARAMETER));
+		ERR_FAIL_COND_V(p_data_size != draw_list.state.pipeline_push_constant_size || (p_data_size && !p_data), result.failure(ERR_INVALID_PARAMETER));
 	}
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_V_MSG(p_data_size != draw_list.validation.pipeline_push_constant_size, result.failure(ERR_INVALID_PARAMETER),
@@ -8629,6 +8721,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_recorded(Draw
 	ERR_FAIL_COND_V_MSG(_recording_error() != OK, result.failure(_recording_error()), _recording_suspended_message(_recording_error()));
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	ERR_FAIL_COND_V(draw_list.state.pipeline.is_null(), result.failure(ERR_INVALID_PARAMETER));
 
 	if (p_capture && p_profile == DrawCaptureProfile::ProceduralTriangle) {
 		ERR_FAIL_COND_V(p_list != (int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT), result.failure(ERR_INVALID_PARAMETER));
@@ -9066,6 +9159,7 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_indirect_reco
 	}
 
 	ERR_FAIL_COND_V(!draw_list.active, result.failure(ERR_INVALID_PARAMETER));
+	ERR_FAIL_COND_V(draw_list.state.pipeline.is_null(), result.failure(ERR_INVALID_PARAMETER));
 
 	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
 	ERR_FAIL_NULL_V(buffer, result.failure(ERR_INVALID_PARAMETER));
@@ -9737,6 +9831,9 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 	ERR_FAIL_COND(!compute_list.active);
 
 	const ComputePipeline *pipeline = compute_pipeline_owner.get_or_null(p_compute_pipeline);
+	if (!pipeline) {
+		compute_list.state.pipeline = RID();
+	}
 	ERR_FAIL_NULL(pipeline);
 	ERR_FAIL_COND(pipeline->qualification_return && ((!qualification_recording && !_production_resource_permitted(p_compute_pipeline)) || pipeline->qualification_return->use_closed.load()));
 
@@ -9857,6 +9954,7 @@ void RenderingDevice::compute_list_set_push_constant(ComputeListID p_list, const
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 	ERR_FAIL_COND_MSG(p_data_size > MAX_PUSH_CONSTANT_SIZE, "Push constants can't be bigger than 128 bytes to maintain compatibility.");
 
 #ifdef DEBUG_ENABLED
@@ -9916,6 +10014,7 @@ RDG::RecordHandle RenderingDevice::_compute_list_dispatch_recorded(ComputeListID
 
 	ERR_FAIL_COND_V(p_list != ID_TYPE_COMPUTE_LIST, RDG::RecordHandle());
 	ERR_FAIL_COND_V(!compute_list.active, RDG::RecordHandle());
+	ERR_FAIL_COND_V(compute_list.state.pipeline.is_null(), RDG::RecordHandle());
 
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_V_MSG(p_x_groups == 0, RDG::RecordHandle(), "Dispatch amount of X compute groups (" + itos(p_x_groups) + ") is zero.");
@@ -10085,6 +10184,7 @@ void RenderingDevice::compute_list_dispatch_threads(ComputeListID p_list, uint32
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 
 #ifdef DEBUG_ENABLED
 	ERR_FAIL_COND_MSG(p_x_threads == 0, "Dispatch amount of X compute threads (" + itos(p_x_threads) + ") is zero.");
@@ -10117,6 +10217,7 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 
 	ERR_FAIL_COND(p_list != ID_TYPE_COMPUTE_LIST);
 	ERR_FAIL_COND(!compute_list.active);
+	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 
 	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
 	ERR_FAIL_NULL(buffer);
@@ -14505,7 +14606,7 @@ void RenderingDevice::poll_completed_production_frames_nonblocking() {
 		return;
 	}
 	if (auto *registry = production_entity_registry.load(std::memory_order_acquire)) {
-		registry->production_observe_completed_frames_rt(*this, true);
+		registry->production_observe_completed_frames_rt(*this, GDExtensionDeviceExit::Registry::ProductionObservation::POLL);
 	}
 }
 
@@ -14527,7 +14628,7 @@ void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_us
 		(void)_begin_frame(true);
 	}
 	if (native_disposal_active || has_pending_production_frame_maintenance()) {
-		exit_reg.production_observe_completed_frames_rt(*this, true);
+		exit_reg.production_observe_completed_frames_rt(*this, GDExtensionDeviceExit::Registry::ProductionObservation::COMPUTE_PUMP);
 		return;
 	}
 	if (!frames[frame].swap_chains_to_present.is_empty() || !frames[frame].download_texture_get_data_requests.is_empty()) {
@@ -14594,7 +14695,7 @@ void RenderingDevice::pump_production_compute_frame_rt(uint64_t p_wait_budget_us
 			OS::get_singleton()->delay_usec(50);
 		}
 	}
-	exit_reg.production_observe_completed_frames_rt(*this, true);
+	exit_reg.production_observe_completed_frames_rt(*this, GDExtensionDeviceExit::Registry::ProductionObservation::COMPUTE_PUMP);
 }
 
 void RenderingDevice::pump_qualification_frame_if_idle() {

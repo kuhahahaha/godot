@@ -2933,6 +2933,13 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 		production_append_effect_enter_locked(*request);
 		transfer_effect_entered = true;
 		bool list_open = request->compute_list_open;
+        static const char *const file166 = std::getenv("ANGE_SAMPLE_GRAPH166");
+        static thread_local uint32_t ordinal166 = 0;
+        const uint32_t index166 = file166 && !list_open && !tls_dispatches.is_empty() ? ++ordinal166 : 0;
+        const bool trace166 = index166 && (index166<=3 || (index166%100u < 3u && index166<4000u));
+        const uint32_t bars166 = ps_barriers;
+        LocalVector<uint32_t> marks166;
+        if (trace166) marks166.reserve(tls_dispatches.size());
 
 		uint32_t remaining_graph_room = total_room;
 		uint32_t remaining_unexecuted = win_count;
@@ -3103,6 +3110,7 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 					if (needs_barrier) {
 						device->_compute_list_add_intra_pass_barrier(list);
 						++ps_barriers;
+                        if (trace166) marks166.push_back(d_idx);
 						use_tls_disp_hazards = true;
 						bump_tls_disp_epoch();
 					}
@@ -3327,6 +3335,40 @@ GDExtensionDeviceSessionResultV1 Registry::production_append_phase_separated_v1(
 		r_result->hoisted_uploads += win_hoisted_uploads;
 		r_result->deferred_readbacks += win_deferred_readbacks;
 
+        if (trace166 && !fatal_unknown && commit_limit == win_end) {
+            auto *fp = std::fopen(file166, "a");
+            CRASH_COND(!fp);
+            auto num166 = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+            std::fprintf(fp, "G166 %u %llu %llu %u %u %u %u %u %u %u\n", index166, num166(context.frame_serial), num166(serial), win_begin, win_end, tls_uploads.size(), tls_dispatches.size(), tls_readbacks.size(), ps_barriers - bars166, win_encoder_switches);
+            for (uint32_t i : marks166) std::fprintf(fp, "B %u\n", i);
+            auto span166 = [&](uint32_t slot, uint64_t offset, uint64_t bytes, uint32_t access) {
+                CRASH_COND(slot >= request->resource_count);
+                const uint32_t physical = canonical_slot(slot);
+                std::fprintf(fp, "S %u %u %llu %llu %llu %u\n", slot, physical, num166(request->resources[physical].primary.get_id()), num166(offset), num166(bytes), access);
+            };
+            for (uint32_t i : tls_uploads) {
+                const auto &u=request->actions[i].upload;
+                std::fprintf(fp, "U %u\n", i);
+                span166(u.destination_slot,u.destination_offset,u.bytes,2);
+            }
+            for (uint32_t i : tls_dispatches) {
+                const auto &a=request->actions[i];
+                const auto &d=a.dispatch;
+                std::fprintf(fp, "D %u %llu %u %u %u %u %u %llu\n", i, num166(request->resources[d.unit_slot].primary.get_id()), d.groups_x,d.groups_y,d.groups_z,d.push_bytes,d.set_count,num166(a.declaration.canonical_suboperation));
+                for (uint32_t j=0;j<a.declaration.use_count;++j) {
+                    const auto &u=request->uses[a.declaration.first_use+j].declaration;
+                    if (!u.byte_size || u.resource_slot>=request->resource_count) continue;
+                    span166(u.resource_slot,u.byte_offset,u.byte_size,uint32_t(is_read_access(u.access)) | (uint32_t(is_write_access(u.access))<<1) | (u.access==GDEXTENSION_PRODUCTION_ATOMIC_V1 ? 4u : 0u));
+                }
+            }
+            for (uint32_t i : tls_readbacks) {
+                const auto &r=request->readbacks[request->actions[i].readback_slot].declaration;
+                std::fprintf(fp, "R %u\n", i);
+                span166(r.resource_slot,r.byte_offset,r.byte_size,1);
+            }
+            std::fprintf(fp, "E %u\n", index166);
+            CRASH_COND(std::fclose(fp)!=0);
+        }
 		// Capture graph facts in TRUE GPU execution order (Phase 1 -> Phase 2 -> Phase 3)
 		// so draw_graph RecordHandles remain monotonically ascending per kind (avoiding
 		// graph_handle_index HashMap materialization on every wave).

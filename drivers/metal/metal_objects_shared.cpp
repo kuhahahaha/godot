@@ -30,6 +30,7 @@
 
 #include "metal_objects_shared.h"
 
+#include "metal_compile_telemetry.h"
 #include "core/io/compression.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
@@ -48,6 +49,7 @@ NS::SharedPtr<MTL::Function> MDResourceFactory::new_func(NS::String *p_source, N
 	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	NS::SharedPtr<MTL::CompileOptions> options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
 	NS::Error *err = nullptr;
+	MetalCompileTelemetry::builtin.fetch_add(1, std::memory_order_relaxed);
 	NS::SharedPtr<MTL::Library> mtlLib = NS::TransferPtr(device->newLibrary(p_source, options.get(), &err));
 	if (err) {
 		if (p_error != nullptr) {
@@ -228,6 +230,7 @@ NS::SharedPtr<MTL::RenderPipelineState> MDResourceFactory::new_clear_pipeline_st
 	vbDesc->setStride(vtxStride);
 
 	NS::Error *err = nullptr;
+	MetalCompileTelemetry::unchecked_pso.fetch_add(1, std::memory_order_relaxed);
 	NS::SharedPtr<MTL::RenderPipelineState> state = NS::TransferPtr(device->newRenderPipelineState(plDesc.get(), &err));
 	if (p_error != nullptr) {
 		*p_error = err;
@@ -264,6 +267,7 @@ fragment void fullscreenNoopFrag(float4 gl_FragCoord [[position]]) {
 
 	NS::Error *err = nullptr;
 	NS::SharedPtr<MTL::CompileOptions> options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
+	MetalCompileTelemetry::builtin.fetch_add(1, std::memory_order_relaxed);
 	NS::SharedPtr<MTL::Library> mtlLib = NS::TransferPtr(device->newLibrary(NS::String::string(msl, NS::UTF8StringEncoding), options.get(), &err));
 	if (err && p_error != nullptr) {
 		*p_error = err;
@@ -288,6 +292,7 @@ fragment void fullscreenNoopFrag(float4 gl_FragCoord [[position]]) {
 	colorDesc->setWriteMask(MTL::ColorWriteMaskNone);
 
 	err = nullptr;
+	MetalCompileTelemetry::unchecked_pso.fetch_add(1, std::memory_order_relaxed);
 	NS::SharedPtr<MTL::RenderPipelineState> state = NS::TransferPtr(device->newRenderPipelineState(plDesc.get(), &err));
 	if (p_error != nullptr && err != nullptr) {
 		*p_error = err;
@@ -1016,6 +1021,7 @@ void MDLazyLibrary::_load_locked() {
 					_library = NS::TransferPtr(_device->newLibrary(binary, &bin_err));
 					dispatch_release(binary);
 					if (_library && bin_err == nullptr) {
+						MetalCompileTelemetry::binary_loads.fetch_add(1, std::memory_order_relaxed);
 						_error.reset();
 						_air_cache_hit.store(true, std::memory_order_release);
 						_load_count.fetch_add(1, std::memory_order_relaxed);
@@ -1079,6 +1085,13 @@ void MDLazyLibrary::_load_locked() {
 		_audited_compile = true;
 	}
 #endif
+	if (_entry && _entry->stage == RDC::SHADER_STAGE_COMPUTE) {
+		MetalCompileTelemetry::lazy_compute.fetch_add(1, std::memory_order_relaxed);
+	} else if (!_air_cache_spec.path.is_empty()) {
+		MetalCompileTelemetry::lazy_render.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		MetalCompileTelemetry::lazy_other.fetch_add(1, std::memory_order_relaxed);
+	}
 	_library = NS::TransferPtr(_device->newLibrary(source_str.get(), _options.get(), &error));
 	if (_entry != nullptr) {
 		os_signpost_interval_end(LOG_INTERVALS, compile_id, "shader_compile");
@@ -1301,6 +1314,7 @@ MDImmediateLibrary::MDImmediateLibrary(ShaderCacheEntry *p_entry,
 #ifdef TESTS_ENABLED
 	audit_runtime_compile(p_entry, p_options);
 #endif
+	MetalCompileTelemetry::async_source.fetch_add(1, std::memory_order_relaxed);
 	p_device->newLibrary(p_source, p_options, [this, compile_id, p_entry](MTL::Library *library, NS::Error *error) {
 		NS::SharedPtr<NS::AutoreleasePool> cb_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 		os_signpost_interval_end(LOG_INTERVALS, compile_id, "shader_compile");
@@ -1367,6 +1381,9 @@ MDBinaryLibrary::MDBinaryLibrary(ShaderCacheEntry *p_entry,
 	NS::SharedPtr<NS::AutoreleasePool> pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
 	NS::Error *error = nullptr;
 	_library = NS::TransferPtr(p_device->newLibrary(p_data, &error));
+	if (_library && !error) {
+		MetalCompileTelemetry::binary_loads.fetch_add(1, std::memory_order_relaxed);
+	}
 	if (error != nullptr) {
 		_error = NS::RetainPtr(error);
 		ERR_PRINT(vformat("Unable to load shader library: %s", error->localizedDescription()->utf8String()));
