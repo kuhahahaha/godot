@@ -203,6 +203,7 @@ struct RecordedVertexAttr {
 	uint32_t format = 0;
 	uint32_t stride = 0;
 	uint32_t frequency = 0;
+	uint32_t binding = UINT32_MAX;
 };
 
 struct RecordedVertexArrayMeta {
@@ -396,6 +397,9 @@ public:
 	RdFrameGpuProfiler *get_profiler() const noexcept {
 		return profiler_.get();
 	}
+	RenderingDeviceDriver *get_driver() const noexcept {
+		return driver_;
+	}
 
 	// ---- Frame lifecycle hooks called by RenderingDevice on render thread ----
 	void on_begin_frame(uint32_t p_frame_slot, uint64_t p_frame_index, RenderingDeviceDriver::CommandBufferID p_cmd_buffer);
@@ -403,8 +407,10 @@ public:
 	void on_frame_submitted(uint32_t p_frame_slot, bool p_succeeded);
 
 	// ---- Resource descriptor registration (only called when is_tracking_descriptors() == true) ----
-	void register_buffer(uint64_t p_rid, const RecordedBufferMeta &p_meta);
+	void register_buffer(uint64_t p_rid, const RecordedBufferMeta &p_meta, const uint8_t *p_init_data = nullptr, size_t p_init_size = 0);
 	void register_texture(uint64_t p_rid, const RecordedTextureMeta &p_meta);
+	void register_texture_init_layer(uint64_t p_rid, uint32_t p_layer, const uint8_t *p_data, size_t p_size);
+	void add_texture_shareable_format(uint64_t p_rid, uint32_t p_format);
 	void register_sampler(uint64_t p_rid, const RecordedSamplerMeta &p_meta);
 	void register_shader(uint64_t p_rid, const RecordedShaderMeta &p_meta);
 	void register_vertex_array(uint64_t p_rid, const RecordedVertexArrayMeta &p_meta);

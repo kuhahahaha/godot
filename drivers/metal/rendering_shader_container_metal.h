@@ -318,6 +318,11 @@ public:
 	void set_export_mode(bool p_export_mode) { export_mode = p_export_mode; }
 	void set_device_profile(const MetalDeviceProfile *p_device_profile) { device_profile = p_device_profile; }
 
+	// Retargets a cross-platform Apple shader container (e.g. iOS .rdcap -> macOS host replay)
+	// by updating the profile platform/min-OS and stripping foreign precompiled metallib AIR bytes
+	// so the host compiles directly from the verbatim embedded MSL source.
+	bool retarget_for_replay_host();
+
 	struct MetalShaderReflection {
 		Vector<Vector<UniformData>> uniform_sets;
 	};

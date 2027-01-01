@@ -129,6 +129,7 @@ static void write_vertex_attrs(ByteWriter &w, const std::vector<RecordedVertexAt
 		w.write_u32(a.format);
 		w.write_u32(a.stride);
 		w.write_u32(a.frequency);
+		w.write_u32(a.binding);
 	}
 }
 
@@ -815,12 +816,33 @@ bool RdFrameCaptureCoordinator::finish_frame_f1_capture_now(uint64_t p_present_t
 // Descriptor Registration (called ONLY when g_rd_cap_enabled == true)
 // =========================================================================
 
-void RdFrameCaptureCoordinator::register_buffer(uint64_t p_rid, const RecordedBufferMeta &p_meta) {
+void RdFrameCaptureCoordinator::register_buffer(uint64_t p_rid, const RecordedBufferMeta &p_meta, const uint8_t *p_init_data, size_t p_init_size) {
 	if (p_rid == 0) {
 		return;
 	}
-	std::lock_guard<std::mutex> lock(meta_mutex_);
-	buffers_[p_rid] = p_meta;
+	{
+		std::lock_guard<std::mutex> lock(meta_mutex_);
+		buffers_[p_rid] = p_meta;
+	}
+	// If created mid-Frame-F+1 with initial CPU data (_buffer_initialize bypasses buffer_update),
+	// stream its initial RSPC snapshot immediately with zero GPU readback so mid-frame dynamic
+	// vertex/index/uniform/storage buffers (e.g. StyleBoxFlat / CanvasItem polygons) replay identically.
+	if (unlikely(p_init_data != nullptr && p_init_size > 0 && p_meta.kind != BUF_TEXTURE && is_frame_f1_recording())) {
+		std::lock_guard<std::mutex> sl(state_mutex_);
+		if (phase_.load(std::memory_order_acquire) == CapturePhase::FRAME_F1_ACTIVE && !in_lifecycle_hook_guard_ && !internal_readback_guard_) {
+			const uint64_t lid = ensure_buffer_serialized(p_rid, false);
+			if (lid != 0) {
+				ByteWriter prefix;
+				prefix.write_u8(uint8_t(KIND_BUFFER));
+				prefix.write_u64(lid);
+				prefix.write_u32(0u); // layer = 0
+				prefix.write_u64(uint64_t(p_init_size));
+				std::vector<uint64_t> page_hashes;
+				writer_.write_sparse_resource_chunk(Tag::RSPC, 0u, prefix.data(), prefix.size(), p_init_data, p_init_size, &page_hashes);
+				logical_.buffer_page_hashes[lid] = std::move(page_hashes);
+			}
+		}
+	}
 }
 
 void RdFrameCaptureCoordinator::register_texture(uint64_t p_rid, const RecordedTextureMeta &p_meta) {
@@ -829,6 +851,44 @@ void RdFrameCaptureCoordinator::register_texture(uint64_t p_rid, const RecordedT
 	}
 	std::lock_guard<std::mutex> lock(meta_mutex_);
 	textures_[p_rid] = p_meta;
+}
+
+void RdFrameCaptureCoordinator::register_texture_init_layer(uint64_t p_rid, uint32_t p_layer, const uint8_t *p_data, size_t p_size) {
+	if (p_rid == 0 || p_data == nullptr || p_size == 0 || !is_frame_f1_recording()) {
+		return;
+	}
+	std::lock_guard<std::mutex> sl(state_mutex_);
+	if (phase_.load(std::memory_order_acquire) != CapturePhase::FRAME_F1_ACTIVE || in_lifecycle_hook_guard_ || internal_readback_guard_) {
+		return;
+	}
+	const uint64_t lid = ensure_texture_serialized(p_rid, false);
+	if (lid == 0) {
+		return;
+	}
+	ByteWriter prefix;
+	prefix.write_u8(uint8_t(KIND_TEXTURE));
+	prefix.write_u64(lid);
+	prefix.write_u32(p_layer);
+	prefix.write_u64(uint64_t(p_size));
+	writer_.write_sparse_resource_chunk(Tag::RSPC, 0u, prefix.data(), prefix.size(), p_data, p_size, nullptr);
+}
+
+void RdFrameCaptureCoordinator::add_texture_shareable_format(uint64_t p_rid, uint32_t p_format) {
+	if (p_rid == 0) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(meta_mutex_);
+	auto it = textures_.find(p_rid);
+	if (it == textures_.end()) {
+		return;
+	}
+	auto &sfs = it->second.shareable_formats;
+	if (std::find(sfs.begin(), sfs.end(), it->second.format) == sfs.end()) {
+		sfs.push_back(it->second.format);
+	}
+	if (std::find(sfs.begin(), sfs.end(), p_format) == sfs.end()) {
+		sfs.push_back(p_format);
+	}
 }
 
 void RdFrameCaptureCoordinator::register_sampler(uint64_t p_rid, const RecordedSamplerMeta &p_meta) {

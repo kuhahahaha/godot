@@ -1031,6 +1031,42 @@ RenderingShaderContainerMetal::MetalShaderReflection RenderingShaderContainerMet
 	return res;
 }
 
+bool RenderingShaderContainerMetal::retarget_for_replay_host() {
+	if (!device_profile || mtl_reflection_data.profile.platform == device_profile->platform) {
+		return false;
+	}
+	mtl_reflection_data.profile.platform = device_profile->platform;
+	mtl_reflection_data.profile.min_os_version = device_profile->min_os_version;
+	mtl_reflection_data.os_min_version = MinOsVersion();
+	if (mtl_reflection_data.profile.gpu > device_profile->gpu) {
+		mtl_reflection_data.profile.gpu = device_profile->gpu;
+	}
+	for (uint32_t i = 0; i < shaders.size() && i < mtl_shaders.size(); ++i) {
+		StageData &sd = mtl_shaders.write[i];
+		Shader &sh = shaders.write[i];
+		if (sd.library_size > 0 && sd.source_size > 0) {
+			Vector<uint8_t> decomp;
+			if (sh.code_decompressed_size > 0) {
+				decomp.resize(sh.code_decompressed_size);
+				if (!decompress_code(sh.code_compressed_bytes.ptr(), sh.code_compressed_bytes.size(), sh.code_compression_flags, decomp.ptrw(), decomp.size())) {
+					return false;
+				}
+			} else {
+				decomp = sh.code_compressed_bytes;
+			}
+			if (uint32_t(decomp.size()) < sd.source_size) {
+				return false;
+			}
+			decomp.resize(sd.source_size);
+			sh.code_compressed_bytes = decomp;
+			sh.code_compression_flags = 0;
+			sh.code_decompressed_size = 0;
+			sd.library_size = 0;
+		}
+	}
+	return true;
+}
+
 uint32_t RenderingShaderContainerMetal::_format() const {
 	return 0x42424242;
 }

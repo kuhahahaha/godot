@@ -22,6 +22,7 @@
 
 #ifdef METAL_ENABLED
 #include "drivers/metal/rendering_context_driver_metal.h"
+#include "drivers/metal/rendering_shader_container_metal.h"
 #endif
 
 #ifdef VULKAN_ENABLED
@@ -179,15 +180,19 @@ static bool read_fb_passes(ByteReader &r, Vector<RD::FramebufferPass> &r_out) {
 	return true;
 }
 
-static bool read_vertex_attrs(ByteReader &r, Vector<RD::VertexAttribute> &r_out) {
+static bool read_vertex_attrs(ByteReader &r, Vector<RD::VertexAttribute> &r_out, bool p_has_binding) {
 	uint32_t cnt = 0;
-	if (!r.read_u32(cnt) || cnt > 256u || size_t(cnt) * 20u > r.remaining()) {
+	const size_t per_attr_bytes = p_has_binding ? 24u : 20u;
+	if (!r.read_u32(cnt) || cnt > 256u || size_t(cnt) * per_attr_bytes > r.remaining()) {
 		return false;
 	}
 	r_out.resize(int(cnt));
 	for (uint32_t i = 0; i < cnt; ++i) {
-		uint32_t loc = 0, off = 0, fmt = 0, stride = 0, freq = 0;
+		uint32_t loc = 0, off = 0, fmt = 0, stride = 0, freq = 0, binding = UINT32_MAX;
 		if (!r.read_u32(loc) || !r.read_u32(off) || !r.read_u32(fmt) || !r.read_u32(stride) || !r.read_u32(freq)) {
+			return false;
+		}
+		if (p_has_binding && !r.read_u32(binding)) {
 			return false;
 		}
 		RD::VertexAttribute a;
@@ -196,9 +201,40 @@ static bool read_vertex_attrs(ByteReader &r, Vector<RD::VertexAttribute> &r_out)
 		a.format = static_cast<RD::DataFormat>(fmt);
 		a.stride = stride;
 		a.frequency = static_cast<RD::VertexFrequency>(freq);
+		if (p_has_binding) {
+			a.binding = binding;
+		}
 		r_out.write[int(i)] = a;
 	}
 	return true;
+}
+
+static void infer_legacy_interleaved_bindings(Vector<RD::VertexAttribute> &r_attrs, uint32_t p_buf_count) {
+	if (r_attrs.size() <= 1) {
+		return;
+	}
+	if (p_buf_count == 1u) {
+		for (int i = 0; i < r_attrs.size(); ++i) {
+			r_attrs.write[i].binding = 0u;
+		}
+		return;
+	}
+	if (p_buf_count == 0u && r_attrs[0].stride > 0 && r_attrs[0].offset == 0) {
+		bool all_same_stride_increasing = true;
+		uint32_t prev_off = 0;
+		for (int i = 1; i < r_attrs.size(); ++i) {
+			if (r_attrs[i].stride != r_attrs[0].stride || r_attrs[i].offset <= prev_off || r_attrs[i].frequency != r_attrs[0].frequency) {
+				all_same_stride_increasing = false;
+				break;
+			}
+			prev_off = r_attrs[i].offset;
+		}
+		if (all_same_stride_increasing) {
+			for (int i = 0; i < r_attrs.size(); ++i) {
+				r_attrs.write[i].binding = 0u;
+			}
+		}
+	}
 }
 
 static bool read_spec_consts(ByteReader &r, Vector<RD::PipelineSpecializationConstant> &r_out) {
@@ -460,7 +496,10 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 		report.error = summary.error;
 		return report;
 	}
-	if (!summary.layout_matches) {
+	const bool has_vattr_binding = (summary.layout_fingerprint.find("rsrc_abi=2") != std::string::npos);
+	const bool layout_compat = summary.layout_matches ||
+			(summary.layout_fingerprint == "rdcap_v1|fh=16|ch=32|page=4096|cmd_abi=2|rsrc_abi=1|pipe_abi=1|shdr_abi=2");
+	if (!layout_compat) {
 		report.error = "LAYT ABI fingerprint mismatch: file=" + summary.layout_fingerprint + " host=" + compute_layout_fingerprint();
 		return report;
 	}
@@ -520,9 +559,55 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 		created_rids_in_order.push_back(p_rid);
 	};
 	std::unordered_map<uint64_t, uint32_t> buffer_sizes;
+	std::unordered_map<uint64_t, uint32_t> buffer_creation_bits;
+	std::unordered_map<uint64_t, uint8_t *> active_dynamic_maps;
 	std::unordered_map<uint64_t, RD::TextureFormat> texture_formats;
 	std::vector<InitialResourceData> initial_data_list;
 	std::unordered_map<uint32_t, PdifRecord> pdif_map;
+
+	// Pre-scan RSRC texture chunks to infer any dynamically added shareable formats
+	// (e.g. from RenderingDevice::_texture_ensure_shareable_format) on owner textures.
+	std::unordered_map<uint64_t, std::vector<uint32_t>> inferred_shareable_formats;
+	for (const auto &entry : summary.chunks) {
+		if (entry.header.tag != Tag::RSRC) {
+			continue;
+		}
+		std::vector<uint8_t> payload;
+		if (!reader.read_chunk_payload(entry, payload) || payload.empty()) {
+			continue;
+		}
+		ByteReader br(payload.data(), payload.size());
+		uint8_t kind_u8 = 0;
+		uint64_t lid = 0;
+		if (!br.read_u8(kind_u8) || !br.read_u64(lid) || static_cast<LogicalKind>(kind_u8) != KIND_TEXTURE) {
+			continue;
+		}
+		uint8_t ckind_u8 = 0, is_res = 0, is_disc = 0;
+		uint32_t fmt = 0, w = 0, h = 0, d = 1, layers = 1, mips = 1, ttype = 0, smp = 0, usage = 0, sf_cnt = 0;
+		if (!br.read_u8(ckind_u8) || !br.read_u32(fmt) || !br.read_u32(w) || !br.read_u32(h) ||
+				!br.read_u32(d) || !br.read_u32(layers) || !br.read_u32(mips) || !br.read_u32(ttype) ||
+				!br.read_u32(smp) || !br.read_u32(usage) || !br.read_u32(sf_cnt) || sf_cnt > 64u) {
+			continue;
+		}
+		for (uint32_t s = 0; s < sf_cnt; ++s) {
+			uint32_t dummy = 0;
+			if (!br.read_u32(dummy)) {
+				break;
+			}
+		}
+		uint32_t vfmt = 0, sr = 0, sg = 0, sb = 0, sa = 0;
+		uint64_t owner_lid = 0;
+		if (!br.read_u8(is_res) || !br.read_u8(is_disc) || !br.read_u32(vfmt) || !br.read_u32(sr) ||
+				!br.read_u32(sg) || !br.read_u32(sb) || !br.read_u32(sa) || !br.read_u64(owner_lid)) {
+			continue;
+		}
+		if (owner_lid != 0 && vfmt != uint32_t(RD::DATA_FORMAT_MAX) && vfmt != fmt) {
+			auto &vec = inferred_shareable_formats[owner_lid];
+			if (std::find(vec.begin(), vec.end(), vfmt) == vec.end()) {
+				vec.push_back(vfmt);
+			}
+		}
+	}
 	std::vector<std::vector<uint8_t>> cmd_blobs;
 	ClampAuditStats clamp_stats{};
 
@@ -547,6 +632,16 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 			if (bc_len > 0) {
 				br.read_bytes(bc.ptrw(), size_t(bc_len));
 			}
+#ifdef METAL_ENABLED
+			if (rd->get_device_api_name() == "Metal" && !bc.is_empty() &&
+					rd->rd_capture_get_coordinator() && rd->rd_capture_get_coordinator()->get_driver()) {
+				Ref<RenderingShaderContainer> sc = rd->rd_capture_get_coordinator()->get_driver()->get_shader_container_format().create_container();
+				Ref<RenderingShaderContainerMetal> rscm = sc;
+				if (rscm.is_valid() && rscm->from_bytes(bc) && rscm->retarget_for_replay_host()) {
+					bc = rscm->to_bytes();
+				}
+			}
+#endif
 			uint32_t imm_cnt = 0;
 			Vector<RD::PipelineImmutableSampler> imm_samplers;
 			if (br.remaining() >= 4u) {
@@ -619,6 +714,7 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 				}
 				track_rid(lid, buf);
 				buffer_sizes[lid] = sz;
+				buffer_creation_bits[lid] = cbits;
 			} else if (kind == KIND_TEXTURE) {
 				uint8_t ckind_u8 = 0, is_res = 0, is_disc = 0;
 				uint32_t fmt = 0, w = 0, h = 0, d = 1, layers = 1, mips = 1, ttype = 0, smp = 0, usage = 0, sf_cnt = 0;
@@ -651,6 +747,17 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 						return report;
 					}
 					tf.shareable_formats.push_back(static_cast<RD::DataFormat>(sf));
+				}
+				if (auto isf = inferred_shareable_formats.find(lid); isf != inferred_shareable_formats.end()) {
+					if (!tf.shareable_formats.has(tf.format)) {
+						tf.shareable_formats.push_back(tf.format);
+					}
+					for (uint32_t extra_fmt : isf->second) {
+						const auto df = static_cast<RD::DataFormat>(extra_fmt);
+						if (!tf.shareable_formats.has(df)) {
+							tf.shareable_formats.push_back(df);
+						}
+					}
 				}
 				uint32_t vfmt = 0, sr = 0, sg = 0, sb = 0, sa = 0;
 				uint64_t owner_lid = 0;
@@ -727,9 +834,12 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 			} else if (kind == KIND_VERTEX_ARRAY) {
 				uint32_t vcnt = 0, bcnt = 0, ocnt = 0;
 				Vector<RD::VertexAttribute> attrs;
-				if (!br.read_u32(vcnt) || !read_vertex_attrs(br, attrs) || !br.read_u32(bcnt) || bcnt > 64u || size_t(bcnt) * 8u > br.remaining()) {
+				if (!br.read_u32(vcnt) || !read_vertex_attrs(br, attrs, has_vattr_binding) || !br.read_u32(bcnt) || bcnt > 64u || size_t(bcnt) * 8u > br.remaining()) {
 					report.error = "Corrupt RSRC vertex array";
 					return report;
+				}
+				if (!has_vattr_binding) {
+					infer_legacy_interleaved_bindings(attrs, bcnt);
 				}
 				Vector<RID> bufs;
 				bufs.resize(int(bcnt));
@@ -904,9 +1014,12 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 				Vector<RD::VertexAttribute> vattrs;
 				if (!br.read_u32(prim) || !br.read_u32(dyn) || !br.read_u32(fpass) ||
 						!read_attachment_formats(br, fb_atts) || !read_fb_passes(br, fb_passes) ||
-						!br.read_u32(fb_vcnt) || !read_vertex_attrs(br, vattrs)) {
+						!br.read_u32(fb_vcnt) || !read_vertex_attrs(br, vattrs, has_vattr_binding)) {
 					report.error = "Corrupt render PIPE layout";
 					return report;
+				}
+				if (!has_vattr_binding) {
+					infer_legacy_interleaved_bindings(vattrs, 0u);
 				}
 				RD::PipelineRasterizationState rast;
 				uint8_t b1 = 0, b2 = 0, b3 = 0, b4 = 0;
@@ -1042,12 +1155,19 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 
 	// Zero-Drift Initial State Reset Helper: restores every buffer & texture to exact RSPC snapshot!
 	auto restore_initial_state = [&]() -> bool {
+		// Pass 1 (before submit/sync): restore non-dynamic buffers and textures via GPU transfers.
 		for (const InitialResourceData &init : initial_data_list) {
 			RID res_rid = lookup_rid(init.logical_id);
 			if (!res_rid.is_valid()) {
 				continue;
 			}
 			if (init.kind == KIND_BUFFER) {
+				const uint32_t cbits = buffer_creation_bits[init.logical_id];
+				if ((cbits & RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT) != 0u) {
+					// Deferred to Pass 2 after submit/sync so it writes into the exact ring slot
+					// and frames_drawn generation used by execute_cmds_once(), never overwritten by GPU clears.
+					continue;
+				}
 				const uint32_t bsz = buffer_sizes[init.logical_id];
 				if (bsz > 0) {
 					// P1-13: buffer_clear requires 4-byte multiple size; fall back to zeroed upload otherwise.
@@ -1083,9 +1203,51 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 				}
 			}
 		}
-		// Flush reset uploads cleanly before the timed iteration begins!
+		// Flush GPU reset uploads cleanly before the timed iteration begins!
 		rd->submit();
 		rd->sync();
+
+		// Pass 2 (after submit/sync): map every DYNAMIC_PERSISTENT_BIT buffer ONCE on the exact
+		// frames_drawn slot that execute_cmds_once() will bind, zero-initialize, apply RSPC runs,
+		// and keep the mapped pointer for in-frame PDIF updates so ring slots never desync or fail
+		// the Metal/Vulkan single-map-per-frame assertion.
+		active_dynamic_maps.clear();
+		for (const auto &kv : buffer_creation_bits) {
+			if ((kv.second & RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT) == 0u) {
+				continue;
+			}
+			RID res_rid = lookup_rid(kv.first);
+			const uint32_t bsz = buffer_sizes[kv.first];
+			if (!res_rid.is_valid() || bsz == 0u) {
+				continue;
+			}
+			uint8_t *dst = rd->buffer_persistent_map_advance(res_rid);
+			if (dst != nullptr) {
+				std::memset(dst, 0, bsz);
+				active_dynamic_maps[kv.first] = dst;
+			}
+		}
+		for (const InitialResourceData &init : initial_data_list) {
+			if (init.kind != KIND_BUFFER) {
+				continue;
+			}
+			auto dit = active_dynamic_maps.find(init.logical_id);
+			if (dit == active_dynamic_maps.end() || dit->second == nullptr) {
+				continue;
+			}
+			const uint32_t bsz = buffer_sizes[init.logical_id];
+			for (const SparseRun &run : init.runs) {
+				if (!run.bytes.empty() && run.offset <= bsz && run.bytes.size() <= bsz - run.offset) {
+					std::memcpy(dit->second + run.offset, run.bytes.data(), run.bytes.size());
+				}
+			}
+		}
+		for (const auto &kv : active_dynamic_maps) {
+			RID res_rid = lookup_rid(kv.first);
+			if (res_rid.is_valid()) {
+				rd->buffer_flush(res_rid);
+			}
+		}
 		return true;
 	};
 
@@ -1120,7 +1282,16 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 						}
 						auto pit = pdif_map.find(pdif_id);
 						if (pit != pdif_map.end() && !pit->second.bytes.empty()) {
-							rd->buffer_update(logical_to_rid[lid], off, uint32_t(pit->second.bytes.size()), pit->second.bytes.data());
+							auto dit = active_dynamic_maps.find(lid);
+							if (dit != active_dynamic_maps.end() && dit->second != nullptr) {
+								const uint32_t bsz = buffer_sizes[lid];
+								if (off <= bsz && pit->second.bytes.size() <= bsz - off) {
+									std::memcpy(dit->second + off, pit->second.bytes.data(), pit->second.bytes.size());
+									rd->buffer_flush(logical_to_rid[lid]);
+								}
+							} else {
+								rd->buffer_update(logical_to_rid[lid], off, uint32_t(pit->second.bytes.size()), pit->second.bytes.data());
+							}
 						}
 					} break;
 					case CMD_BUFFER_COPY: {
@@ -1137,7 +1308,16 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 						if (!br.read_u64(lid) || !br.read_u32(off) || !br.read_u32(sz)) {
 							return false;
 						}
-						rd->buffer_clear(logical_to_rid[lid], off, sz);
+						auto dit = active_dynamic_maps.find(lid);
+						if (dit != active_dynamic_maps.end() && dit->second != nullptr) {
+							const uint32_t bsz = buffer_sizes[lid];
+							if (off <= bsz && sz <= bsz - off) {
+								std::memset(dit->second + off, 0, sz);
+								rd->buffer_flush(logical_to_rid[lid]);
+							}
+						} else {
+							rd->buffer_clear(logical_to_rid[lid], off, sz);
+						}
 					} break;
 					case CMD_TEXTURE_UPDATE: {
 						uint32_t pdif_id = 0, layer = 0;
@@ -1293,8 +1473,11 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 					case CMD_DRAW_BIND_VERTEX_BUFFERS_FORMAT: {
 						uint32_t vcnt = 0, bcnt = 0, ocnt = 0;
 						Vector<RD::VertexAttribute> attrs;
-						if (!br.read_u32(vcnt) || !read_vertex_attrs(br, attrs) || !br.read_u32(bcnt) || bcnt > 64u || size_t(bcnt) * 8u > br.remaining()) {
+						if (!br.read_u32(vcnt) || !read_vertex_attrs(br, attrs, has_vattr_binding) || !br.read_u32(bcnt) || bcnt > 64u || size_t(bcnt) * 8u > br.remaining()) {
 							return false;
+						}
+						if (!has_vattr_binding) {
+							infer_legacy_interleaved_bindings(attrs, bcnt);
 						}
 						Vector<RID> bufs;
 						bufs.resize(int(bcnt));

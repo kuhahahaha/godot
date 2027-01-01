@@ -2890,7 +2890,7 @@ RID RenderingDevice::_storage_buffer_create_internal(uint32_t p_size_bytes, Span
 		m.size_bytes = p_size_bytes;
 		m.usage_flags = uint32_t(p_usage);
 		m.creation_bits = uint32_t(p_creation_bits);
-		rd_capture_coordinator->register_buffer(id.get_id(), m);
+		rd_capture_coordinator->register_buffer(id.get_id(), m, p_data.ptr(), size_t(p_data.size()));
 	}
 	return id;
 }
@@ -3317,6 +3317,13 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 		m.swizzle_b = uint32_t(p_view.swizzle_b);
 		m.swizzle_a = uint32_t(p_view.swizzle_a);
 		rd_capture_coordinator->register_texture(id.get_id(), m);
+		if (unlikely(rd_capture_coordinator->is_frame_f1_recording() && !data.is_empty())) {
+			for (int i = 0; i < data.size(); ++i) {
+				if (!data[i].is_empty()) {
+					rd_capture_coordinator->register_texture_init_layer(id.get_id(), uint32_t(i), data[i].ptr(), size_t(data[i].size()));
+				}
+			}
+		}
 	}
 
 	return id;
@@ -4451,6 +4458,9 @@ void RenderingDevice::_texture_ensure_shareable_format(RID p_texture, const Data
 	ERR_FAIL_NULL(texture);
 	if (!texture->allowed_shared_formats.has(p_shareable_format)) {
 		texture->allowed_shared_formats.push_back(p_shareable_format);
+	}
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture_coordinator->add_texture_shareable_format(p_texture.get_id(), uint32_t(p_shareable_format));
 	}
 }
 
@@ -6304,7 +6314,7 @@ RID RenderingDevice::_vertex_buffer_create_internal(uint32_t p_size_bytes, Span<
 		m.kind = rd_capture::BUF_VERTEX;
 		m.size_bytes = p_size_bytes;
 		m.creation_bits = uint32_t(p_creation_bits);
-		rd_capture_coordinator->register_buffer(id.get_id(), m);
+		rd_capture_coordinator->register_buffer(id.get_id(), m, p_data.ptr(), size_t(p_data.size()));
 	}
 	return id;
 }
@@ -6476,6 +6486,7 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 			a.format = uint32_t(vattrs[i].format);
 			a.stride = vattrs[i].stride;
 			a.frequency = uint32_t(vattrs[i].frequency);
+			a.binding = vattrs[i].binding;
 			m.attributes.push_back(a);
 		}
 		for (int i = 0; i < p_src_buffers.size(); ++i) {
@@ -6800,7 +6811,7 @@ RID RenderingDevice::_index_buffer_create_internal(uint32_t p_index_count, Index
 		m.index_count = p_index_count;
 		m.index_format = uint32_t(p_format);
 		m.use_restart_indices = p_use_restart_indices;
-		rd_capture_coordinator->register_buffer(id.get_id(), m);
+		rd_capture_coordinator->register_buffer(id.get_id(), m, p_data.ptr(), size_t(p_data.size()));
 	}
 	return id;
 }
@@ -7235,7 +7246,7 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 		m.kind = rd_capture::BUF_UNIFORM;
 		m.size_bytes = p_size_bytes;
 		m.creation_bits = uint32_t(p_creation_bits);
-		rd_capture_coordinator->register_buffer(id.get_id(), m);
+		rd_capture_coordinator->register_buffer(id.get_id(), m, p_data.ptr(), size_t(p_data.size()));
 	}
 	return id;
 }
@@ -8066,6 +8077,7 @@ RID RenderingDevice::render_pipeline_create(RID p_shader, FramebufferFormatID p_
 					a.format = uint32_t(va[i].format);
 					a.stride = va[i].stride;
 					a.frequency = uint32_t(va[i].frequency);
+					a.binding = va[i].binding;
 					m.vertex_attributes.push_back(a);
 				}
 			}
@@ -10149,6 +10161,7 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 			ra.format = uint32_t(va.format);
 			ra.stride = va.stride;
 			ra.frequency = uint32_t(va.frequency);
+			ra.binding = va.binding;
 			attrs.push_back(ra);
 		}
 		std::vector<uint64_t> buf_rids;

@@ -30,6 +30,9 @@
 
 #pragma once
 
+#include <memory>
+#include <string>
+
 #include "core/extension/gdextension_qualification_physical.h"
 #include "core/extension/gdextension_record_source.h"
 #include "servers/rendering/native_depth_allocation_projection.h"

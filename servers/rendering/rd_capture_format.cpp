@@ -140,7 +140,7 @@ uint64_t hash_block_nz(const uint8_t *p_data, size_t p_len, bool &r_nonzero) {
 std::string compute_layout_fingerprint() {
 	char buf[256];
 	std::snprintf(buf, sizeof(buf),
-			"rdcap_v%u|fh=%zu|ch=%zu|page=%u|cmd_abi=2|rsrc_abi=1|pipe_abi=1|shdr_abi=2",
+			"rdcap_v%u|fh=%zu|ch=%zu|page=%u|cmd_abi=2|rsrc_abi=2|pipe_abi=2|shdr_abi=2",
 			kFormatVersion, sizeof(FileHeader), sizeof(ChunkHeader), kPageSize);
 	return std::string(buf);
 }
