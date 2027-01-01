@@ -2743,6 +2743,9 @@ uint8_t *RenderingDevice::buffer_persistent_map_advance(RID p_buffer) {
 	uint8_t *mapping = driver->buffer_persistent_map_advance(buffer->driver_id, frames_drawn);
 	if (mapping) {
 		buffer->native_external_access = true;
+		if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+			rd_capture_coordinator->rec_buffer_persistent_map(p_buffer.get_id(), mapping, buffer->size);
+		}
 	}
 	return mapping;
 }
@@ -2754,6 +2757,9 @@ void RenderingDevice::buffer_flush(RID p_buffer) {
 	ERR_FAIL_NULL_MSG(buffer, "Buffer argument is not a valid buffer of any type.");
 	ERR_FAIL_COND(buffer->qualification_return);
 	driver->buffer_flush(buffer->driver_id);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_buffer_flush(p_buffer.get_id());
+	}
 }
 
 uint64_t RenderingDevice::_reserve_backing_serial() {
@@ -3304,6 +3310,7 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 		}
 		m.is_resolve_buffer = format.is_resolve_buffer;
 		m.is_discardable = format.is_discardable;
+		m.can_readback = ((m.usage_bits & TEXTURE_USAGE_CAN_COPY_FROM_BIT) != 0) || rd_cap_forced_copy_from;
 		m.view_format_override = uint32_t(p_view.format_override);
 		m.swizzle_r = uint32_t(p_view.swizzle_r);
 		m.swizzle_g = uint32_t(p_view.swizzle_g);
@@ -7100,6 +7107,15 @@ RID RenderingDevice::_qualification_shader_create(const Vector<uint8_t> &p_shade
 			if (!p_shader_binary.is_empty()) {
 				m.bytecode.assign(p_shader_binary.ptr(), p_shader_binary.ptr() + p_shader_binary.size());
 			}
+			for (const PipelineImmutableSampler &source_sampler : p_immutable_samplers) {
+				rd_capture::RecordedImmutableSampler ris{};
+				ris.uniform_type = uint32_t(source_sampler.uniform_type);
+				ris.binding = source_sampler.binding;
+				for (uint32_t j = 0; j < source_sampler.get_id_count(); ++j) {
+					ris.sampler_rids.push_back(source_sampler.get_id(j).get_id());
+				}
+				m.immutable_samplers.push_back(std::move(ris));
+			}
 			rd_capture_coordinator->register_shader(id.get_id(), m);
 		}
 	}
@@ -9331,6 +9347,11 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
 	draw_graph.add_draw_list_set_viewport(viewport);
 	draw_graph.add_draw_list_set_scissor(viewport);
 
+	if (rd_capture_coordinator != nullptr) {
+		rd_capture_in_screen_draw_list = true;
+		rd_capture_coordinator->push_record_suppress();
+	}
+
 	return int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT;
 }
 
@@ -9366,6 +9387,11 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen_discard(
 
 	draw_graph.add_draw_list_set_viewport(viewport);
 	draw_graph.add_draw_list_set_scissor(viewport);
+
+	if (rd_capture_coordinator != nullptr) {
+		rd_capture_in_screen_draw_list = true;
+		rd_capture_coordinator->push_record_suppress();
+	}
 
 	return int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT;
 }
@@ -10112,6 +10138,31 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 	}
 
 	draw_list.validation.vertex_array_size = p_vertex_count;
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		std::vector<rd_capture::RecordedVertexAttr> attrs;
+		attrs.reserve(vertex_description->vertex_formats.size());
+		for (int i = 0; i < vertex_description->vertex_formats.size(); ++i) {
+			const VertexAttribute &va = vertex_description->vertex_formats[i];
+			rd_capture::RecordedVertexAttr ra{};
+			ra.location = va.location;
+			ra.offset = va.offset;
+			ra.format = uint32_t(va.format);
+			ra.stride = va.stride;
+			ra.frequency = uint32_t(va.frequency);
+			attrs.push_back(ra);
+		}
+		std::vector<uint64_t> buf_rids;
+		buf_rids.reserve(p_vertex_buffers.size());
+		for (uint32_t i = 0; i < p_vertex_buffers.size(); ++i) {
+			buf_rids.push_back(p_vertex_buffers[i].get_id());
+		}
+		std::vector<uint64_t> offs;
+		offs.reserve(offsets_span.size());
+		for (uint32_t i = 0; i < offsets_span.size(); ++i) {
+			offs.push_back(offsets_span[i]);
+		}
+		rd_capture_coordinator->rec_draw_bind_vertex_buffers_format(p_vertex_count, attrs, buf_rids, offs);
+	}
 
 #ifdef DEBUG_ENABLED
 	draw_list.validation.vertex_format = p_vertex_format;
@@ -11086,6 +11137,17 @@ void RenderingDevice::draw_list_clear_depth_rects(DrawListID p_list, float p_dep
 	clear.color_attachment = 0;
 	clear.value.depth = p_depth_value;
 	draw_graph.add_draw_list_clear_attachments(VectorView(&clear, 1), VectorView(clipped, count));
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		std::vector<int32_t> rects_xywh;
+		rects_xywh.reserve(size_t(count) * 4u);
+		for (uint32_t i = 0; i < count; ++i) {
+			rects_xywh.push_back(clipped[i].position.x);
+			rects_xywh.push_back(clipped[i].position.y);
+			rects_xywh.push_back(clipped[i].size.x);
+			rects_xywh.push_back(clipped[i].size.y);
+		}
+		rd_capture_coordinator->rec_draw_clear_depth_rects(p_depth_value, rects_xywh);
+	}
 }
 
 uint32_t RenderingDevice::draw_list_get_current_pass() {
@@ -11115,6 +11177,10 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_switch_to_next_pass() {
 	_draw_list_start(viewport);
 	draw_list.render_area = render_area;
 	draw_list.begin_handle = begin_handle;
+
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_next_pass();
+	}
 
 	return int64_t(ID_TYPE_DRAW_LIST) << ID_BASE_SHIFT;
 }
@@ -11148,11 +11214,24 @@ void RenderingDevice::draw_list_end() {
 	if (production_output_list_head_owner) {
 		const Error err = _production_output_reads_close(true);
 		ERR_FAIL_COND_MSG(err != OK, vformat("Failed to close production output reads draw list (error=%d).", int(err)));
+		if (unlikely(rd_capture_coordinator != nullptr)) {
+			if (rd_capture_in_screen_draw_list) {
+				rd_capture_in_screen_draw_list = false;
+				rd_capture_coordinator->pop_record_suppress();
+			} else if (rd_capture_coordinator->is_frame_f1_recording()) {
+				rd_capture_coordinator->rec_draw_end();
+			}
+		}
 		return;
 	}
 	_draw_list_end_recorded(false);
-	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
-		rd_capture_coordinator->rec_draw_end();
+	if (unlikely(rd_capture_coordinator != nullptr)) {
+		if (rd_capture_in_screen_draw_list) {
+			rd_capture_in_screen_draw_list = false;
+			rd_capture_coordinator->pop_record_suppress();
+		} else if (rd_capture_coordinator->is_frame_f1_recording()) {
+			rd_capture_coordinator->rec_draw_end();
+		}
 	}
 }
 
@@ -20732,6 +20811,35 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 				std::string(dev_utf8.get_data(), size_t(dev_utf8.length())),
 				std::string(api_utf8.get_data(), size_t(api_utf8.length())),
 				64u);
+
+		// Boot-time opt-in env vars (read once on main RD only; zero steady-state overhead when unset).
+		if (is_main_instance && OS::get_singleton()) {
+			const String env_enable = OS::get_singleton()->get_environment("GODOT_RD_CAPTURE");
+			const String env_frame = OS::get_singleton()->get_environment("GODOT_RD_CAPTURE_FRAME");
+			if (env_enable == "1" || env_enable.to_lower() == "true" || !env_frame.is_empty()) {
+				rd_capture_coordinator->set_enabled(true);
+				if (!env_frame.is_empty()) {
+					rd_capture::SnapshotRequest auto_req{};
+					const String env_dir = OS::get_singleton()->get_environment("GODOT_RD_CAPTURE_DIR");
+					if (!env_dir.is_empty()) {
+						auto_req.output_dir = env_dir.utf8().get_data();
+					} else if (!OS::get_singleton()->get_cache_path().is_empty()) {
+						auto_req.output_dir = (OS::get_singleton()->get_cache_path().path_join("rd_captures")).utf8().get_data();
+					} else {
+						auto_req.output_dir = "/tmp/rd_captures";
+					}
+					const String env_label = OS::get_singleton()->get_environment("GODOT_RD_CAPTURE_LABEL");
+					auto_req.label = env_label.is_empty() ? "auto" : std::string(env_label.utf8().get_data());
+					auto_req.warmup_frames = static_cast<uint32_t>(MAX(0, env_frame.to_int()));
+					const String env_prof = OS::get_singleton()->get_environment("GODOT_RD_CAPTURE_PROFILE_ONLY");
+					auto_req.profile_only = (env_prof == "1" || env_prof.to_lower() == "true");
+					const String env_quit = OS::get_singleton()->get_environment("GODOT_RD_CAPTURE_QUIT");
+					const bool quit_after = (env_quit == "1" || env_quit.to_lower() == "true");
+					rd_capture_coordinator->configure_auto_capture(true, quit_after);
+					rd_capture_coordinator->request_snapshot(auto_req);
+				}
+			}
+		}
 	}
 
 	return GDExtensionDeviceExit::Registry::get_singleton().device_created(this);

@@ -3440,6 +3440,7 @@ private:
 	RenderingDeviceGraph draw_graph;
 	std::unique_ptr<rd_capture::RdFrameCaptureCoordinator> rd_capture_coordinator;
 	bool rd_capture_replay_copy_override = false;
+	bool rd_capture_in_screen_draw_list = false;
 
 	/**************************/
 	/**** QUEUE MANAGEMENT ****/

@@ -73,6 +73,9 @@ enum CmdOpcode : uint8_t {
 	CMD_DRAW_DRAW_INDIRECT = 52,
 	CMD_DRAW_DRAW_INDEXED_INDIRECT = 53,
 	CMD_DRAW_END = 54,
+	CMD_DRAW_BIND_VERTEX_BUFFERS_FORMAT = 55,
+	CMD_DRAW_CLEAR_DEPTH_RECTS = 56,
+	CMD_DRAW_NEXT_PASS = 57,
 };
 
 enum BufferKind : uint8_t {
@@ -148,6 +151,7 @@ struct RecordedTextureMeta {
 	std::vector<uint32_t> shareable_formats;
 	bool is_resolve_buffer = false;
 	bool is_discardable = false;
+	bool can_readback = false;
 	// View
 	uint32_t view_format_override = 0;
 	uint32_t swizzle_r = 0;
@@ -181,9 +185,16 @@ struct RecordedSamplerMeta {
 	bool unnormalized_uvw = false;
 };
 
+struct RecordedImmutableSampler {
+	uint32_t uniform_type = 0;
+	uint32_t binding = 0;
+	std::vector<uint64_t> sampler_rids;
+};
+
 struct RecordedShaderMeta {
 	std::string name;
 	std::vector<uint8_t> bytecode;
+	std::vector<RecordedImmutableSampler> immutable_samplers;
 };
 
 struct RecordedVertexAttr {
@@ -357,19 +368,27 @@ public:
 		return g_rd_cap_enabled.load(std::memory_order_relaxed);
 	}
 
-	// Scoped suppression for internal synthetic list splits (e.g. compute_list_add_barrier).
+	// Scoped suppression for internal synthetic list splits (e.g. compute_list_add_barrier)
+	// and swapchain-only screen draw lists (draw_list_begin_for_screen*).
+	void push_record_suppress() noexcept { suppress_recording_depth_++; }
+	void pop_record_suppress() noexcept {
+		if (suppress_recording_depth_ > 0) {
+			suppress_recording_depth_--;
+		}
+	}
+
 	class ScopedRecordSuppress {
 		RdFrameCaptureCoordinator *coord_ = nullptr;
 	public:
 		explicit ScopedRecordSuppress(RdFrameCaptureCoordinator *p_coord) :
 				coord_(p_coord) {
 			if (coord_) {
-				coord_->suppress_recording_depth_++;
+				coord_->push_record_suppress();
 			}
 		}
 		~ScopedRecordSuppress() {
-			if (coord_ && coord_->suppress_recording_depth_ > 0) {
-				coord_->suppress_recording_depth_--;
+			if (coord_) {
+				coord_->pop_record_suppress();
 			}
 		}
 	};
@@ -404,6 +423,8 @@ public:
 	void rec_label_begin(const std::string &p_name);
 	void rec_label_end();
 	void rec_buffer_update(uint64_t p_buf_rid, uint32_t p_offset, uint32_t p_size, const uint8_t *p_data);
+	void rec_buffer_persistent_map(uint64_t p_buf_rid, const uint8_t *p_ptr, uint32_t p_size);
+	void rec_buffer_flush(uint64_t p_buf_rid);
 	void rec_buffer_copy(uint64_t p_src_rid, uint64_t p_dst_rid, uint32_t p_src_off, uint32_t p_dst_off, uint32_t p_size);
 	void rec_buffer_clear(uint64_t p_buf_rid, uint32_t p_offset, uint32_t p_size);
 	void rec_texture_update(uint64_t p_tex_rid, uint32_t p_layer, const uint8_t *p_data, size_t p_len);
@@ -424,10 +445,13 @@ public:
 	void rec_draw_bind_pipeline(uint64_t p_pipe_rid);
 	void rec_draw_bind_uniform_set(uint64_t p_uset_rid, uint32_t p_set_index);
 	void rec_draw_bind_vertex_array(uint64_t p_va_rid);
+	void rec_draw_bind_vertex_buffers_format(uint32_t p_vertex_count, const std::vector<RecordedVertexAttr> &p_attrs, const std::vector<uint64_t> &p_buf_rids, const std::vector<uint64_t> &p_offsets);
 	void rec_draw_bind_index_array(uint64_t p_ia_rid);
 	void rec_draw_set_push_constant(const void *p_data, uint32_t p_size);
 	void rec_draw_set_viewport(float x, float y, float w, float h);
 	void rec_draw_set_scissor(float x, float y, float w, float h);
+	void rec_draw_clear_depth_rects(float p_depth_value, const std::vector<int32_t> &p_rects_xywh);
+	void rec_draw_next_pass();
 	void rec_draw_set_blend_constants(float r, float g, float b, float a);
 	void rec_draw_set_line_width(float w);
 	void rec_draw_draw(bool p_use_indices, uint32_t p_instances, uint32_t p_procedural_vertices);
@@ -437,6 +461,12 @@ public:
 	// Explicit standalone capture helper (used by --self-check and local RD capture).
 	bool start_frame_f1_capture_now(const SnapshotRequest &p_req, const std::string &p_embedded_prof_report);
 	bool finish_frame_f1_capture_now(uint64_t p_present_tex_rid, uint32_t p_present_width, uint32_t p_present_height, uint32_t p_present_format, const uint8_t *p_present_rgba_bytes, size_t p_present_bytes_len);
+
+	// Boot-time CLI/env automated capture flags (read once at initialize).
+	void configure_auto_capture(bool p_log_on_complete, bool p_quit_on_complete) noexcept {
+		auto_log_on_complete_ = p_log_on_complete;
+		auto_quit_on_complete_ = p_quit_on_complete;
+	}
 
 	// Called by RenderingDevice::swap_buffers immediately after submitting Frame F+1
 	// so multi-buffered targets are read back before Frame F+2 overwrites them.
@@ -460,6 +490,11 @@ private:
 
 		// Track per-resource 4 KiB page hashes for mid-frame PDIF & post-submit refresh.
 		std::unordered_map<uint64_t, std::vector<uint64_t>> buffer_page_hashes;
+		struct MappedPersistentBuf {
+			const uint8_t *ptr = nullptr;
+			uint32_t size = 0;
+		};
+		std::unordered_map<uint64_t, MappedPersistentBuf> mapped_persistent_buffers;
 		uint64_t texture_readback_bytes_used = 0;
 		uint64_t last_drawn_color_tex_rid = 0;
 		uint32_t cmd_count = 0;
@@ -471,6 +506,7 @@ private:
 			next_buf_idx = next_tex_idx = next_smp_idx = next_shd_idx = 1;
 			next_rpipe_idx = next_cpipe_idx = next_fb_idx = next_uset_idx = next_va_idx = next_ia_idx = 1;
 			buffer_page_hashes.clear();
+			mapped_persistent_buffers.clear();
 			texture_readback_bytes_used = 0;
 			last_drawn_color_tex_rid = 0;
 			cmd_count = 0;
@@ -500,6 +536,8 @@ private:
 
 	// Emit mid-frame sparse PDIF chunk and refresh page hashes.
 	void emit_buffer_pdif(uint64_t p_logical_buf_id, uint32_t p_offset, const uint8_t *p_data, uint32_t p_size);
+	void flush_mapped_persistent_buffer(uint64_t p_buf_rid);
+	void flush_all_mapped_persistent_buffers();
 
 	std::string make_output_filename(const std::string &p_dir, const std::string &p_prefix, const std::string &p_label, const std::string &p_ext) const;
 
@@ -538,7 +576,9 @@ private:
 	LogicalState logical_;
 	bool internal_readback_guard_ = false; // Re-entrancy guard during read-only initial snapshot readbacks.
 	bool in_lifecycle_hook_guard_ = false; // Prevents recursive _begin_frame/_end_frame during synchronous readback.
-	uint32_t suppress_recording_depth_ = 0; // Suppresses nested rec_* during internal list splits.
+	uint32_t suppress_recording_depth_ = 0; // Suppresses nested rec_* during internal list splits / screen blit passes.
+	bool auto_log_on_complete_ = false;
+	bool auto_quit_on_complete_ = false;
 
 	// RAII scope guard for render-thread rec_*() calls so abort_and_wait() never races with recording.
 	class RecScopeGuard {

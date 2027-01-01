@@ -436,6 +436,14 @@ void RdFrameCaptureCoordinator::on_begin_frame(uint32_t p_frame_slot, uint64_t p
 					last_error_.clear();
 					completed_captures_++;
 					phase_.store(CapturePhase::IDLE, std::memory_order_release);
+					if (auto_log_on_complete_) {
+						std::printf("[RD-CAPTURE] AUTO-PROFILE COMPLETE: path=%s\n", out_path.c_str());
+						std::fflush(stdout);
+						if (auto_quit_on_complete_) {
+							lock.unlock();
+							std::_Exit(0);
+						}
+					}
 				}
 				state_cv_.notify_all();
 				return;
@@ -482,7 +490,13 @@ void RdFrameCaptureCoordinator::on_begin_frame(uint32_t p_frame_slot, uint64_t p
 					has_tm = true;
 				}
 			}
-			if (has_tm && !tm.is_discardable && is_color_readable_format(tm.format) && tm.samples == uint32_t(RD::TEXTURE_SAMPLES_1)) {
+			if (has_tm && tm.can_readback && !tm.is_discardable && is_color_readable_format(tm.format) && tm.samples == uint32_t(RD::TEXTURE_SAMPLES_1)) {
+				struct FinalizeLifecycleGuard {
+					bool &flag;
+					bool prev;
+					explicit FinalizeLifecycleGuard(bool &f) : flag(f), prev(f) { flag = true; }
+					~FinalizeLifecycleGuard() { flag = prev; }
+				} lg(in_lifecycle_hook_guard_);
 				internal_readback_guard_ = true;
 				Vector<uint8_t> data = rd_->texture_get_data(RID::from_uint64(target_rid), 0);
 				internal_readback_guard_ = false;
@@ -513,6 +527,15 @@ void RdFrameCaptureCoordinator::on_begin_frame(uint32_t p_frame_slot, uint64_t p
 			logical_.clear();
 			frame_f1_submitted_ = false;
 			phase_.store(CapturePhase::IDLE, std::memory_order_release);
+			if (auto_log_on_complete_) {
+				std::printf("[RD-CAPTURE] AUTO-CAPTURE COMPLETE: path=%s present=%ux%u sha256=%s\n",
+						out_path.c_str(), pw, ph, out_sha.c_str());
+				std::fflush(stdout);
+				if (auto_quit_on_complete_) {
+					lock.unlock();
+					std::_Exit(0);
+				}
+			}
 		}
 		state_cv_.notify_all();
 	}
@@ -552,6 +575,8 @@ void RdFrameCaptureCoordinator::on_end_frame(uint32_t p_frame_slot, RenderingDev
 	}
 
 	if (p == CapturePhase::FRAME_F1_ACTIVE && p_frame_slot == frame_f1_slot_) {
+		// Flush any trailing persistent-mapped CPU buffer writes before sealing CMDS.
+		flush_all_mapped_persistent_buffers();
 		// Seal CMDS chunk before GPU submit; LPIX/PRES + commit happens once fence signals in FINALIZING!
 		phase_.store(CapturePhase::FINALIZING, std::memory_order_release);
 		frame_f1_submitted_ = true;
@@ -874,17 +899,22 @@ void RdFrameCaptureCoordinator::unregister_rid(uint64_t p_rid) {
 	if (p_rid == 0) {
 		return;
 	}
-	std::lock_guard<std::mutex> lock(meta_mutex_);
-	buffers_.erase(p_rid);
-	textures_.erase(p_rid);
-	samplers_.erase(p_rid);
-	shaders_.erase(p_rid);
-	vertex_arrays_.erase(p_rid);
-	index_arrays_.erase(p_rid);
-	framebuffers_.erase(p_rid);
-	uniform_sets_.erase(p_rid);
-	render_pipelines_.erase(p_rid);
-	compute_pipelines_.erase(p_rid);
+	{
+		std::lock_guard<std::mutex> lock(meta_mutex_);
+		buffers_.erase(p_rid);
+		textures_.erase(p_rid);
+		samplers_.erase(p_rid);
+		shaders_.erase(p_rid);
+		vertex_arrays_.erase(p_rid);
+		index_arrays_.erase(p_rid);
+		framebuffers_.erase(p_rid);
+		uniform_sets_.erase(p_rid);
+		render_pipelines_.erase(p_rid);
+		compute_pipelines_.erase(p_rid);
+	}
+	if (is_frame_f1_recording()) {
+		logical_.mapped_persistent_buffers.erase(p_rid);
+	}
 }
 
 void RdFrameCaptureCoordinator::register_shader_name(uint64_t p_driver_id, const std::string &p_name) {
@@ -946,7 +976,8 @@ uint64_t RdFrameCaptureCoordinator::ensure_buffer_serialized(uint64_t p_rid, boo
 
 	// Stream initial read-only GPU buffer contents via 4 KiB sparse zero-page RSPC chunk
 	// STRICTLY when p_allow_gpu_readback == true (empty-graph pre-frame boundary, never mid-pass!).
-	if (p_allow_gpu_readback && rd_ && meta.size_bytes > 0 && !internal_readback_guard_) {
+	// Skip BUF_TEXTURE since Godot's _get_buffer_from_owner() does not support texture buffer readback.
+	if (p_allow_gpu_readback && rd_ && meta.kind != BUF_TEXTURE && meta.size_bytes > 0 && !internal_readback_guard_) {
 		internal_readback_guard_ = true;
 		Vector<uint8_t> data = rd_->buffer_get_data(RID::from_uint64(p_rid), 0, meta.size_bytes);
 		internal_readback_guard_ = false;
@@ -1025,6 +1056,7 @@ uint64_t RdFrameCaptureCoordinator::ensure_texture_serialized(uint64_t p_rid, bo
 
 	// Stream initial GPU texture contents (read-only, capped by texture_budget_bytes, strictly at pre-frame boundary!).
 	const bool can_readback = p_allow_gpu_readback &&
+			meta.can_readback &&
 			(meta.create_kind == TEX_CREATE_NORMAL) &&
 			!meta.is_discardable &&
 			(meta.samples == uint32_t(RD::TEXTURE_SAMPLES_1)) &&
@@ -1113,6 +1145,25 @@ uint64_t RdFrameCaptureCoordinator::ensure_shader_serialized(uint64_t p_rid) {
 		}
 		meta = mit->second;
 	}
+	// Ensure any immutable samplers attached to this shader are serialized first.
+	struct ResolvedImmSampler {
+		uint32_t uniform_type = 0;
+		uint32_t binding = 0;
+		std::vector<uint64_t> logical_samplers;
+	};
+	std::vector<ResolvedImmSampler> resolved_imm;
+	resolved_imm.reserve(meta.immutable_samplers.size());
+	for (const auto &is : meta.immutable_samplers) {
+		ResolvedImmSampler r{};
+		r.uniform_type = is.uniform_type;
+		r.binding = is.binding;
+		r.logical_samplers.reserve(is.sampler_rids.size());
+		for (uint64_t srid : is.sampler_rids) {
+			r.logical_samplers.push_back(ensure_sampler_serialized(srid));
+		}
+		resolved_imm.push_back(std::move(r));
+	}
+
 	const uint64_t lid = encode_logical_id(KIND_SHADER, logical_.next_shd_idx++);
 	logical_.rid_to_logical[p_rid] = lid;
 
@@ -1122,6 +1173,15 @@ uint64_t RdFrameCaptureCoordinator::ensure_shader_serialized(uint64_t p_rid) {
 	desc.write_u64(uint64_t(meta.bytecode.size()));
 	if (!meta.bytecode.empty()) {
 		desc.write_bytes(meta.bytecode.data(), meta.bytecode.size());
+	}
+	desc.write_u32(static_cast<uint32_t>(resolved_imm.size()));
+	for (const auto &r : resolved_imm) {
+		desc.write_u32(r.uniform_type);
+		desc.write_u32(r.binding);
+		desc.write_u32(static_cast<uint32_t>(r.logical_samplers.size()));
+		for (uint64_t slid : r.logical_samplers) {
+			desc.write_u64(slid);
+		}
 	}
 	writer_.write_chunk(Tag::SHDR, CODEC_ZLIB, 0u, desc.data(), desc.size());
 	return lid;
@@ -1287,8 +1347,9 @@ uint64_t RdFrameCaptureCoordinator::ensure_uniform_set_serialized(uint64_t p_rid
 					break;
 				case RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE:
 				case RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE_BUFFER:
-					// Pairs of (sampler, texture/buffer)
-					if ((i % 2) == 0) {
+					// When immutable_sampler == true, ids contains ONLY textures/buffers (samplers are baked in the shader).
+					// Otherwise ids contains pairs of (sampler, texture/buffer).
+					if (!b.immutable_sampler && (i % 2) == 0) {
 						mapped = ensure_sampler_serialized(raw_id);
 					} else if (utype == RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE) {
 						mapped = ensure_texture_serialized(raw_id);
@@ -1513,6 +1574,89 @@ void RdFrameCaptureCoordinator::emit_buffer_pdif(uint64_t p_logical_buf_id, uint
 	logical_.cmd_count++;
 }
 
+void RdFrameCaptureCoordinator::flush_mapped_persistent_buffer(uint64_t p_buf_rid) {
+	auto it = logical_.mapped_persistent_buffers.find(p_buf_rid);
+	if (it == logical_.mapped_persistent_buffers.end() || !it->second.ptr || it->second.size == 0) {
+		return;
+	}
+	const uint8_t *ptr = it->second.ptr;
+	const uint32_t total_size = it->second.size;
+	const uint64_t lid = ensure_buffer_serialized(p_buf_rid);
+	if (lid == 0) {
+		return;
+	}
+	auto &hashes = logical_.buffer_page_hashes[lid];
+	const uint32_t page_count = (total_size + kPageSize - 1u) / kPageSize;
+	if (hashes.size() < page_count) {
+		hashes.resize(page_count, 0u);
+	}
+	// Diff 4 KiB pages in CPU-mapped RAM with 4-way unrolled hash_block_nz and emit only dirty runs.
+	uint32_t run_start = 0;
+	uint32_t run_end = 0;
+	bool in_run = false;
+	auto emit_run = [&]() {
+		if (!in_run || run_end <= run_start) {
+			return;
+		}
+		const uint32_t byte_off = run_start * kPageSize;
+		const uint32_t byte_end = std::min<uint32_t>(total_size, run_end * kPageSize);
+		const uint32_t byte_len = byte_end - byte_off;
+		if (byte_len > 0) {
+			const uint32_t pdif_id = ++logical_.pdif_count;
+			ByteWriter pdif;
+			pdif.write_u32(pdif_id);
+			pdif.write_u64(lid);
+			pdif.write_u32(byte_off);
+			pdif.write_u32(byte_len);
+			pdif.write_bytes(ptr + byte_off, byte_len);
+			writer_.write_chunk(Tag::PDIF, CODEC_ZLIB, pdif_id, pdif.data(), pdif.size());
+
+			logical_.cmd_stream.write_u8(uint8_t(CMD_BUFFER_UPDATE));
+			logical_.cmd_stream.write_u32(pdif_id);
+			logical_.cmd_stream.write_u64(lid);
+			logical_.cmd_stream.write_u32(byte_off);
+			logical_.cmd_stream.write_u32(byte_len);
+			logical_.cmd_count++;
+		}
+		in_run = false;
+	};
+
+	for (uint32_t pg = 0; pg < page_count; ++pg) {
+		const uint32_t off = pg * kPageSize;
+		const uint32_t len = std::min<uint32_t>(kPageSize, total_size - off);
+		bool nz = false;
+		const uint64_t h = hash_block_nz(ptr + off, len, nz);
+		if (hashes[pg] != h) {
+			hashes[pg] = h;
+			if (!in_run) {
+				run_start = pg;
+				run_end = pg + 1u;
+				in_run = true;
+			} else {
+				run_end = pg + 1u;
+			}
+		} else {
+			emit_run();
+		}
+	}
+	emit_run();
+}
+
+void RdFrameCaptureCoordinator::flush_all_mapped_persistent_buffers() {
+	if (logical_.mapped_persistent_buffers.empty()) {
+		return;
+	}
+	std::vector<uint64_t> rids;
+	rids.reserve(logical_.mapped_persistent_buffers.size());
+	for (const auto &kv : logical_.mapped_persistent_buffers) {
+		rids.push_back(kv.first);
+	}
+	std::sort(rids.begin(), rids.end());
+	for (uint64_t rid : rids) {
+		flush_mapped_persistent_buffer(rid);
+	}
+}
+
 // =========================================================================
 // Frame F+1 Command Recording Hooks
 // =========================================================================
@@ -1548,11 +1692,33 @@ void RdFrameCaptureCoordinator::rec_buffer_update(uint64_t p_buf_rid, uint32_t p
 	emit_buffer_pdif(lid, p_offset, p_data, p_size);
 }
 
+void RdFrameCaptureCoordinator::rec_buffer_persistent_map(uint64_t p_buf_rid, const uint8_t *p_ptr, uint32_t p_size) {
+	RecScopeGuard guard(this);
+	if (!guard || !p_ptr || p_size == 0 || p_buf_rid == 0) {
+		return;
+	}
+	// If this buffer was already mapped earlier in Frame F+1, flush any pending writes before slot advance.
+	if (logical_.mapped_persistent_buffers.count(p_buf_rid)) {
+		flush_mapped_persistent_buffer(p_buf_rid);
+	}
+	ensure_buffer_serialized(p_buf_rid);
+	logical_.mapped_persistent_buffers[p_buf_rid] = { p_ptr, p_size };
+}
+
+void RdFrameCaptureCoordinator::rec_buffer_flush(uint64_t p_buf_rid) {
+	RecScopeGuard guard(this);
+	if (!guard || p_buf_rid == 0) {
+		return;
+	}
+	flush_mapped_persistent_buffer(p_buf_rid);
+}
+
 void RdFrameCaptureCoordinator::rec_buffer_copy(uint64_t p_src_rid, uint64_t p_dst_rid, uint32_t p_src_off, uint32_t p_dst_off, uint32_t p_size) {
 	RecScopeGuard guard(this);
 	if (!guard) {
 		return;
 	}
+	flush_mapped_persistent_buffer(p_src_rid);
 	const uint64_t src_lid = ensure_buffer_serialized(p_src_rid);
 	const uint64_t dst_lid = ensure_buffer_serialized(p_dst_rid);
 	if (src_lid == 0 || dst_lid == 0) {
@@ -1684,6 +1850,7 @@ void RdFrameCaptureCoordinator::rec_compute_begin() {
 	if (!guard) {
 		return;
 	}
+	flush_all_mapped_persistent_buffers();
 	logical_.cmd_stream.write_u8(uint8_t(CMD_COMPUTE_BEGIN));
 	logical_.cmd_count++;
 }
@@ -1778,6 +1945,7 @@ void RdFrameCaptureCoordinator::rec_draw_begin(uint64_t p_fb_rid, uint32_t p_dra
 	if (!guard) {
 		return;
 	}
+	flush_all_mapped_persistent_buffers();
 	const uint64_t fb_lid = ensure_framebuffer_serialized(p_fb_rid);
 	if (fb_lid == 0) {
 		return;
@@ -1858,6 +2026,53 @@ void RdFrameCaptureCoordinator::rec_draw_bind_vertex_array(uint64_t p_va_rid) {
 	}
 	logical_.cmd_stream.write_u8(uint8_t(CMD_DRAW_BIND_VERTEX_ARRAY));
 	logical_.cmd_stream.write_u64(lid);
+	logical_.cmd_count++;
+}
+
+void RdFrameCaptureCoordinator::rec_draw_bind_vertex_buffers_format(uint32_t p_vertex_count, const std::vector<RecordedVertexAttr> &p_attrs, const std::vector<uint64_t> &p_buf_rids, const std::vector<uint64_t> &p_offsets) {
+	RecScopeGuard guard(this);
+	if (!guard) {
+		return;
+	}
+	std::vector<uint64_t> buf_lids;
+	buf_lids.reserve(p_buf_rids.size());
+	for (uint64_t br : p_buf_rids) {
+		buf_lids.push_back(br != 0 ? ensure_buffer_serialized(br) : 0u);
+	}
+	logical_.cmd_stream.write_u8(uint8_t(CMD_DRAW_BIND_VERTEX_BUFFERS_FORMAT));
+	logical_.cmd_stream.write_u32(p_vertex_count);
+	write_vertex_attrs(logical_.cmd_stream, p_attrs);
+	logical_.cmd_stream.write_u32(static_cast<uint32_t>(buf_lids.size()));
+	for (uint64_t bl : buf_lids) {
+		logical_.cmd_stream.write_u64(bl);
+	}
+	logical_.cmd_stream.write_u32(static_cast<uint32_t>(p_offsets.size()));
+	for (uint64_t off : p_offsets) {
+		logical_.cmd_stream.write_u64(off);
+	}
+	logical_.cmd_count++;
+}
+
+void RdFrameCaptureCoordinator::rec_draw_clear_depth_rects(float p_depth_value, const std::vector<int32_t> &p_rects_xywh) {
+	RecScopeGuard guard(this);
+	if (!guard || p_rects_xywh.empty()) {
+		return;
+	}
+	logical_.cmd_stream.write_u8(uint8_t(CMD_DRAW_CLEAR_DEPTH_RECTS));
+	logical_.cmd_stream.write_f32(p_depth_value);
+	logical_.cmd_stream.write_u32(static_cast<uint32_t>(p_rects_xywh.size() / 4u));
+	for (int32_t v : p_rects_xywh) {
+		logical_.cmd_stream.write_i32(v);
+	}
+	logical_.cmd_count++;
+}
+
+void RdFrameCaptureCoordinator::rec_draw_next_pass() {
+	RecScopeGuard guard(this);
+	if (!guard) {
+		return;
+	}
+	logical_.cmd_stream.write_u8(uint8_t(CMD_DRAW_NEXT_PASS));
 	logical_.cmd_count++;
 }
 

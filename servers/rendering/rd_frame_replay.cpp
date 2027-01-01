@@ -317,12 +317,57 @@ BenchStats compute_bench_stats(std::vector<double> p_samples) {
 	return st;
 }
 
-bool write_rgba8_to_ppm(const std::string &p_path, uint32_t p_width, uint32_t p_height, const uint8_t *p_rgba, size_t p_rgba_len) {
-	if (p_path.empty() || p_width == 0 || p_height == 0 || !p_rgba) {
+static float f16_bits_to_f32(uint16_t h) {
+	const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+	const uint32_t exp = (h >> 10) & 0x1Fu;
+	const uint32_t mant = h & 0x3FFu;
+	uint32_t f = 0;
+	if (exp == 0u) {
+		if (mant == 0u) {
+			f = sign;
+		} else {
+			uint32_t m = mant;
+			int32_t e = -14;
+			while ((m & 0x400u) == 0u) {
+				m <<= 1;
+				--e;
+			}
+			m &= 0x3FFu;
+			f = sign | (uint32_t(e + 127) << 23) | (m << 13);
+		}
+	} else if (exp == 31u) {
+		f = sign | 0x7F800000u | (mant << 13);
+	} else {
+		f = sign | ((exp + 112u) << 23) | (mant << 13);
+	}
+	float out = 0.0f;
+	std::memcpy(&out, &f, sizeof(out));
+	return out;
+}
+
+static uint8_t linear_hdr_to_srgb8(float v) {
+	if (!(v > 0.0f)) {
+		return 0u;
+	}
+	if (v >= 1.0f) {
+		return 255u;
+	}
+	const float s = (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+	const int iv = static_cast<int>(s * 255.0f + 0.5f);
+	return static_cast<uint8_t>(std::clamp(iv, 0, 255));
+}
+
+static bool write_pixels_to_ppm(const std::string &p_path, uint32_t p_width, uint32_t p_height, uint32_t p_format, const uint8_t *p_pixels, size_t p_len) {
+	if (p_path.empty() || p_width == 0 || p_height == 0 || !p_pixels) {
 		return false;
 	}
-	const size_t expected = size_t(p_width) * size_t(p_height) * 4u;
-	if (p_rgba_len < expected) {
+	const auto fmt = static_cast<RD::DataFormat>(p_format);
+	const bool is_f16 = (fmt == RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+	const bool is_f32 = (fmt == RD::DATA_FORMAT_R32G32B32A32_SFLOAT);
+	const bool is_bgra = (fmt == RD::DATA_FORMAT_B8G8R8A8_UNORM || fmt == RD::DATA_FORMAT_B8G8R8A8_SRGB);
+	const size_t bpp = is_f32 ? 16u : (is_f16 ? 8u : 4u);
+	const size_t expected = size_t(p_width) * size_t(p_height) * bpp;
+	if (p_len < expected) {
 		return false;
 	}
 	std::FILE *fp = std::fopen(p_path.c_str(), "wb");
@@ -332,11 +377,29 @@ bool write_rgba8_to_ppm(const std::string &p_path, uint32_t p_width, uint32_t p_
 	std::fprintf(fp, "P6\n%u %u\n255\n", p_width, p_height);
 	std::vector<uint8_t> row(size_t(p_width) * 3u);
 	for (uint32_t y = 0; y < p_height; ++y) {
-		const uint8_t *src = p_rgba + size_t(y) * size_t(p_width) * 4u;
+		const uint8_t *src = p_pixels + size_t(y) * size_t(p_width) * bpp;
 		for (uint32_t x = 0; x < p_width; ++x) {
-			row[size_t(x) * 3u + 0u] = src[size_t(x) * 4u + 0u];
-			row[size_t(x) * 3u + 1u] = src[size_t(x) * 4u + 1u];
-			row[size_t(x) * 3u + 2u] = src[size_t(x) * 4u + 2u];
+			if (is_f16) {
+				uint16_t h[4];
+				std::memcpy(h, src + size_t(x) * 8u, 8);
+				row[size_t(x) * 3u + 0u] = linear_hdr_to_srgb8(f16_bits_to_f32(h[0]));
+				row[size_t(x) * 3u + 1u] = linear_hdr_to_srgb8(f16_bits_to_f32(h[1]));
+				row[size_t(x) * 3u + 2u] = linear_hdr_to_srgb8(f16_bits_to_f32(h[2]));
+			} else if (is_f32) {
+				float f[4];
+				std::memcpy(f, src + size_t(x) * 16u, 16);
+				row[size_t(x) * 3u + 0u] = linear_hdr_to_srgb8(f[0]);
+				row[size_t(x) * 3u + 1u] = linear_hdr_to_srgb8(f[1]);
+				row[size_t(x) * 3u + 2u] = linear_hdr_to_srgb8(f[2]);
+			} else if (is_bgra) {
+				row[size_t(x) * 3u + 0u] = src[size_t(x) * 4u + 2u];
+				row[size_t(x) * 3u + 1u] = src[size_t(x) * 4u + 1u];
+				row[size_t(x) * 3u + 2u] = src[size_t(x) * 4u + 0u];
+			} else {
+				row[size_t(x) * 3u + 0u] = src[size_t(x) * 4u + 0u];
+				row[size_t(x) * 3u + 1u] = src[size_t(x) * 4u + 1u];
+				row[size_t(x) * 3u + 2u] = src[size_t(x) * 4u + 2u];
+			}
 		}
 		if (std::fwrite(row.data(), 1, row.size(), fp) != row.size()) {
 			std::fclose(fp);
@@ -345,6 +408,10 @@ bool write_rgba8_to_ppm(const std::string &p_path, uint32_t p_width, uint32_t p_
 	}
 	std::fclose(fp);
 	return true;
+}
+
+bool write_rgba8_to_ppm(const std::string &p_path, uint32_t p_width, uint32_t p_height, const uint8_t *p_rgba, size_t p_rgba_len) {
+	return write_pixels_to_ppm(p_path, p_width, p_height, uint32_t(RD::DATA_FORMAT_R8G8B8A8_UNORM), p_rgba, p_rgba_len);
 }
 
 ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
@@ -412,6 +479,10 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 	if (auto it = pres_kv.find("height"); it != pres_kv.end()) {
 		report.present_height = static_cast<uint32_t>(std::strtoul(it->second.c_str(), nullptr, 10));
 	}
+	uint32_t present_fmt = uint32_t(RD::DATA_FORMAT_R8G8B8A8_UNORM);
+	if (auto it = pres_kv.find("format"); it != pres_kv.end()) {
+		present_fmt = static_cast<uint32_t>(std::strtoul(it->second.c_str(), nullptr, 10));
+	}
 
 	// Spin up standalone headless production RenderingDevice.
 	StandaloneRdSession session;
@@ -476,7 +547,36 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 			if (bc_len > 0) {
 				br.read_bytes(bc.ptrw(), size_t(bc_len));
 			}
-			RID shd = rd->shader_create_from_bytecode(bc);
+			uint32_t imm_cnt = 0;
+			Vector<RD::PipelineImmutableSampler> imm_samplers;
+			if (br.remaining() >= 4u) {
+				if (!br.read_u32(imm_cnt) || imm_cnt > 64u) {
+					report.error = "Corrupt SHDR immutable samplers count";
+					return report;
+				}
+				for (uint32_t im = 0; im < imm_cnt; ++im) {
+					uint32_t utype = 0, bind = 0, scnt = 0;
+					if (!br.read_u32(utype) || !br.read_u32(bind) || !br.read_u32(scnt) || scnt > 64u || size_t(scnt) * 8u > br.remaining()) {
+						report.error = "Corrupt SHDR immutable sampler entry";
+						return report;
+					}
+					RD::PipelineImmutableSampler pis;
+					pis.uniform_type = static_cast<RD::UniformType>(utype);
+					pis.binding = bind;
+					for (uint32_t s = 0; s < scnt; ++s) {
+						uint64_t slid = 0;
+						if (!br.read_u64(slid)) {
+							report.error = "Corrupt SHDR immutable sampler lid";
+							return report;
+						}
+						pis.append_id(lookup_rid(slid));
+					}
+					imm_samplers.push_back(pis);
+				}
+			}
+			RID shd = imm_samplers.is_empty()
+					? rd->shader_create_from_bytecode(bc)
+					: rd->shader_create_from_bytecode_with_samplers(bc, RID(), imm_samplers);
 			if (!shd.is_valid()) {
 				report.error = "Failed to reconstruct shader: " + name;
 				return report;
@@ -766,7 +866,7 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 					if (!br.read_u64(mlid)) {
 						return report;
 					}
-					u.append_id(logical_to_rid[mlid]);
+					u.append_id(lookup_rid(mlid));
 				}
 				uniforms.write[int(b)] = u;
 			}
@@ -1190,6 +1290,56 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 						}
 						rd->draw_list_bind_vertex_array(cur_dl, logical_to_rid[lid]);
 					} break;
+					case CMD_DRAW_BIND_VERTEX_BUFFERS_FORMAT: {
+						uint32_t vcnt = 0, bcnt = 0, ocnt = 0;
+						Vector<RD::VertexAttribute> attrs;
+						if (!br.read_u32(vcnt) || !read_vertex_attrs(br, attrs) || !br.read_u32(bcnt) || bcnt > 64u || size_t(bcnt) * 8u > br.remaining()) {
+							return false;
+						}
+						Vector<RID> bufs;
+						bufs.resize(int(bcnt));
+						for (uint32_t b = 0; b < bcnt; ++b) {
+							uint64_t blid = 0;
+							if (!br.read_u64(blid)) {
+								return false;
+							}
+							bufs.write[int(b)] = blid != 0 ? lookup_rid(blid) : RID();
+						}
+						if (!br.read_u32(ocnt) || ocnt > 64u || size_t(ocnt) * 8u > br.remaining()) {
+							return false;
+						}
+						Vector<uint64_t> offs;
+						offs.resize(int(ocnt));
+						for (uint32_t o = 0; o < ocnt; ++o) {
+							uint64_t off = 0;
+							if (!br.read_u64(off)) {
+								return false;
+							}
+							offs.write[int(o)] = off;
+						}
+						RD::VertexFormatID vf = rd->vertex_format_create(attrs);
+						rd->draw_list_bind_vertex_buffers_format(cur_dl, vf, vcnt, Span<RID>(bufs.ptr(), bufs.size()), Span<uint64_t>(offs.ptr(), offs.size()));
+					} break;
+					case CMD_DRAW_CLEAR_DEPTH_RECTS: {
+						float depth_val = 1.0f;
+						uint32_t rcnt = 0;
+						if (!br.read_f32(depth_val) || !br.read_u32(rcnt) || rcnt > 256u || size_t(rcnt) * 16u > br.remaining()) {
+							return false;
+						}
+						Vector<Rect2i> rects;
+						rects.resize(int(rcnt));
+						for (uint32_t r = 0; r < rcnt; ++r) {
+							int32_t rx = 0, ry = 0, rw = 0, rh = 0;
+							if (!br.read_i32(rx) || !br.read_i32(ry) || !br.read_i32(rw) || !br.read_i32(rh)) {
+								return false;
+							}
+							rects.write[int(r)] = Rect2i(rx, ry, rw, rh);
+						}
+						rd->draw_list_clear_depth_rects(cur_dl, depth_val, VectorView<Rect2i>(rects.ptr(), rects.size()));
+					} break;
+					case CMD_DRAW_NEXT_PASS:
+						cur_dl = rd->draw_list_switch_to_next_pass();
+						break;
 					case CMD_DRAW_BIND_INDEX_ARRAY: {
 						uint64_t lid = 0;
 						if (!br.read_u64(lid)) {
@@ -1339,7 +1489,7 @@ ReplayReport run_rd_replay(const ReplayOptions &p_opts) {
 			report.replayed_sha256 = sha256_hex(pixels.ptr(), size_t(pixels.size()));
 			report.sha256_matched = !report.expected_sha256.empty() && (report.replayed_sha256 == report.expected_sha256);
 			if (!p_opts.dump_ppm_path.empty() && report.present_width > 0 && report.present_height > 0) {
-				write_rgba8_to_ppm(p_opts.dump_ppm_path, report.present_width, report.present_height, pixels.ptr(), size_t(pixels.size()));
+				write_pixels_to_ppm(p_opts.dump_ppm_path, report.present_width, report.present_height, present_fmt, pixels.ptr(), size_t(pixels.size()));
 			}
 		}
 	}
@@ -1591,6 +1741,9 @@ void main() {
 			rd->compute_list_bind_uniform_set(cl, comp_uset, 0);
 			const float pc[4] = { 0.37f, 1.0f, 0.0f, 0.0f };
 			rd->compute_list_set_push_constant(cl, pc, sizeof(pc));
+			rd->compute_list_dispatch(cl, 16, 1, 1);
+			// Exercise mid-compute-list barrier recording & replay (must preserve pipeline/sets/PC!).
+			rd->compute_list_add_barrier(cl);
 			rd->compute_list_dispatch(cl, 16, 1, 1);
 			rd->compute_list_end();
 			rd->draw_command_end_label();
