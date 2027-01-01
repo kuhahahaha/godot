@@ -80,6 +80,9 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
+#ifdef RD_ENABLED
+#include "servers/rendering/rd_frame_replay.h"
+#endif
 #include "servers/text/text_server.h"
 #include "servers/text/text_server_dummy.h"
 
@@ -1555,6 +1558,61 @@ int Main::test_entrypoint(int argc, char *argv[], bool &tests_need_run) {
 			tests_need_run = false;
 			return EXIT_SUCCESS;
 		}
+#ifdef RD_ENABLED
+		if (strcmp(argv[x], "--rd-replay") == 0) {
+			tests_need_run = true;
+			std::vector<std::string> replay_args;
+			bool info_only = false;
+			for (int j = x + 1; j < argc; ++j) {
+				replay_args.emplace_back(argv[j]);
+				if (strcmp(argv[j], "--info") == 0) {
+					info_only = true;
+				}
+			}
+			if (info_only) {
+				// Zero-GPU, zero-engine instant inspection!
+				return rd_capture::run_rd_replay_cli(replay_args);
+			}
+			// Minimal headless core + RD driver bootstrap (no DisplayServer, no SceneTree, no Project boot!).
+			// P0-1: Create ProjectSettings BEFORE MODULE_INITIALIZATION_LEVEL_CORE (glslang initializes at CORE)
+			// and do NOT call LEVEL_SERVERS without Physics/Nav managers.
+			Thread::make_main_thread();
+			OS::get_singleton()->initialize();
+			register_core_types();
+			engine = memnew(Engine);
+			globals = memnew(ProjectSettings);
+			GLOBAL_DEF("debug/settings/profiler/max_timestamp_query_elements", 256);
+			GLOBAL_DEF("rendering/rendering_device/staging_buffer/block_size_kb", 256);
+			GLOBAL_DEF("rendering/rendering_device/staging_buffer/max_size_mb", 64);
+			GLOBAL_DEF("rendering/rendering_device/staging_buffer/texture_upload_region_size_px", 64);
+			GLOBAL_DEF("rendering/rendering_device/staging_buffer/texture_download_region_size_px", 64);
+			GLOBAL_DEF("rendering/rendering_device/vsync/frame_queue_size", 2);
+			GLOBAL_DEF("rendering/rendering_device/pipeline_cache/enable", false);
+			GLOBAL_DEF("rendering/rendering_device/d3d12/max_resource_descriptors_per_frame", 16384);
+			GLOBAL_DEF("rendering/rendering_device/d3d12/max_sampler_descriptors_per_frame", 1024);
+			GLOBAL_DEF("rendering/rendering_device/d3d12/max_misc_descriptors_per_frame", 512);
+			WorkerThreadPool *wtp = memnew(WorkerThreadPool);
+			wtp->init();
+			initialize_modules(MODULE_INITIALIZATION_LEVEL_CORE);
+			const Error ext_err = register_core_extensions();
+			int status = EXIT_FAILURE;
+			if (ext_err == OK) {
+				status = rd_capture::run_rd_replay_cli(replay_args);
+				unregister_core_extensions();
+			}
+			uninitialize_modules(MODULE_INITIALIZATION_LEVEL_CORE);
+			wtp->finish();
+			memdelete(wtp);
+			memdelete(globals);
+			globals = nullptr;
+			memdelete(engine);
+			engine = nullptr;
+			unregister_core_types();
+			OS::get_singleton()->finalize_core();
+			Thread::release_main_thread();
+			return status;
+		}
+#endif // RD_ENABLED
 		if ((strncmp(argv[x], "--test", 6) == 0) && (strlen(argv[x]) == 6)) {
 			tests_need_run = true;
 #ifdef TESTS_ENABLED

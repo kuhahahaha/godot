@@ -2508,6 +2508,8 @@ void gdextension_setup_interface() {
 	REGISTER_INTERFACE_FUNC(image_ptr);
 	extern void register_image_codec_interfaces();
 	register_image_codec_interfaces();
+	extern void register_rd_capture_interfaces();
+	register_rd_capture_interfaces();
 }
 
 #undef REGISTER_INTERFACE_FUNCTION

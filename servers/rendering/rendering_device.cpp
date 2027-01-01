@@ -52,6 +52,7 @@
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
 #include "core/templates/fixed_vector.h"
+#include "servers/rendering/rd_frame_capture.h"
 #include "servers/rendering/renderer_rd/height_capture_checked_sink.h"
 #include "servers/rendering/renderer_rd/rd_program_precompile.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
@@ -1601,7 +1602,11 @@ Error RenderingDevice::buffer_copy_to_texture(RID p_buffer, RID p_texture, uint3
 }
 
 Error RenderingDevice::buffer_copy(RID p_src_buffer, RID p_dst_buffer, uint32_t p_src_offset, uint32_t p_dst_offset, uint32_t p_size) {
-	return _buffer_copy_recorded(p_src_buffer, p_dst_buffer, p_src_offset, p_dst_offset, p_size).error;
+	const Error err = _buffer_copy_recorded(p_src_buffer, p_dst_buffer, p_src_offset, p_dst_offset, p_size).error;
+	if (unlikely(err == OK && rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_buffer_copy(p_src_buffer.get_id(), p_dst_buffer.get_id(), p_src_offset, p_dst_offset, p_size);
+	}
+	return err;
 }
 
 RenderingDevice::CopyAppendResult RenderingDevice::_buffer_copy_recorded(RID p_src_buffer, RID p_dst_buffer, uint32_t p_src_offset, uint32_t p_dst_offset, uint32_t p_size) {
@@ -1912,7 +1917,11 @@ Error RenderingDevice::buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p
 		}
 	}
 #endif
-	return _buffer_update(buffer, p_buffer, p_offset, p_size, p_data);
+	const Error err = _buffer_update(buffer, p_buffer, p_offset, p_size, p_data);
+	if (unlikely(err == OK && rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_buffer_update(p_buffer.get_id(), p_offset, p_size, static_cast<const uint8_t *>(p_data));
+	}
+	return err;
 }
 
 Error RenderingDevice::buffer_update_retained_material_ubo(RID p_buffer, uint32_t p_offset, uint32_t p_size, const void *p_data) {
@@ -1932,7 +1941,11 @@ Error RenderingDevice::buffer_update_retained_material_ubo(RID p_buffer, uint32_
 	ERR_FAIL_NULL_V_MSG(buffer, ERR_INVALID_PARAMETER, "Retained material UBO update requires a valid uniform buffer.");
 	ERR_FAIL_COND_V_MSG(uint64_t(p_offset) + p_size > buffer->size, ERR_INVALID_PARAMETER, "Attempted to write retained material UBO past the end.");
 	ERR_FAIL_COND_V(buffer->qualification_return && !_production_resource_permitted(p_buffer), ERR_UNAUTHORIZED);
-	return _buffer_update(buffer, p_buffer, p_offset, p_size, p_data, nullptr, nullptr, true);
+	const Error err = _buffer_update(buffer, p_buffer, p_offset, p_size, p_data, nullptr, nullptr, true);
+	if (unlikely(err == OK && rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_buffer_update(p_buffer.get_id(), p_offset, p_size, static_cast<const uint8_t *>(p_data));
+	}
+	return err;
 }
 
 Error RenderingDevice::buffer_update_batch_fast_refresh(VectorView<FastRefreshUploadCopy> p_copies) {
@@ -2053,6 +2066,9 @@ Error RenderingDevice::buffer_update_batch_fast_refresh(VectorView<FastRefreshUp
 			if (fb_err != OK) {
 				return fb_err;
 			}
+			if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+				rd_capture_coordinator->rec_buffer_update(r.rid.get_id(), r.dst_offset, r.byte_size, r.src_data);
+			}
 		}
 		return OK;
 	}
@@ -2068,6 +2084,9 @@ Error RenderingDevice::buffer_update_batch_fast_refresh(VectorView<FastRefreshUp
 			const Error fb_err = _buffer_update(r.buffer, r.rid, r.dst_offset, r.byte_size, r.src_data);
 			if (fb_err != OK) {
 				return fb_err;
+			}
+			if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+				rd_capture_coordinator->rec_buffer_update(r.rid.get_id(), r.dst_offset, r.byte_size, r.src_data);
 			}
 		}
 		return OK;
@@ -2124,6 +2143,12 @@ Error RenderingDevice::buffer_update_batch_fast_refresh(VectorView<FastRefreshUp
 	draw_graph.add_buffer_update_batch(
 			VectorView<RDG::RecordedBufferBatchCopy>(tls_batch_copies.ptr(), tls_batch_copies.size()),
 			VectorView<RDG::ResourceTracker *>(tls_dst_trackers.ptr(), tls_dst_trackers.size()));
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		for (uint32_t i = 0; i < tls_resolved.size(); ++i) {
+			const ResolvedUpload &r = tls_resolved[i];
+			rd_capture_coordinator->rec_buffer_update(r.rid.get_id(), r.dst_offset, r.byte_size, r.src_data);
+		}
+	}
 	copy_bytes_count += total_raw_bytes_u64;
 	gpu_copy_count += tls_resolved.size();
 	return OK;
@@ -2282,6 +2307,9 @@ Error RenderingDevice::buffer_clear(RID p_buffer, uint32_t p_offset, uint32_t p_
 	}
 
 	draw_graph.add_buffer_clear(buffer->driver_id, buffer->draw_tracker, p_offset, p_size);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_buffer_clear(p_buffer.get_id(), p_offset, p_size);
+	}
 #if defined(TESTS_ENABLED) && defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED)
 	RenderCaptureTestHooks::observe_buffer_clear(p_buffer.get_id(), p_offset, p_size, uint64_t(get_instance_id()), buffer->driver_id.id, buffer->capture_test_allocation_serial);
 #endif
@@ -2850,6 +2878,14 @@ RID RenderingDevice::_storage_buffer_create_internal(uint32_t p_size_bytes, Span
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedBufferMeta m{};
+		m.kind = rd_capture::BUF_STORAGE;
+		m.size_bytes = p_size_bytes;
+		m.usage_flags = uint32_t(p_usage);
+		m.creation_bits = uint32_t(p_creation_bits);
+		rd_capture_coordinator->register_buffer(id.get_id(), m);
+	}
 	return id;
 }
 
@@ -2897,6 +2933,14 @@ RID RenderingDevice::texture_buffer_create(uint32_t p_size_elements, DataFormat 
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedBufferMeta m{};
+		m.kind = rd_capture::BUF_TEXTURE;
+		m.size_bytes = uint32_t(size_bytes);
+		m.texture_buffer_elements = p_size_elements;
+		m.texture_buffer_format = uint32_t(p_format);
+		rd_capture_coordinator->register_buffer(id.get_id(), m);
+	}
 	return id;
 }
 
@@ -3028,6 +3072,26 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 	}
 
 	uint32_t forced_usage_bits = _texture_vrs_method_to_usage_bits();
+	bool rd_cap_forced_copy_from = false;
+	bool rd_cap_forced_copy_to = false;
+	const bool rd_cap_track = unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors());
+	if (unlikely(rd_cap_track || rd_capture_replay_copy_override) &&
+			format.samples == TEXTURE_SAMPLES_1 && !format.is_discardable &&
+			!(format.usage_bits & (TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT | TEXTURE_USAGE_VRS_ATTACHMENT_BIT))) {
+		// P0-4: Put injected copy bits into forced_usage_bits so the driver texture supports readback/reset
+		// WITHOUT mutating texture.usage_flags or breaking FramebufferFormatKey equality!
+		const BitField<TextureUsageBits> supported = driver->texture_get_usages_supported_by_format(format.format, false);
+		if (!(format.usage_bits & TEXTURE_USAGE_CAN_COPY_FROM_BIT) && supported.has_flag(TEXTURE_USAGE_CAN_COPY_FROM_BIT)) {
+			format.usage_bits |= TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+			forced_usage_bits |= TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+			rd_cap_forced_copy_from = true;
+		}
+		if (rd_capture_replay_copy_override && !(format.usage_bits & TEXTURE_USAGE_CAN_UPDATE_BIT) && supported.has_flag(TEXTURE_USAGE_CAN_UPDATE_BIT)) {
+			format.usage_bits |= TEXTURE_USAGE_CAN_UPDATE_BIT;
+			forced_usage_bits |= TEXTURE_USAGE_CAN_UPDATE_BIT;
+			rd_cap_forced_copy_to = true;
+		}
+	}
 	if (data.size()) {
 		ERR_FAIL_COND_V_MSG(data.size() != (int)format.array_layers, RID(),
 				"Default supplied data for image format is of invalid length (" + itos(data.size()) + "), should be (" + itos(format.array_layers) + ").");
@@ -3111,6 +3175,8 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 	texture.is_discardable = format.is_discardable;
 	texture.is_subsampled = format.is_subsampled;
 	texture.usage_flags = format.usage_bits & ~forced_usage_bits;
+	texture.rd_capture_forced_copy_from = rd_cap_forced_copy_from;
+	texture.rd_capture_forced_copy_to = rd_cap_forced_copy_to;
 	texture.samples = format.samples;
 	texture.allowed_shared_formats = format.shareable_formats;
 	texture.has_initial_data = !data.is_empty();
@@ -3219,6 +3285,31 @@ RID RenderingDevice::_texture_create_internal(const TextureFormat &p_format, con
 		if (!use_direct_staging_upload && texture.draw_tracker != nullptr) {
 			texture.draw_tracker->usage = use_general_in_copy_queues ? RDG::RESOURCE_USAGE_GENERAL : RDG::RESOURCE_USAGE_COPY_TO;
 		}
+	}
+
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedTextureMeta m{};
+		m.create_kind = rd_capture::TEX_CREATE_NORMAL;
+		m.format = uint32_t(format.format);
+		m.width = format.width;
+		m.height = format.height;
+		m.depth = format.depth;
+		m.array_layers = format.array_layers;
+		m.mipmaps = format.mipmaps;
+		m.texture_type = uint32_t(format.texture_type);
+		m.samples = uint32_t(format.samples);
+		m.usage_bits = format.usage_bits & ~forced_usage_bits;
+		for (int sf = 0; sf < format.shareable_formats.size(); ++sf) {
+			m.shareable_formats.push_back(uint32_t(format.shareable_formats[sf]));
+		}
+		m.is_resolve_buffer = format.is_resolve_buffer;
+		m.is_discardable = format.is_discardable;
+		m.view_format_override = uint32_t(p_view.format_override);
+		m.swizzle_r = uint32_t(p_view.swizzle_r);
+		m.swizzle_g = uint32_t(p_view.swizzle_g);
+		m.swizzle_b = uint32_t(p_view.swizzle_b);
+		m.swizzle_a = uint32_t(p_view.swizzle_a);
+		rd_capture_coordinator->register_texture(id.get_id(), m);
 	}
 
 	return id;
@@ -3418,6 +3509,26 @@ RID RenderingDevice::texture_create_shared(const TextureView &p_view, RID p_with
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
 	_add_dependency(id, p_with_texture);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedTextureMeta m{};
+		m.create_kind = rd_capture::TEX_CREATE_SHARED;
+		m.format = uint32_t(texture.format);
+		m.width = texture.width;
+		m.height = texture.height;
+		m.depth = texture.depth;
+		m.array_layers = texture.layers;
+		m.mipmaps = texture.mipmaps;
+		m.texture_type = uint32_t(texture.type);
+		m.samples = uint32_t(texture.samples);
+		m.usage_bits = texture.usage_flags;
+		m.view_format_override = uint32_t(p_view.format_override);
+		m.swizzle_r = uint32_t(p_view.swizzle_r);
+		m.swizzle_g = uint32_t(p_view.swizzle_g);
+		m.swizzle_b = uint32_t(p_view.swizzle_b);
+		m.swizzle_a = uint32_t(p_view.swizzle_a);
+		m.owner_texture_rid = p_with_texture.get_id();
+		rd_capture_coordinator->register_texture(id.get_id(), m);
+	}
 
 	return id;
 }
@@ -3625,6 +3736,31 @@ RID RenderingDevice::texture_create_shared_from_slice(const TextureView &p_view,
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
 	_add_dependency(id, p_with_texture);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedTextureMeta m{};
+		m.create_kind = rd_capture::TEX_CREATE_SHARED_SLICE;
+		m.format = uint32_t(texture.format);
+		m.width = texture.width;
+		m.height = texture.height;
+		m.depth = texture.depth;
+		m.array_layers = texture.layers;
+		m.mipmaps = texture.mipmaps;
+		m.texture_type = uint32_t(texture.type);
+		m.samples = uint32_t(texture.samples);
+		m.usage_bits = texture.usage_flags;
+		m.view_format_override = uint32_t(p_view.format_override);
+		m.swizzle_r = uint32_t(p_view.swizzle_r);
+		m.swizzle_g = uint32_t(p_view.swizzle_g);
+		m.swizzle_b = uint32_t(p_view.swizzle_b);
+		m.swizzle_a = uint32_t(p_view.swizzle_a);
+		m.owner_texture_rid = p_with_texture.get_id();
+		m.slice_layer = p_layer;
+		m.slice_mipmap = p_mipmap;
+		m.slice_mipmaps = p_mipmaps;
+		m.slice_type = uint32_t(p_slice_type);
+		m.slice_layers = p_layers;
+		rd_capture_coordinator->register_texture(id.get_id(), m);
+	}
 
 	return id;
 }
@@ -3863,7 +3999,11 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 }
 
 Error RenderingDevice::texture_update(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data) {
-	return _texture_update_internal(p_texture, p_layer, p_data, false);
+	const Error err = _texture_update_internal(p_texture, p_layer, p_data, false);
+	if (unlikely(err == OK && rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_texture_update(p_texture.get_id(), p_layer, p_data.ptr(), size_t(p_data.size()));
+	}
+	return err;
 }
 
 Error RenderingDevice::_texture_update_internal(RID p_texture, uint32_t p_layer, const Vector<uint8_t> &p_data, bool p_skip_usage_check) {
@@ -3894,7 +4034,7 @@ Error RenderingDevice::_texture_update_internal(RID p_texture, uint32_t p_layer,
 	ERR_FAIL_COND_V_MSG(texture->bound, ERR_CANT_ACQUIRE_RESOURCE,
 			"Texture can't be updated while a draw list that uses it as part of a framebuffer is being created. Ensure the draw list is finalized (and that the color/depth texture using it is not set to `RenderingDevice.FINAL_ACTION_CONTINUE`) to update this texture.");
 
-	ERR_FAIL_COND_V_MSG(!p_skip_usage_check && !(texture->usage_flags & TEXTURE_USAGE_CAN_UPDATE_BIT), ERR_INVALID_PARAMETER, "Texture requires the `RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT` to be set to be updatable.");
+	ERR_FAIL_COND_V_MSG(!p_skip_usage_check && !(texture->usage_flags & TEXTURE_USAGE_CAN_UPDATE_BIT) && !texture->rd_capture_forced_copy_to, ERR_INVALID_PARAMETER, "Texture requires the `RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT` to be set to be updatable.");
 
 	uint32_t layer_count = _texture_layer_count(texture);
 	ERR_FAIL_COND_V(p_layer >= layer_count, ERR_INVALID_PARAMETER);
@@ -4426,7 +4566,7 @@ Vector<uint8_t> RenderingDevice::texture_get_data(RID p_texture, uint32_t p_laye
 
 	ERR_FAIL_COND_V_MSG(tex->bound, Vector<uint8_t>(),
 			"Texture can't be retrieved while a draw list that uses it as part of a framebuffer is being created. Ensure the draw list is finalized (and that the color/depth texture using it is not set to `RenderingDevice.FINAL_ACTION_CONTINUE`) to retrieve this texture.");
-	ERR_FAIL_COND_V_MSG(!(tex->usage_flags & TEXTURE_USAGE_CAN_COPY_FROM_BIT), Vector<uint8_t>(),
+	ERR_FAIL_COND_V_MSG(!(tex->usage_flags & TEXTURE_USAGE_CAN_COPY_FROM_BIT) && !tex->rd_capture_forced_copy_from, Vector<uint8_t>(),
 			"Texture requires the `RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT` to be set to be retrieved.");
 
 	ERR_FAIL_COND_V(p_layer >= tex->layers, Vector<uint8_t>());
@@ -4939,6 +5079,11 @@ Error RenderingDevice::texture_copy(RID p_from_texture, RID p_to_texture, const 
 	}
 
 	draw_graph.add_texture_copy(src_tex->driver_id, src_tex->draw_tracker, dst_tex->driver_id, dst_tex->draw_tracker, copy_region);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_texture_copy(p_from_texture.get_id(), p_to_texture.get_id(),
+				p_from.x, p_from.y, p_from.z, p_to.x, p_to.y, p_to.z, p_size.x, p_size.y, p_size.z,
+				p_src_mipmap, p_dst_mipmap, p_src_layer, p_dst_layer);
+	}
 
 	return OK;
 }
@@ -5020,6 +5165,9 @@ Error RenderingDevice::texture_resolve_multisample(RID p_from_texture, RID p_to_
 	}
 
 	draw_graph.add_texture_resolve(src_tex->driver_id, src_tex->draw_tracker, dst_tex->driver_id, dst_tex->draw_tracker, src_tex->base_layer, src_tex->base_mipmap, dst_tex->base_layer, dst_tex->base_mipmap);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_texture_resolve(p_from_texture.get_id(), p_to_texture.get_id());
+	}
 
 	return OK;
 }
@@ -5098,6 +5246,9 @@ Error RenderingDevice::texture_clear(RID p_texture, const Color &p_color, uint32
 		if (dependency_error != OK) {
 			return dependency_error;
 		}
+	}
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_texture_clear(p_texture.get_id(), p_color.r, p_color.g, p_color.b, p_color.a, p_base_mipmap, p_mipmaps, p_base_layer, p_layers);
 	}
 
 	return OK;
@@ -5669,6 +5820,15 @@ RID RenderingDevice::framebuffer_create_empty(const Size2i &p_size, TextureSampl
 
 	// This relies on the fact that HashMap will not change the address of an object after it's been inserted into the container.
 	framebuffer_cache->render_pass_creation_user_data = (void *)(&framebuffer_formats[framebuffer.format_id].E->key());
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedFramebufferMeta m{};
+		m.is_empty = true;
+		m.empty_width = p_size.width;
+		m.empty_height = p_size.height;
+		m.empty_samples = uint32_t(p_samples);
+		m.view_count = 1;
+		rd_capture_coordinator->register_framebuffer(id.get_id(), m);
+	}
 
 	return id;
 }
@@ -5860,6 +6020,40 @@ RID RenderingDevice::_qualification_framebuffer_create_multipass(const Vector<RI
 
 	// This relies on the fact that HashMap will not change the address of an object after it's been inserted into the container.
 	framebuffer_cache->render_pass_creation_user_data = (void *)(&framebuffer_formats[framebuffer.format_id].E->key());
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedFramebufferMeta m{};
+		m.is_empty = false;
+		m.view_count = p_view_count;
+		for (int i = 0; i < p_texture_attachments.size(); ++i) {
+			m.texture_rids.push_back(p_texture_attachments[i].get_id());
+		}
+		for (int i = 0; i < attachments.size(); ++i) {
+			rd_capture::RecordedAttachmentFormat af{};
+			af.format = uint32_t(attachments[i].format);
+			af.samples = uint32_t(attachments[i].samples);
+			af.usage_flags = attachments[i].usage_flags;
+			m.attachments.push_back(af);
+		}
+		for (int i = 0; i < p_passes.size(); ++i) {
+			rd_capture::RecordedFramebufferPass fp{};
+			for (int j = 0; j < p_passes[i].color_attachments.size(); ++j) {
+				fp.color_attachments.push_back(p_passes[i].color_attachments[j]);
+			}
+			for (int j = 0; j < p_passes[i].input_attachments.size(); ++j) {
+				fp.input_attachments.push_back(p_passes[i].input_attachments[j]);
+			}
+			for (int j = 0; j < p_passes[i].resolve_attachments.size(); ++j) {
+				fp.resolve_attachments.push_back(p_passes[i].resolve_attachments[j]);
+			}
+			for (int j = 0; j < p_passes[i].preserve_attachments.size(); ++j) {
+				fp.preserve_attachments.push_back(p_passes[i].preserve_attachments[j]);
+			}
+			fp.depth_attachment = p_passes[i].depth_attachment;
+			fp.depth_resolve_attachment = p_passes[i].depth_resolve_attachment;
+			m.passes.push_back(std::move(fp));
+		}
+		rd_capture_coordinator->register_framebuffer(id.get_id(), m);
+	}
 
 	return id;
 }
@@ -5963,6 +6157,25 @@ RID RenderingDevice::_sampler_create_internal(const SamplerState &p_state, GDExt
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedSamplerMeta m{};
+		m.mag_filter = uint32_t(p_state.mag_filter);
+		m.min_filter = uint32_t(p_state.min_filter);
+		m.mip_filter = uint32_t(p_state.mip_filter);
+		m.repeat_u = uint32_t(p_state.repeat_u);
+		m.repeat_v = uint32_t(p_state.repeat_v);
+		m.repeat_w = uint32_t(p_state.repeat_w);
+		m.lod_bias = p_state.lod_bias;
+		m.use_anisotropy = p_state.use_anisotropy;
+		m.anisotropy_max = p_state.anisotropy_max;
+		m.enable_compare = p_state.enable_compare;
+		m.compare_op = uint32_t(p_state.compare_op);
+		m.min_lod = p_state.min_lod;
+		m.max_lod = p_state.max_lod;
+		m.border_color = uint32_t(p_state.border_color);
+		m.unnormalized_uvw = p_state.unnormalized_uvw;
+		rd_capture_coordinator->register_sampler(id.get_id(), m);
+	}
 	return id;
 }
 
@@ -6079,6 +6292,13 @@ RID RenderingDevice::_vertex_buffer_create_internal(uint32_t p_size_bytes, Span<
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedBufferMeta m{};
+		m.kind = rd_capture::BUF_VERTEX;
+		m.size_bytes = p_size_bytes;
+		m.creation_bits = uint32_t(p_creation_bits);
+		rd_capture_coordinator->register_buffer(id.get_id(), m);
+	}
 	return id;
 }
 
@@ -6237,6 +6457,27 @@ RID RenderingDevice::vertex_array_create(uint32_t p_vertex_count, VertexFormatID
 	RID id = vertex_array_owner.make_rid(vertex_array);
 	for (const RID &buf : unique_buffers) {
 		_add_dependency(id, buf);
+	}
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedVertexArrayMeta m{};
+		m.vertex_count = p_vertex_count;
+		const Vector<VertexAttribute> &vattrs = vertex_formats[p_vertex_format].vertex_formats;
+		for (int i = 0; i < vattrs.size(); ++i) {
+			rd_capture::RecordedVertexAttr a{};
+			a.location = vattrs[i].location;
+			a.offset = vattrs[i].offset;
+			a.format = uint32_t(vattrs[i].format);
+			a.stride = vattrs[i].stride;
+			a.frequency = uint32_t(vattrs[i].frequency);
+			m.attributes.push_back(a);
+		}
+		for (int i = 0; i < p_src_buffers.size(); ++i) {
+			m.buffer_rids.push_back(p_src_buffers[i].get_id());
+		}
+		for (int i = 0; i < p_offsets.size(); ++i) {
+			m.offsets.push_back(p_offsets[i]);
+		}
+		rd_capture_coordinator->register_vertex_array(id.get_id(), m);
 	}
 
 	return id;
@@ -6544,6 +6785,16 @@ RID RenderingDevice::_index_buffer_create_internal(uint32_t p_index_count, Index
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedBufferMeta m{};
+		m.kind = rd_capture::BUF_INDEX;
+		m.size_bytes = index_buffer.size;
+		m.creation_bits = uint32_t(p_creation_bits);
+		m.index_count = p_index_count;
+		m.index_format = uint32_t(p_format);
+		m.use_restart_indices = p_use_restart_indices;
+		rd_capture_coordinator->register_buffer(id.get_id(), m);
+	}
 	return id;
 }
 
@@ -6571,6 +6822,13 @@ RID RenderingDevice::index_array_create(RID p_index_buffer, uint32_t p_index_off
 
 	RID id = index_array_owner.make_rid(index_array);
 	_add_dependency(id, p_index_buffer);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedIndexArrayMeta m{};
+		m.index_buffer_rid = p_index_buffer.get_id();
+		m.index_offset = p_index_offset;
+		m.index_count = p_index_count;
+		rd_capture_coordinator->register_index_array(id.get_id(), m);
+	}
 	return id;
 }
 
@@ -6831,6 +7089,20 @@ RID RenderingDevice::_qualification_shader_create(const Vector<uint8_t> &p_shade
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
+	if (rd_capture_coordinator != nullptr) {
+		const CharString cname = shader->name.utf8();
+		if (cname.length() > 0) {
+			rd_capture_coordinator->register_shader_name(shader->driver_id.id, std::string(cname.get_data(), size_t(cname.length())));
+		}
+		if (unlikely(rd_capture_coordinator->is_tracking_descriptors())) {
+			rd_capture::RecordedShaderMeta m{};
+			m.name = std::string(cname.get_data(), size_t(cname.length()));
+			if (!p_shader_binary.is_empty()) {
+				m.bytecode.assign(p_shader_binary.ptr(), p_shader_binary.ptr() + p_shader_binary.size());
+			}
+			rd_capture_coordinator->register_shader(id.get_id(), m);
+		}
+	}
 	return id;
 }
 
@@ -6892,6 +7164,10 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 	Buffer buffer;
 	buffer.size = p_size_bytes;
 	buffer.usage = (RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_UNIFORM_BIT);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors()) &&
+			!p_creation_bits.has_flag(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT)) {
+		buffer.usage.set_flag(RDD::BUFFER_USAGE_TRANSFER_FROM_BIT);
+	}
 	if (p_creation_bits.has_flag(BUFFER_CREATION_AS_STORAGE_BIT)) {
 		ERR_FAIL_COND_V(p_creation_bits.has_flag(BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT), RID());
 		buffer.usage.set_flag(RDD::BUFFER_USAGE_STORAGE_BIT);
@@ -6938,6 +7214,13 @@ RID RenderingDevice::uniform_buffer_create(uint32_t p_size_bytes, Span<uint8_t> 
 #ifdef DEV_ENABLED
 	set_resource_name(id, "RID:" + itos(id.get_id()));
 #endif
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedBufferMeta m{};
+		m.kind = rd_capture::BUF_UNIFORM;
+		m.size_bytes = p_size_bytes;
+		m.creation_bits = uint32_t(p_creation_bits);
+		rd_capture_coordinator->register_buffer(id.get_id(), m);
+	}
 	return id;
 }
 
@@ -7669,6 +7952,24 @@ RID RenderingDevice::_uniform_set_create_qualification(const VectorView<RD::Unif
 			_add_dependency(id, uniform.get_id(j));
 		}
 	}
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedUniformSetMeta m{};
+		m.shader_rid = p_shader.get_id();
+		m.shader_set = p_shader_set;
+		for (uint32_t i = 0; i < uniform_count; ++i) {
+			const Uniform &u = uniforms[i];
+			rd_capture::RecordedUniformBinding b{};
+			b.uniform_type = uint32_t(u.uniform_type);
+			b.binding = u.binding;
+			b.immutable_sampler = u.immutable_sampler;
+			const uint32_t cnt = u.get_id_count();
+			for (uint32_t j = 0; j < cnt; ++j) {
+				b.ids.push_back(u.get_id(j).get_id());
+			}
+			m.bindings.push_back(std::move(b));
+		}
+		rd_capture_coordinator->register_uniform_set(id.get_id(), m);
+	}
 
 	return id;
 }
@@ -7699,7 +8000,133 @@ bool RenderingDevice::uniform_sets_have_linear_pools() const {
 /*******************/
 
 RID RenderingDevice::render_pipeline_create(RID p_shader, FramebufferFormatID p_framebuffer_format, VertexFormatID p_vertex_format, RenderPrimitive p_render_primitive, const PipelineRasterizationState &p_rasterization_state, const PipelineMultisampleState &p_multisample_state, const PipelineDepthStencilState &p_depth_stencil_state, const PipelineColorBlendState &p_blend_state, BitField<PipelineDynamicStateFlags> p_dynamic_state_flags, uint32_t p_for_render_pass, const Vector<PipelineSpecializationConstant> &p_specialization_constants) {
-	return _qualification_render_pipeline_create_internal(p_shader, p_framebuffer_format, p_vertex_format, p_render_primitive, p_rasterization_state, p_multisample_state, p_depth_stencil_state, p_blend_state, p_dynamic_state_flags, p_for_render_pass, p_specialization_constants, nullptr, RID());
+	RID id = _qualification_render_pipeline_create_internal(p_shader, p_framebuffer_format, p_vertex_format, p_render_primitive, p_rasterization_state, p_multisample_state, p_depth_stencil_state, p_blend_state, p_dynamic_state_flags, p_for_render_pass, p_specialization_constants, nullptr, RID());
+	if (unlikely(id.is_valid() && rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedRenderPipelineMeta m{};
+		m.shader_rid = p_shader.get_id();
+		m.render_primitive = uint32_t(p_render_primitive);
+		m.dynamic_state_flags = uint32_t(p_dynamic_state_flags);
+		m.for_render_pass = p_for_render_pass;
+		{
+			_THREAD_SAFE_METHOD_
+			if (p_framebuffer_format != INVALID_ID && framebuffer_formats.has(p_framebuffer_format)) {
+				const FramebufferFormat &ff = framebuffer_formats[p_framebuffer_format];
+				if (ff.E != nullptr) {
+					const FramebufferFormatKey &fk = ff.E->key();
+					m.fb_view_count = fk.view_count;
+					for (int i = 0; i < fk.attachments.size(); ++i) {
+						rd_capture::RecordedAttachmentFormat af{};
+						af.format = uint32_t(fk.attachments[i].format);
+						af.samples = uint32_t(fk.attachments[i].samples);
+						af.usage_flags = fk.attachments[i].usage_flags;
+						m.fb_attachments.push_back(af);
+					}
+					for (int i = 0; i < fk.passes.size(); ++i) {
+						rd_capture::RecordedFramebufferPass fp{};
+						for (int j = 0; j < fk.passes[i].color_attachments.size(); ++j) {
+							fp.color_attachments.push_back(fk.passes[i].color_attachments[j]);
+						}
+						for (int j = 0; j < fk.passes[i].input_attachments.size(); ++j) {
+							fp.input_attachments.push_back(fk.passes[i].input_attachments[j]);
+						}
+						for (int j = 0; j < fk.passes[i].resolve_attachments.size(); ++j) {
+							fp.resolve_attachments.push_back(fk.passes[i].resolve_attachments[j]);
+						}
+						for (int j = 0; j < fk.passes[i].preserve_attachments.size(); ++j) {
+							fp.preserve_attachments.push_back(fk.passes[i].preserve_attachments[j]);
+						}
+						fp.depth_attachment = fk.passes[i].depth_attachment;
+						fp.depth_resolve_attachment = fk.passes[i].depth_resolve_attachment;
+						m.fb_passes.push_back(std::move(fp));
+					}
+				}
+			}
+			if (p_vertex_format != INVALID_ID && vertex_formats.has(p_vertex_format)) {
+				const Vector<VertexAttribute> &va = vertex_formats[p_vertex_format].vertex_formats;
+				for (int i = 0; i < va.size(); ++i) {
+					rd_capture::RecordedVertexAttr a{};
+					a.location = va[i].location;
+					a.offset = va[i].offset;
+					a.format = uint32_t(va[i].format);
+					a.stride = va[i].stride;
+					a.frequency = uint32_t(va[i].frequency);
+					m.vertex_attributes.push_back(a);
+				}
+			}
+		}
+		m.enable_depth_clamp = p_rasterization_state.enable_depth_clamp;
+		m.discard_primitives = p_rasterization_state.discard_primitives;
+		m.wireframe = p_rasterization_state.wireframe;
+		m.cull_mode = uint32_t(p_rasterization_state.cull_mode);
+		m.front_face = uint32_t(p_rasterization_state.front_face);
+		m.depth_bias_enabled = p_rasterization_state.depth_bias_enabled;
+		m.depth_bias_constant = p_rasterization_state.depth_bias_constant_factor;
+		m.depth_bias_clamp = p_rasterization_state.depth_bias_clamp;
+		m.depth_bias_slope = p_rasterization_state.depth_bias_slope_factor;
+		m.line_width = p_rasterization_state.line_width;
+		m.patch_control_points = p_rasterization_state.patch_control_points;
+		m.sample_count = uint32_t(p_multisample_state.sample_count);
+		m.enable_sample_shading = p_multisample_state.enable_sample_shading;
+		m.min_sample_shading = p_multisample_state.min_sample_shading;
+		m.enable_alpha_to_coverage = p_multisample_state.enable_alpha_to_coverage;
+		m.enable_alpha_to_one = p_multisample_state.enable_alpha_to_one;
+		for (int i = 0; i < p_multisample_state.sample_mask.size(); ++i) {
+			m.sample_mask.push_back(p_multisample_state.sample_mask[i]);
+		}
+		m.enable_depth_test = p_depth_stencil_state.enable_depth_test;
+		m.enable_depth_write = p_depth_stencil_state.enable_depth_write;
+		m.depth_compare_op = uint32_t(p_depth_stencil_state.depth_compare_operator);
+		m.enable_depth_range = p_depth_stencil_state.enable_depth_range;
+		m.depth_range_min = p_depth_stencil_state.depth_range_min;
+		m.depth_range_max = p_depth_stencil_state.depth_range_max;
+		m.enable_stencil = p_depth_stencil_state.enable_stencil;
+		auto copy_st = [](const PipelineDepthStencilState::StencilOperationState &src) {
+			rd_capture::RecordedStencilOpState d{};
+			d.fail = uint32_t(src.fail);
+			d.pass = uint32_t(src.pass);
+			d.depth_fail = uint32_t(src.depth_fail);
+			d.compare = uint32_t(src.compare);
+			d.compare_mask = src.compare_mask;
+			d.write_mask = src.write_mask;
+			d.reference = src.reference;
+			return d;
+		};
+		m.stencil_front = copy_st(p_depth_stencil_state.front_op);
+		m.stencil_back = copy_st(p_depth_stencil_state.back_op);
+		m.enable_logic_op = p_blend_state.enable_logic_op;
+		m.logic_op = uint32_t(p_blend_state.logic_op);
+		m.blend_const[0] = p_blend_state.blend_constant.r;
+		m.blend_const[1] = p_blend_state.blend_constant.g;
+		m.blend_const[2] = p_blend_state.blend_constant.b;
+		m.blend_const[3] = p_blend_state.blend_constant.a;
+		for (int i = 0; i < p_blend_state.attachments.size(); ++i) {
+			const auto &sa = p_blend_state.attachments[i];
+			rd_capture::RecordedBlendAttachment ba{};
+			ba.enable_blend = sa.enable_blend;
+			ba.src_color = uint32_t(sa.src_color_blend_factor);
+			ba.dst_color = uint32_t(sa.dst_color_blend_factor);
+			ba.color_op = uint32_t(sa.color_blend_op);
+			ba.src_alpha = uint32_t(sa.src_alpha_blend_factor);
+			ba.dst_alpha = uint32_t(sa.dst_alpha_blend_factor);
+			ba.alpha_op = uint32_t(sa.alpha_blend_op);
+			ba.write_r = sa.write_r;
+			ba.write_g = sa.write_g;
+			ba.write_b = sa.write_b;
+			ba.write_a = sa.write_a;
+			m.blend_attachments.push_back(ba);
+		}
+		for (int i = 0; i < p_specialization_constants.size(); ++i) {
+			rd_capture::RecordedSpecConst sc{};
+			sc.type = uint32_t(p_specialization_constants[i].type);
+			sc.constant_id = p_specialization_constants[i].constant_id;
+			sc.raw_value = (p_specialization_constants[i].type == PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL)
+					? (p_specialization_constants[i].bool_value ? 1u : 0u)
+					: p_specialization_constants[i].int_value;
+			m.spec_constants.push_back(sc);
+		}
+		rd_capture_coordinator->register_render_pipeline(id.get_id(), m);
+	}
+	return id;
 }
 
 RID RenderingDevice::_qualification_render_pipeline_create(RID p_shader, FramebufferFormatID p_format, GDExtensionDeviceExit::QualificationPhysicalReturn *p_cell, RID p_reserved) {
@@ -8215,6 +8642,20 @@ RID RenderingDevice::_qualification_pipeline_create(RID p_shader, const Vector<P
 #endif
 		// Now add all the dependencies.
 		_add_dependency(id, p_shader);
+	}
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture::RecordedComputePipelineMeta m{};
+		m.shader_rid = p_shader.get_id();
+		for (int i = 0; i < p_specialization_constants.size(); ++i) {
+			rd_capture::RecordedSpecConst sc{};
+			sc.type = uint32_t(p_specialization_constants[i].type);
+			sc.constant_id = p_specialization_constants[i].constant_id;
+			sc.raw_value = (p_specialization_constants[i].type == PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL)
+					? (p_specialization_constants[i].bool_value ? 1u : 0u)
+					: p_specialization_constants[i].int_value;
+			m.spec_constants.push_back(sc);
+		}
+		rd_capture_coordinator->register_compute_pipeline(id.get_id(), m);
 	}
 
 	return id;
@@ -8934,7 +9375,20 @@ RenderingDevice::DrawListID RenderingDevice::_draw_list_begin_bind(RID p_framebu
 }
 
 RenderingDevice::DrawListID RenderingDevice::draw_list_begin(RID p_framebuffer, BitField<DrawFlags> p_draw_flags, VectorView<Color> p_clear_color_values, float p_clear_depth_value, uint32_t p_clear_stencil_value, const Rect2 &p_region, uint32_t p_breadcrumb) {
-	return _draw_list_begin_recorded(p_framebuffer, p_draw_flags, p_clear_color_values, p_clear_depth_value, p_clear_stencil_value, p_region, p_breadcrumb, false).list;
+	const DrawListID id = _draw_list_begin_recorded(p_framebuffer, p_draw_flags, p_clear_color_values, p_clear_depth_value, p_clear_stencil_value, p_region, p_breadcrumb, false).list;
+	if (unlikely(id != INVALID_ID && rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		std::vector<float> cc;
+		cc.reserve(size_t(p_clear_color_values.size()) * 4u);
+		for (uint32_t i = 0; i < p_clear_color_values.size(); ++i) {
+			cc.push_back(p_clear_color_values[i].r);
+			cc.push_back(p_clear_color_values[i].g);
+			cc.push_back(p_clear_color_values[i].b);
+			cc.push_back(p_clear_color_values[i].a);
+		}
+		rd_capture_coordinator->rec_draw_begin(p_framebuffer.get_id(), uint32_t(p_draw_flags), cc, p_clear_depth_value, p_clear_stencil_value,
+				p_region.position.x, p_region.position.y, p_region.size.x, p_region.size.y);
+	}
+	return id;
 }
 
 RenderingDevice::DrawListBeginResult RenderingDevice::_draw_list_begin_recorded(RID p_framebuffer, uint32_t p_draw_flags_bits, VectorView<Color> p_clear_color_values, float p_clear_depth_value, uint32_t p_clear_stencil_value, const Rect2 &p_region, uint32_t p_breadcrumb, bool p_capture) {
@@ -9169,10 +9623,16 @@ void RenderingDevice::draw_list_set_blend_constants(DrawListID p_list, const Col
 	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.add_draw_list_set_blend_constants(p_color);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_set_blend_constants(p_color.r, p_color.g, p_color.b, p_color.a);
+	}
 }
 
 void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_render_pipeline) {
 	_draw_list_bind_render_pipeline_recorded(p_list, p_render_pipeline, false);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_bind_pipeline(p_render_pipeline.get_id());
+	}
 }
 
 RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeline_recorded(DrawListID p_list, RID p_render_pipeline, bool p_capture) {
@@ -9306,6 +9766,9 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_bind_render_pipeli
 
 void RenderingDevice::draw_list_bind_uniform_set(DrawListID p_list, RID p_uniform_set, uint32_t p_index) {
 	_draw_list_bind_uniform_set_recorded(p_list, p_uniform_set, p_index, false);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_bind_uniform_set(p_uniform_set.get_id(), p_index);
+	}
 }
 
 RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_uniform_set_recorded(DrawListID p_list, RID p_uniform_set, uint32_t p_index, bool p_capture, NativeTransferDependency *p_transfers, uint32_t p_transfer_capacity) {
@@ -9456,6 +9919,9 @@ void RenderingDevice::_track_native_disposal_uniform_set_use(RID p_uniform_set) 
 
 void RenderingDevice::draw_list_bind_vertex_array(DrawListID p_list, RID p_vertex_array) {
 	_draw_list_bind_vertex_array_recorded(p_list, p_vertex_array, nullptr, 0, false);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_bind_vertex_array(p_vertex_array.get_id());
+	}
 }
 
 bool RenderingDevice::_draw_list_usage_conflicts(const RDG::ResourceTracker *p_tracker, RDG::ResourceUsage p_usage) const {
@@ -9655,6 +10121,9 @@ void RenderingDevice::draw_list_bind_vertex_buffers_format(DrawListID p_list, Ve
 
 void RenderingDevice::draw_list_bind_index_array(DrawListID p_list, RID p_index_array) {
 	_draw_list_bind_index_array_recorded(p_list, p_index_array, nullptr, 0, false);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_bind_index_array(p_index_array.get_id());
+	}
 }
 
 RenderingDevice::BindAppendResult RenderingDevice::_draw_list_bind_index_array_recorded(DrawListID p_list, RID p_index_array, NativeTransferDependency *p_transfers, uint32_t p_transfer_capacity, bool p_capture) {
@@ -9737,10 +10206,16 @@ void RenderingDevice::draw_list_set_line_width(DrawListID p_list, float p_width)
 	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.add_draw_list_set_line_width(p_width);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_set_line_width(p_width);
+	}
 }
 
 void RenderingDevice::draw_list_set_push_constant(DrawListID p_list, const void *p_data, uint32_t p_data_size) {
 	_draw_list_set_push_constant_recorded(p_list, p_data, p_data_size, false);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_set_push_constant(p_data, p_data_size);
+	}
 }
 
 RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_set_push_constant_recorded(DrawListID p_list, const void *p_data, uint32_t p_data_size, bool p_capture) {
@@ -9784,6 +10259,9 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_geometry_prep
 
 void RenderingDevice::draw_list_draw(DrawListID p_list, bool p_use_indices, uint32_t p_instances, uint32_t p_procedural_vertices) {
 	_draw_list_draw_recorded(p_list, p_use_indices, p_instances, p_procedural_vertices, false);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_draw(p_use_indices, p_instances, p_procedural_vertices);
+	}
 }
 
 RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_recorded(DrawListID p_list, bool p_use_indices, uint32_t p_instances, uint32_t p_procedural_vertices, bool p_capture, DrawCaptureProfile p_profile) {
@@ -10233,6 +10711,9 @@ RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_recorded(Draw
 
 void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indices, RID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride) {
 	_draw_list_draw_indirect_recorded(p_list, p_use_indices, p_buffer, p_offset, p_draw_count, p_stride, false);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_draw_indirect(p_use_indices, p_buffer.get_id(), p_offset, p_draw_count, p_stride);
+	}
 }
 
 RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_draw_indirect_recorded(DrawListID p_list, bool p_use_indices, RID p_buffer, uint32_t p_offset, uint32_t p_draw_count, uint32_t p_stride, bool p_capture) {
@@ -10519,10 +11000,16 @@ void RenderingDevice::draw_list_set_viewport(DrawListID p_list, const Rect2 &p_r
 
 	draw_list.viewport = p_rect;
 	draw_graph.add_draw_list_set_viewport(p_rect);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_set_viewport(p_rect.position.x, p_rect.position.y, p_rect.size.x, p_rect.size.y);
+	}
 }
 
 void RenderingDevice::draw_list_enable_scissor(DrawListID p_list, const Rect2 &p_rect) {
 	_draw_list_enable_scissor_recorded(p_list, p_rect, false);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_set_scissor(p_rect.position.x, p_rect.position.y, p_rect.size.x, p_rect.size.y);
+	}
 }
 
 RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_enable_scissor_recorded(DrawListID p_list, const Rect2 &p_rect, bool p_capture) {
@@ -10560,6 +11047,9 @@ void RenderingDevice::draw_list_disable_scissor(DrawListID p_list) {
 	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.add_draw_list_set_scissor(draw_list.viewport);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_set_scissor(draw_list.viewport.position.x, draw_list.viewport.position.y, draw_list.viewport.size.x, draw_list.viewport.size.y);
+	}
 }
 
 void RenderingDevice::draw_list_clear_depth_rects(DrawListID p_list, float p_depth_value, VectorView<Rect2i> p_rects) {
@@ -10661,6 +11151,9 @@ void RenderingDevice::draw_list_end() {
 		return;
 	}
 	_draw_list_end_recorded(false);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_draw_end();
+	}
 }
 
 RenderingDevice::DrawAppendResult RenderingDevice::_draw_list_end_recorded(bool p_capture) {
@@ -11017,6 +11510,9 @@ RenderingDevice::ComputeListID RenderingDevice::compute_list_begin() {
 	compute_list_barrier_pc_pending = false;
 
 	draw_graph.add_compute_list_begin();
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_compute_begin();
+	}
 
 	return ID_TYPE_COMPUTE_LIST;
 }
@@ -11071,6 +11567,9 @@ void RenderingDevice::compute_list_bind_compute_pipeline(ComputeListID p_list, R
 	compute_list.state.pipeline = p_compute_pipeline;
 
 	draw_graph.add_compute_list_bind_pipeline(pipeline->driver_id);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_compute_bind_pipeline(p_compute_pipeline.get_id());
+	}
 
 	if (compute_list.state.pipeline_shader != pipeline->shader) {
 		// Shader changed, so descriptor sets may become incompatible.
@@ -11184,6 +11683,9 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 	compute_list.state.sets[p_index].uniform_set = p_uniform_set;
 	compute_list.state.sets[p_index].uniform_set_ptr = uniform_set;
 	compute_list.state.sets[p_index].has_dynamic_buffers = uniform_set->has_dynamic_buffers;
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_compute_bind_uniform_set(p_uniform_set.get_id(), p_index);
+	}
 
 #if 0
 	{ // Validate that textures bound are not attached as framebuffer bindings.
@@ -11221,6 +11723,9 @@ void RenderingDevice::compute_list_set_push_constant(ComputeListID p_list, const
 #endif
 
 	draw_graph.add_compute_list_set_push_constant(compute_list.state.pipeline_shader_driver_id, p_data, p_data_size);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_compute_set_push_constant(p_data, p_data_size);
+	}
 
 	// Store it in the state in case we need to restart the compute list.
 	memcpy(compute_list.state.push_constant_data, p_data, p_data_size);
@@ -11233,6 +11738,9 @@ void RenderingDevice::compute_list_set_push_constant(ComputeListID p_list, const
 
 void RenderingDevice::compute_list_dispatch(ComputeListID list, uint32_t x, uint32_t y, uint32_t z) {
 	_compute_list_dispatch_recorded(list, x, y, z);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_compute_dispatch(x, y, z);
+	}
 }
 
 RDG::RecordHandle RenderingDevice::_compute_list_dispatch_recorded(ComputeListID p_list, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
@@ -12039,6 +12547,9 @@ void RenderingDevice::compute_list_dispatch_indirect(ComputeListID p_list, RID p
 	if (unlikely(compute_list_barrier_pipeline_pending || compute_list_barrier_pc_pending)) {
 		_compute_list_flush_barrier_restore(p_list, true);
 	}
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_compute_dispatch_indirect(p_buffer.get_id(), p_offset);
+	}
 	ERR_FAIL_COND(compute_list.state.pipeline.is_null());
 
 	Buffer *buffer = storage_buffer_owner.get_or_null(p_buffer);
@@ -12229,8 +12740,14 @@ void RenderingDevice::compute_list_add_barrier(ComputeListID p_list) {
 	}
 
 	compute_list_barrier_state = compute_list.state;
-	compute_list_end();
-	compute_list_begin();
+	{
+		rd_capture::RdFrameCaptureCoordinator::ScopedRecordSuppress suppress_guard(rd_capture_coordinator.get());
+		compute_list_end();
+		compute_list_begin();
+	}
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_compute_barrier();
+	}
 
 	// Preserve CPU uniform-set bindings for layout-compatible reuse across the barrier
 	// without emitting eager pipeline/push-constant RDG instructions before the next dispatch.
@@ -12269,10 +12786,16 @@ void RenderingDevice::_compute_list_add_intra_pass_barrier(ComputeListID p_list,
 	} else {
 		draw_graph.add_compute_list_memory_barrier();
 	}
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_compute_barrier();
+	}
 }
 
 void RenderingDevice::compute_list_end() {
 	_compute_list_end_recorded();
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_compute_end();
+	}
 }
 
 RDG::RecordHandle RenderingDevice::_compute_list_end_recorded() {
@@ -17403,6 +17926,9 @@ void RenderingDevice::_free_internal(RID p_id, const MutexLock<Mutex> &p_lock) {
 	ERR_FAIL_COND(_qualification_resource_busy(p_id));
 	auto *qualified_texture = texture_owner.owns(p_id) ? texture_owner.get_or_null(p_id) : nullptr;
 	ERR_FAIL_COND(qualified_texture && qualified_texture->qualification_return && qualified_texture->transfer_worker_index >= 0);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_tracking_descriptors())) {
+		rd_capture_coordinator->unregister_rid(p_id.get_id());
+	}
 #ifdef DEV_ENABLED
 	String resource_name;
 	if (resource_names.has(p_id)) {
@@ -17736,12 +18262,17 @@ void RenderingDevice::draw_command_begin_label(const Span<char> p_label_name, co
 	ERR_RENDER_THREAD_GUARD();
 	ERR_FAIL_COND_MSG(_recording_error() != OK, "Recording is suspended during frame fence recovery or readback callbacks.");
 
-	if (!context->is_debug_utils_enabled()) {
+	const bool cap_prof_needs_labels = rd_capture_coordinator != nullptr &&
+			(rd_capture_coordinator->is_profiler_active() || rd_capture_coordinator->is_frame_f1_recording());
+	if (!context->is_debug_utils_enabled() && !cap_prof_needs_labels) {
 		return;
 	}
 	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.begin_label(p_label_name, p_color);
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_label_begin(std::string(p_label_name.ptr(), p_label_name.size()));
+	}
 }
 
 #ifndef DISABLE_DEPRECATED
@@ -17754,12 +18285,17 @@ void RenderingDevice::draw_command_end_label() {
 	ERR_RENDER_THREAD_GUARD();
 	ERR_FAIL_COND_MSG(_recording_error() != OK, "Recording is suspended during frame fence recovery or readback callbacks.");
 
-	if (!context->is_debug_utils_enabled()) {
+	const bool cap_prof_needs_labels = rd_capture_coordinator != nullptr &&
+			(rd_capture_coordinator->is_profiler_active() || rd_capture_coordinator->is_frame_f1_recording());
+	if (!context->is_debug_utils_enabled() && !cap_prof_needs_labels) {
 		return;
 	}
 	FLUSH_PENDING_ADOPTED_REPLAY();
 
 	draw_graph.end_label();
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_recording())) {
+		rd_capture_coordinator->rec_label_end();
+	}
 }
 
 void RenderingDevice::preserve_attachment_depth(RID p_texture) {
@@ -17899,6 +18435,14 @@ void RenderingDevice::swap_buffers(bool p_present) {
 	GodotProfileZoneGrouped(_profile_zone, "_execute_frame");
 	const Error issue_error = _execute_frame(p_present);
 	ERR_FAIL_COND_MSG(issue_error != OK, "Failed to issue the rendering frame.");
+
+	// P1-12: When Frame F+1 just submitted in a multi-buffered swap chain, drain this exact slot
+	// BEFORE advancing so Frame F+2 cannot overwrite the shared present color target prior to LPIX readback!
+	if (unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_frame_f1_pending_readback(frame))) {
+		if (_stall_for_frame(frame) == OK) {
+			rd_capture_coordinator->on_begin_frame(frame, frames_drawn, frames[frame].command_buffer);
+		}
+	}
 
 	// Advance to the next frame and begin recording again.
 	frame = (frame + 1) % frames.size();
@@ -18796,6 +19340,9 @@ Error RenderingDevice::_begin_frame(bool p_presented, bool p_nonblocking) {
 		}
 #endif
 	}
+	if (unlikely(rd_capture_coordinator != nullptr)) {
+		rd_capture_coordinator->on_begin_frame(frame, frames_drawn, frames[frame].command_buffer);
+	}
 	return OK;
 }
 
@@ -18958,6 +19505,8 @@ Error RenderingDevice::_end_frame(bool p_nonblocking) {
 
 	// The command buffer must be copied into a stack variable as the driver workarounds can change the command buffer in use.
 	RDD::CommandBufferID command_buffer = frames[frame].command_buffer;
+	const bool rd_prof_active = unlikely(rd_capture_coordinator != nullptr && rd_capture_coordinator->is_profiler_active());
+	const uint64_t t_transfer_begin = rd_prof_active && OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0u;
 	GodotProfileZoneGroupedFirst(_profile_zone, "_submit_transfer_workers");
 	const Error transfer_error = _submit_transfer_workers(command_buffer, qualification_frame);
 	if (transfer_error != OK) {
@@ -18967,17 +19516,36 @@ Error RenderingDevice::_end_frame(bool p_nonblocking) {
 	if (!qualification_frame) {
 		_submit_transfer_barriers(command_buffer);
 	}
+	const uint64_t t_graph_begin = rd_prof_active && OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0u;
 
 	GodotProfileZoneGrouped(_profile_zone, "draw_graph.end");
 	{
 		NativeDrainDiagnostic::Span graph_trace("graph.ordinary", uintptr_t(this), command_buffer.id, frame, frames[frame].swap_chains_to_present.size(), frames[frame].fence_signaled, qualification_frame);
-		draw_graph.end(RENDER_GRAPH_REORDER == 1, RENDER_GRAPH_FULL_BARRIERS == 1, command_buffer, frames[frame].command_buffer_pool);
+		draw_graph.end(RENDER_GRAPH_REORDER == 1, RENDER_GRAPH_FULL_BARRIERS == 1, command_buffer, frames[frame].command_buffer_pool,
+				rd_prof_active ? rd_capture_coordinator->get_profiler() : nullptr);
 	}
+	const uint64_t t_graph_end = rd_prof_active && OS::get_singleton() ? OS::get_singleton()->get_ticks_usec() : 0u;
 	_seal_buffer_readback_records();
 	_native_height_seal_frame(frame);
 	_qualification_seal_tickets();
 	if (draw_graph.recording_failed()) {
+		if (unlikely(rd_capture_coordinator != nullptr)) {
+			rd_capture_coordinator->on_frame_submitted(frame, false);
+		}
 		return _fail_frame_issue(FAILED);
+	}
+	// P2-17: Seal profiler/capture frame only after recording_failed() check succeeds!
+	if (unlikely(rd_capture_coordinator != nullptr)) {
+		RdFrameGpuProfiler::CpuSplit split{};
+		split.frame_index = frames_drawn;
+		if (rd_prof_active) {
+			split.transfer_cpu_us = (t_graph_begin >= t_transfer_begin) ? (t_graph_begin - t_transfer_begin) : 0u;
+			split.graph_compile_us = (t_graph_end >= t_graph_begin) ? (t_graph_end - t_graph_begin) : 0u;
+			split.cmd_buffer_count = 1u + frames[frame].command_buffer_pool.buffers_used;
+			split.submit_count = split.cmd_buffer_count;
+			draw_graph.get_last_frame_prof_counters(split.total_passes, split.total_draws, split.total_dispatches, split.barrier_count);
+		}
+		rd_capture_coordinator->on_end_frame(frame, command_buffer, split);
 	}
 #ifdef ANDROID_ENABLED
 	if (frames[frame].adpf_timestamp_pool && frames[frame].adpf_timestamp_begun) {
@@ -19132,6 +19700,9 @@ Error RenderingDevice::_execute_frame(bool p_present) {
 	// Indicate the fence has been signaled so the next time the frame's contents need to be
 	// used, the CPU needs to wait on the work to be completed.
 	frames[frame].fence_signaled = frame_issued;
+	if (unlikely(rd_capture_coordinator != nullptr)) {
+		rd_capture_coordinator->on_frame_submitted(frame, frame_issued);
+	}
 	if (!frame_issued) {
 		if (frames[frame].qualification_issue_busy && frame_issue_error == OK) {
 			return ERR_BUSY;
@@ -20153,6 +20724,16 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	// Find the best method available for VRS on the current hardware.
 	_vrs_detect_method();
 
+	{
+		rd_capture_coordinator = std::make_unique<rd_capture::RdFrameCaptureCoordinator>();
+		const CharString dev_utf8 = device.name.utf8();
+		const CharString api_utf8 = get_device_api_name().utf8();
+		rd_capture_coordinator->initialize(this, driver,
+				std::string(dev_utf8.get_data(), size_t(dev_utf8.length())),
+				std::string(api_utf8.get_data(), size_t(api_utf8.length())),
+				64u);
+	}
+
 	return GDExtensionDeviceExit::Registry::get_singleton().device_created(this);
 }
 
@@ -21108,6 +21689,12 @@ void RenderingDevice::finalize() {
 	{
 		_qualification_retry_deferred_frees();
 		ERR_FAIL_COND_MSG(!qualification_deferred_frees.is_empty(), "Deferred resource return is still blocked during RenderingDevice finalization.");
+	}
+
+	// Finalize dual-frame profiler/capture coordinator while driver is still live.
+	if (rd_capture_coordinator != nullptr) {
+		rd_capture_coordinator->finalize();
+		rd_capture_coordinator.reset();
 	}
 
 	// Delete everything the graph has created.
@@ -23367,4 +23954,52 @@ Error RenderingDevice::framebuffer_format_get_native_layout(FramebufferFormatID 
 	layout.vrs_texel_size = actual->E->key().vrs_texel_size;
 	out = std::move(layout);
 	return OK;
+}
+
+void RenderingDevice::rd_capture_set_enabled(bool p_enabled) {
+	if (rd_capture_coordinator != nullptr) {
+		rd_capture_coordinator->set_enabled(p_enabled);
+	} else {
+		rd_capture::g_rd_cap_enabled.store(p_enabled, std::memory_order_seq_cst);
+	}
+}
+
+bool RenderingDevice::rd_capture_request_snapshot(const rd_capture::SnapshotRequest &p_req) {
+	if (rd_capture_coordinator == nullptr) {
+		return false;
+	}
+	return rd_capture_coordinator->request_snapshot(p_req);
+}
+
+void RenderingDevice::rd_capture_abort(uint32_t p_timeout_ms) {
+	if (rd_capture_coordinator != nullptr) {
+		rd_capture_coordinator->abort_and_wait(p_timeout_ms);
+	} else {
+		rd_capture::g_rd_cap_abort_req.store(true, std::memory_order_seq_cst);
+		rd_capture::g_rd_cap_abort_epoch.fetch_add(1u, std::memory_order_seq_cst);
+	}
+}
+
+rd_capture::CaptureStatus RenderingDevice::rd_capture_get_status() const {
+	if (rd_capture_coordinator != nullptr) {
+		return rd_capture_coordinator->get_status();
+	}
+	return rd_capture::CaptureStatus{};
+}
+
+bool RenderingDevice::rd_capture_begin_local_gpu_profile(uint64_t p_frame_index) {
+	if (rd_capture_coordinator == nullptr || rd_capture_coordinator->get_profiler() == nullptr || frames.is_empty()) {
+		return false;
+	}
+	return rd_capture_coordinator->get_profiler()->begin_frame(frame, p_frame_index, frames[frame].command_buffer, 0u);
+}
+
+std::string RenderingDevice::rd_capture_finish_local_gpu_profile() {
+	if (rd_capture_coordinator == nullptr || rd_capture_coordinator->get_profiler() == nullptr) {
+		return {};
+	}
+	if (!rd_capture_coordinator->get_profiler()->has_pending_readback()) {
+		return {};
+	}
+	return rd_capture_coordinator->get_profiler()->finish_and_format_report();
 }

@@ -56,6 +56,12 @@ class MeshStorage;
 class NativeMaterialRecipeRoster;
 } //namespace RendererRD
 
+namespace rd_capture {
+class RdFrameCaptureCoordinator;
+struct SnapshotRequest;
+struct CaptureStatus;
+} // namespace rd_capture
+
 #ifdef TESTS_ENABLED
 namespace TestProductionRequest {
 struct Access;
@@ -70,6 +76,7 @@ class TestMultimeshRebuildAccess;
 #endif
 
 #include <atomic>
+#include <memory>
 #if defined(TESTS_ENABLED) && (defined(MODULE_SKINNED_MESH_CAPTURE_TESTS_ENABLED) || defined(MODULE_PARTICLES_RUNTIME_TESTS_ENABLED))
 #include "servers/rendering/render_capture_test_tracking.h"
 #endif
@@ -1199,6 +1206,8 @@ public:
 		bool has_initial_data = false;
 		bool native_handle_exposed = false;
 		bool pending_clear = false;
+		bool rd_capture_forced_copy_from = false;
+		bool rd_capture_forced_copy_to = false;
 
 		BitField<RDD::TextureAspectBits> read_aspect_flags = {};
 		BitField<RDD::TextureAspectBits> barrier_aspect_flags = {};
@@ -3429,6 +3438,8 @@ private:
 	bool _dependencies_make_mutable(RID p_id, RDG::ResourceTracker *p_resource_tracker);
 
 	RenderingDeviceGraph draw_graph;
+	std::unique_ptr<rd_capture::RdFrameCaptureCoordinator> rd_capture_coordinator;
+	bool rd_capture_replay_copy_override = false;
 
 	/**************************/
 	/**** QUEUE MANAGEMENT ****/
@@ -3846,6 +3857,16 @@ public:
 	/// Thread-safe hook invoked on OS memory warnings (e.g. iOS didReceiveMemoryWarning).
 	/// Triggers aggressive idle staging & backend heap/shader cache trim on the next frame begin.
 	void request_memory_pressure_trim() { memory_pressure_trim_pending.store(true, std::memory_order_release); }
+
+	// Dual-frame GPU/CPU hardware profiler (Frame F) + self-contained streaming RD capture (Frame F+1).
+	rd_capture::RdFrameCaptureCoordinator *rd_capture_get_coordinator() const { return rd_capture_coordinator.get(); }
+	void rd_capture_set_enabled(bool p_enabled);
+	bool rd_capture_request_snapshot(const rd_capture::SnapshotRequest &p_req);
+	void rd_capture_abort(uint32_t p_timeout_ms = 250u);
+	rd_capture::CaptureStatus rd_capture_get_status() const;
+	bool rd_capture_begin_local_gpu_profile(uint64_t p_frame_index);
+	std::string rd_capture_finish_local_gpu_profile();
+	void rd_capture_set_replay_copy_override(bool p_enable) { rd_capture_replay_copy_override = p_enable; }
 
 private:
 	void _draw_list_set_push_constant(DrawListID p_list, const Vector<uint8_t> &p_data, uint32_t p_data_size);

@@ -30,6 +30,8 @@
 
 #include "rendering_device_graph.h"
 
+#include "servers/rendering/rd_frame_profiler.h"
+
 #include "core/os/os.h"
 
 #define PRINT_RENDER_GRAPH 0
@@ -2210,6 +2212,254 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 			r_compute_pass_open = false;
 		}
 
+		// Phase 1 Frame F hardware GPU scope timestamping — strictly OUTSIDE RenderPass & ComputePass!
+		// Steady-state idle cost: 1 pointer null check (active_gpu_profiler == nullptr).
+		int32_t prof_scope_idx = -1;
+		if (unlikely(active_gpu_profiler != nullptr && active_gpu_profiler->is_active() && command->type != RecordedCommand::TYPE_CAPTURE_TIMESTAMP)) {
+			if (r_compute_pass_open) {
+				driver->command_end_compute_pass(r_command_buffer);
+				r_compute_pass_open = false;
+			}
+			RdFrameGpuProfiler::ScopeMeta meta{};
+			if (command->label_index >= 0 && uint32_t(command->label_index) < command_label_offsets.size()) {
+				meta.pass_name = &command_label_chars[command_label_offsets[command->label_index]];
+			}
+			switch (command->type) {
+				case RecordedCommand::TYPE_DRAW_LIST: {
+					meta.category = RdFrameGpuProfiler::ScopeCategory::RenderPass;
+					if (meta.pass_name.empty()) {
+						meta.pass_name = "DrawList";
+					}
+					const RecordedDrawListCommand *dl = reinterpret_cast<const RecordedDrawListCommand *>(command);
+					meta.width = uint32_t(MAX(0, dl->region.size.x));
+					meta.height = uint32_t(MAX(0, dl->region.size.y));
+					const RDD::AttachmentLoadOp *lops = dl->load_ops();
+					const RDD::AttachmentStoreOp *sops = dl->store_ops();
+					ResourceTracker *const *trks = dl->trackers();
+					for (uint32_t t = 0; t < dl->trackers_count; ++t) {
+						if (trks[t] == nullptr) {
+							continue; // UNUSED_ATTACHMENT
+						}
+						const bool is_depth = (trks[t]->texture_subresources.aspect.has_flag(RDD::TEXTURE_ASPECT_DEPTH_BIT) || trks[t]->texture_subresources.aspect.has_flag(RDD::TEXTURE_ASPECT_STENCIL_BIT));
+						if (is_depth) {
+							meta.has_depth = true;
+							if (lops[t] == RDD::ATTACHMENT_LOAD_OP_LOAD) {
+								meta.has_depth_load = true;
+							}
+							if (sops[t] == RDD::ATTACHMENT_STORE_OP_STORE) {
+								meta.has_depth_store = true;
+							}
+						} else {
+							meta.mrt_count++;
+							if (lops[t] == RDD::ATTACHMENT_LOAD_OP_LOAD) {
+								meta.has_color_load = true;
+							}
+						}
+					}
+					// Scan draw list instructions for draw count and dominant shader ID.
+					const uint8_t *idata = dl->instruction_data();
+					const uint32_t isize = dl->instruction_data_size;
+					uint32_t cur = 0;
+					while (cur + sizeof(DrawListInstruction) <= isize) {
+						const DrawListInstruction *inst = reinterpret_cast<const DrawListInstruction *>(&idata[cur]);
+						switch (inst->type) {
+							case DrawListInstruction::TYPE_BIND_INDEX_BUFFER:
+								cur += sizeof(DrawListBindIndexBufferInstruction);
+								break;
+							case DrawListInstruction::TYPE_BIND_PIPELINE:
+								cur += sizeof(DrawListBindPipelineInstruction);
+								break;
+							case DrawListInstruction::TYPE_BIND_UNIFORM_SETS: {
+								const auto *u = reinterpret_cast<const DrawListBindUniformSetsInstruction *>(inst);
+								if (u->shader.id != 0) {
+									meta.shader_id = u->shader.id;
+								}
+								cur += sizeof(DrawListBindUniformSetsInstruction) + sizeof(RDD::UniformSetID) * u->set_count;
+							} break;
+							case DrawListInstruction::TYPE_BIND_VERTEX_BUFFERS: {
+								const auto *vb = reinterpret_cast<const DrawListBindVertexBuffersInstruction *>(inst);
+								cur += sizeof(DrawListBindVertexBuffersInstruction) + (sizeof(RDD::BufferID) + sizeof(uint64_t)) * vb->vertex_buffers_count;
+							} break;
+							case DrawListInstruction::TYPE_CLEAR_ATTACHMENTS: {
+								const auto *ca = reinterpret_cast<const DrawListClearAttachmentsInstruction *>(inst);
+								cur += sizeof(DrawListClearAttachmentsInstruction) + sizeof(RDD::AttachmentClear) * ca->attachments_clear_count + sizeof(Rect2i) * ca->attachments_clear_rect_count;
+							} break;
+							case DrawListInstruction::TYPE_DRAW:
+								meta.draw_count++;
+								cur += sizeof(DrawListDrawInstruction);
+								break;
+							case DrawListInstruction::TYPE_DRAW_INDEXED:
+								meta.draw_count++;
+								cur += sizeof(DrawListDrawIndexedInstruction);
+								break;
+							case DrawListInstruction::TYPE_DRAW_INDIRECT:
+								meta.draw_count++;
+								cur += sizeof(DrawListDrawIndirectInstruction);
+								break;
+							case DrawListInstruction::TYPE_DRAW_INDEXED_INDIRECT:
+								meta.draw_count++;
+								cur += sizeof(DrawListDrawIndexedIndirectInstruction);
+								break;
+							case DrawListInstruction::TYPE_EXECUTE_COMMANDS:
+								cur += sizeof(DrawListExecuteCommandsInstruction);
+								break;
+							case DrawListInstruction::TYPE_TIMESTAMP:
+								cur += sizeof(DrawListTimestampInstruction);
+								break;
+							case DrawListInstruction::TYPE_NEXT_SUBPASS:
+								cur += sizeof(DrawListNextSubpassInstruction);
+								break;
+							case DrawListInstruction::TYPE_SET_BLEND_CONSTANTS:
+								cur += sizeof(DrawListSetBlendConstantsInstruction);
+								break;
+							case DrawListInstruction::TYPE_SET_LINE_WIDTH:
+								cur += sizeof(DrawListSetLineWidthInstruction);
+								break;
+							case DrawListInstruction::TYPE_SET_PUSH_CONSTANT: {
+								const auto *pc = reinterpret_cast<const DrawListSetPushConstantInstruction *>(inst);
+								if (pc->shader.id != 0) {
+									meta.shader_id = pc->shader.id;
+								}
+								cur += sizeof(DrawListSetPushConstantInstruction) + pc->size;
+							} break;
+							case DrawListInstruction::TYPE_SET_SCISSOR:
+								cur += sizeof(DrawListSetScissorInstruction);
+								break;
+							case DrawListInstruction::TYPE_SET_VIEWPORT:
+								cur += sizeof(DrawListSetViewportInstruction);
+								break;
+							case DrawListInstruction::TYPE_UNIFORM_SET_PREPARE_FOR_USE:
+								cur += sizeof(DrawListUniformSetPrepareForUseInstruction);
+								break;
+							default:
+								cur = isize;
+								break;
+						}
+						cur = GRAPH_ALIGN(cur);
+					}
+					last_frame_prof_passes++;
+					last_frame_prof_draws += meta.draw_count;
+				} break;
+				case RecordedCommand::TYPE_COMPUTE_LIST: {
+					meta.category = RdFrameGpuProfiler::ScopeCategory::ComputeDispatch;
+					if (meta.pass_name.empty()) {
+						meta.pass_name = "ComputeList";
+					}
+					const RecordedComputeListCommand *cl = reinterpret_cast<const RecordedComputeListCommand *>(command);
+					const uint8_t *idata = cl->instruction_data();
+					const uint32_t isize = cl->instruction_data_size;
+					uint32_t cur = 0;
+					while (cur + sizeof(ComputeListInstruction) <= isize) {
+						const ComputeListInstruction *inst = reinterpret_cast<const ComputeListInstruction *>(&idata[cur]);
+						switch (inst->type) {
+							case ComputeListInstruction::TYPE_BIND_PIPELINE:
+								cur += sizeof(ComputeListBindPipelineInstruction);
+								break;
+							case ComputeListInstruction::TYPE_BIND_UNIFORM_SETS: {
+								const auto *u = reinterpret_cast<const ComputeListBindUniformSetsInstruction *>(inst);
+								if (u->shader.id != 0) {
+									meta.shader_id = u->shader.id;
+								}
+								cur += sizeof(ComputeListBindUniformSetsInstruction) + sizeof(RDD::UniformSetID) * u->set_count;
+							} break;
+							case ComputeListInstruction::TYPE_DISPATCH:
+								meta.dispatch_count++;
+								cur += sizeof(ComputeListDispatchInstruction);
+								break;
+							case ComputeListInstruction::TYPE_DISPATCH_INDIRECT:
+								meta.dispatch_count++;
+								cur += sizeof(ComputeListDispatchIndirectInstruction);
+								break;
+							case ComputeListInstruction::TYPE_PARTICLES_EXTERNAL_GUARD_FUSED_BATCH: {
+								const auto *fb = reinterpret_cast<const ComputeListParticlesExternalGuardFusedBatchInstruction *>(inst);
+								meta.dispatch_count += fb->desc_count;
+								cur += sizeof(ComputeListParticlesExternalGuardFusedBatchInstruction) + sizeof(RDD::ParticlesExternalGuardFusedDesc) * fb->desc_count;
+							} break;
+							case ComputeListInstruction::TYPE_SET_PUSH_CONSTANT: {
+								const auto *pc = reinterpret_cast<const ComputeListSetPushConstantInstruction *>(inst);
+								if (pc->shader.id != 0) {
+									meta.shader_id = pc->shader.id;
+								}
+								cur += sizeof(ComputeListSetPushConstantInstruction) + pc->size;
+							} break;
+							case ComputeListInstruction::TYPE_UNIFORM_SET_PREPARE_FOR_USE:
+								cur += sizeof(ComputeListUniformSetPrepareForUseInstruction);
+								break;
+							case ComputeListInstruction::TYPE_MEMORY_BARRIER:
+							case ComputeListInstruction::TYPE_MEMORY_BARRIER_COMPUTE_ONLY:
+								cur += sizeof(ComputeListInstruction);
+								break;
+							default:
+								cur = isize;
+								break;
+						}
+						cur = GRAPH_ALIGN(cur);
+					}
+					last_frame_prof_dispatches += meta.dispatch_count;
+				} break;
+				case RecordedCommand::TYPE_BUFFER_GET_DATA:
+				case RecordedCommand::TYPE_BUFFER_GET_DATA_BATCH:
+				case RecordedCommand::TYPE_WAVE_STATUS_GATHER:
+				case RecordedCommand::TYPE_WAVE_STATUS_GATHER_BATCH:
+					meta.category = RdFrameGpuProfiler::ScopeCategory::BufferReadback;
+					if (meta.pass_name.empty()) {
+						meta.pass_name = "BufferReadback";
+					}
+					break;
+				case RecordedCommand::TYPE_BUFFER_CLEAR:
+				case RecordedCommand::TYPE_BUFFER_CLEAR_BATCH:
+				case RecordedCommand::TYPE_BUFFER_COPY:
+				case RecordedCommand::TYPE_BUFFER_UPDATE:
+				case RecordedCommand::TYPE_BUFFER_UPDATE_BATCH:
+					meta.category = RdFrameGpuProfiler::ScopeCategory::BufferTransfer;
+					if (meta.pass_name.empty()) {
+						meta.pass_name = "BufferTransfer";
+					}
+					break;
+				case RecordedCommand::TYPE_TEXTURE_COPY:
+				case RecordedCommand::TYPE_TEXTURE_RESOLVE:
+					meta.category = RdFrameGpuProfiler::ScopeCategory::TextureCopy;
+					if (meta.pass_name.empty()) {
+						meta.pass_name = "TextureCopy";
+					}
+					break;
+				case RecordedCommand::TYPE_TEXTURE_UPDATE:
+					meta.category = RdFrameGpuProfiler::ScopeCategory::TextureUpload;
+					if (meta.pass_name.empty()) {
+						meta.pass_name = "TextureUpload";
+					}
+					break;
+				case RecordedCommand::TYPE_TEXTURE_GET_DATA:
+					meta.category = RdFrameGpuProfiler::ScopeCategory::TextureReadback;
+					if (meta.pass_name.empty()) {
+						meta.pass_name = "TextureReadback";
+					}
+					break;
+				case RecordedCommand::TYPE_TEXTURE_CLEAR_COLOR:
+				case RecordedCommand::TYPE_TEXTURE_CLEAR_DEPTH_STENCIL:
+					meta.category = RdFrameGpuProfiler::ScopeCategory::TextureClear;
+					if (meta.pass_name.empty()) {
+						meta.pass_name = "TextureClear";
+					}
+					break;
+				case RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD:
+				case RecordedCommand::TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD:
+				case RecordedCommand::TYPE_RAYTRACING_LIST:
+					meta.category = RdFrameGpuProfiler::ScopeCategory::AccelStruct;
+					if (meta.pass_name.empty()) {
+						meta.pass_name = "AccelStruct";
+					}
+					break;
+				default:
+					meta.category = RdFrameGpuProfiler::ScopeCategory::BufferTransfer;
+					if (meta.pass_name.empty()) {
+						meta.pass_name = "DriverCallback";
+					}
+					break;
+			}
+			prof_scope_idx = active_gpu_profiler->begin_scope(r_command_buffer, meta);
+		}
+
 		switch (command->type) {
 			case RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD: {
 				const RecordedBottomLevelAccelerationStructureBuildCommand *blas_build_command = reinterpret_cast<const RecordedBottomLevelAccelerationStructureBuildCommand *>(command);
@@ -2389,7 +2639,12 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					_run_draw_list_command(r_command_buffer, draw_list_command->instruction_data(), draw_list_command->instruction_data_size);
 					driver->command_end_render_pass(r_command_buffer);
 				} else {
-					// A skipped render pass has no executed draw instruction mapping.
+					// P0-6: Close open profiler scope before skipping an unexecuted render pass so
+					// neither nesting guard nor Vulkan query pool watermark leaks an unwritten timestamp.
+					if (unlikely(prof_scope_idx >= 0 && active_gpu_profiler != nullptr)) {
+						active_gpu_profiler->end_scope(r_command_buffer, prof_scope_idx);
+						prof_scope_idx = -1;
+					}
 					continue;
 				}
 			} break;
@@ -2431,6 +2686,13 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				return;
 			}
 		}
+		if (unlikely(prof_scope_idx >= 0 && active_gpu_profiler != nullptr)) {
+			if (r_compute_pass_open) {
+				driver->command_end_compute_pass(r_command_buffer);
+				r_compute_pass_open = false;
+			}
+			active_gpu_profiler->end_scope(r_command_buffer, prof_scope_idx);
+		}
 		const uint32_t slot = r_command_buffer_pool.buffers_used;
 		while (command_buffer_ids.size() <= slot) {
 			command_buffer_ids.push_back(RDD::CommandBufferID());
@@ -2464,6 +2726,7 @@ bool RenderingDeviceGraph::_split_command_buffer(RDD::CommandBufferID &r_command
 	workarounds_state.draw_list_found = false;
 	workarounds_state.compute_list_found = false;
 	workarounds_state.cb_has_buffer_readback = false;
+	last_frame_prof_barriers += workarounds_state.cb_barrier_count;
 	workarounds_state.cb_barrier_count = 0;
 	workarounds_state.cb_compute_dispatch_count = 0;
 
@@ -4489,7 +4752,16 @@ void RenderingDeviceGraph::end_label() {
 	command_label_index = -1;
 }
 
-void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool) {
+void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, RdFrameGpuProfiler *p_profiler) {
+	active_gpu_profiler = (p_profiler != nullptr && p_profiler->is_active()) ? p_profiler : nullptr;
+	last_frame_prof_passes = 0;
+	last_frame_prof_draws = 0;
+	last_frame_prof_dispatches = 0;
+	last_frame_prof_barriers = 0;
+	struct ProfilerResetGuard {
+		RdFrameGpuProfiler *&ptr;
+		~ProfilerResetGuard() { ptr = nullptr; }
+	} profiler_reset_guard{ active_gpu_profiler };
 	graph_end_called = true;
 	if (command_count == 0 || !primary_command_buffer_begun) {
 		// No commands have been logged, do nothing.
@@ -4771,7 +5043,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 				}
 
 				bool keep_open_for_next = false;
-				if (driver_coalesce_compute_passes && !p_full_barriers &&
+				if (driver_coalesce_compute_passes && !p_full_barriers && active_gpu_profiler == nullptr &&
 						level_end < command_count &&
 						!(driver_workarounds.avoid_compute_after_draw && workarounds_state.draw_list_found) &&
 						_level_is_all_compute_lists(level_command_ptr, level_command_count)) {
@@ -4838,7 +5110,10 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 
 		if (!command_buffer_begin_failed) {
 			_run_label_command_change(r_command_buffer, -1, -1, false, false, nullptr, 0, current_label_index, current_label_level);
+		} else if (active_gpu_profiler != nullptr) {
+			active_gpu_profiler->on_command_buffers_aborted();
 		}
+		last_frame_prof_barriers += workarounds_state.cb_barrier_count;
 
 #if PRINT_DRAW_LIST_STATS
 		print_line(vformat("Draw list %d bytes", draw_list_total_size));

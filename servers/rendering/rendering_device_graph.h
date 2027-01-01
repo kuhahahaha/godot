@@ -58,6 +58,8 @@ namespace GDExtensionDeviceExit {
 class Registry;
 }
 
+class RdFrameGpuProfiler;
+
 #ifdef TESTS_ENABLED
 namespace TestRenderingDeviceGraphFramebuffer {
 struct Access;
@@ -1148,6 +1150,11 @@ private:
 	bool driver_buffers_require_transitions : 1;
 	bool driver_coalesce_compute_passes : 1;
 	bool driver_uses_level_fences : 1;
+	RdFrameGpuProfiler *active_gpu_profiler = nullptr;
+	uint32_t last_frame_prof_passes = 0;
+	uint32_t last_frame_prof_draws = 0;
+	uint32_t last_frame_prof_dispatches = 0;
+	uint32_t last_frame_prof_barriers = 0;
 	bool driver_compute_batch_transfers : 1;
 	bool driver_coalesce_compute_transfers : 1;
 	WorkaroundsState workarounds_state;
@@ -1327,7 +1334,13 @@ public:
 	void preserve_attachment_depth(ResourceTracker *p_resource_tracker);
 	void begin_label(const Span<char> &p_label_name, const Color &p_color);
 	void end_label();
-	void end(bool p_reorder_commands, bool p_full_barriers, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool);
+	void end(bool p_reorder_commands, bool p_full_barriers, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, RdFrameGpuProfiler *p_profiler = nullptr);
+	void get_last_frame_prof_counters(uint32_t &r_passes, uint32_t &r_draws, uint32_t &r_dispatches, uint32_t &r_barriers) const {
+		r_passes = last_frame_prof_passes;
+		r_draws = last_frame_prof_draws;
+		r_dispatches = last_frame_prof_dispatches;
+		r_barriers = last_frame_prof_barriers;
+	}
 	static ResourceTracker *resource_tracker_create();
 	static void resource_tracker_free(ResourceTracker *p_tracker);
 	static FramebufferCache *framebuffer_cache_create();
