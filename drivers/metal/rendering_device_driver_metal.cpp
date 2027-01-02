@@ -2373,9 +2373,14 @@ Error RenderingDeviceDriverMetal::shader_prewarm_container_async(const Ref<Rende
 	return OK;
 }
 
+extern bool metal_is_background_suspended();
+
 bool RenderingDeviceDriverMetal::shader_prewarm_libraries_async(ShaderID p_shader) {
 	if (archive_tearing_down.load(std::memory_order_acquire) || !p_shader) {
 		return true;
+	}
+	if (metal_is_background_suspended()) {
+		return false;
 	}
 	MDShader *shader = reinterpret_cast<MDShader *>(p_shader.id);
 	const bool is_compute = shader->is_compute();
@@ -3174,7 +3179,10 @@ bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, Met
 		uint32_t best_idx = fl.size() - 1;
 		uint32_t best_chunk = fl[best_idx].chunk_index;
 		if (best_chunk > 0) {
-			const uint32_t scan_limit = fl.size() > 64 ? fl.size() - 64 : 0;
+			// Scan deeper when multiple chunks exist so active allocations compact
+			// into lower chunks and upper 1 MiB chunks drain cleanly after hotfix storms.
+			const uint32_t max_scan = chunks.size() > 1 ? 2048u : 64u;
+			const uint32_t scan_limit = fl.size() > max_scan ? fl.size() - max_scan : 0;
 			for (uint32_t i = fl.size() - 1; i > scan_limit;) {
 				--i;
 				if (fl[i].chunk_index < best_chunk) {
@@ -3342,26 +3350,39 @@ void RenderingDeviceDriverMetal::MDArgBufferArena::trim_idle(MetalAllocator *p_a
 	}
 }
 
-void RenderingDeviceDriverMetal::_trim_arg_buffer_arena_idle() {
-	if (allocator == nullptr) {
+template <typename RecordsT, typename ArenaT>
+static void trim_arg_buffer_arena_idle_impl(
+		MetalAllocator *p_allocator,
+		Mutex &p_completion_records_mutex,
+		std::atomic<uint32_t> &p_open_command_buffers,
+		std::atomic<uint32_t> &p_submitting_command_buffers,
+		std::atomic<uint64_t> &p_next_native_call_serial,
+		const RecordsT &p_completion_records,
+		uint32_t p_frame_count,
+		bool p_tight_4gb_ios,
+		bool p_force,
+		ArenaT &p_arena) {
+	if (p_allocator == nullptr) {
 		return;
 	}
 	uint64_t snapshot_next_serial = 0;
 	uint64_t min_inflight_serial = 0;
 	bool all_gpu_idle = false;
 	{
-		MutexLock lock(completion_records_mutex);
-		if (open_command_buffers.load(std::memory_order_acquire) != 0u ||
-				submitting_command_buffers.load(std::memory_order_acquire) != 0u) {
-			// Skip trimming and do not advance idle_epoch while any command buffer is
-			// open/recording or mid-submission (between serial reservation and
-			// completion-record registration).
+		MutexLock lock(p_completion_records_mutex);
+		const uint32_t open_cbs = p_open_command_buffers.load(std::memory_order_acquire);
+		// Under p_force (called from RenderingDevice::_begin_frame right after
+		// _free_pending_resources and before any draw/compute pass encodes),
+		// frames[frame].command_buffer is newly begun (open_cbs == 1) with zero
+		// encoded arg-buffer references. Normal calls still require open_cbs == 0.
+		if (p_submitting_command_buffers.load(std::memory_order_acquire) != 0u ||
+				open_cbs > (p_force ? 1u : 0u)) {
 			return;
 		}
-		snapshot_next_serial = next_native_call_serial.load(std::memory_order_acquire);
+		snapshot_next_serial = p_next_native_call_serial.load(std::memory_order_acquire);
 		min_inflight_serial = snapshot_next_serial;
 		all_gpu_idle = true;
-		for (const CompletionRecord *record : completion_records) {
+		for (const auto *record : p_completion_records) {
 			if (record != nullptr && !record->completed.load(std::memory_order_acquire)) {
 				all_gpu_idle = false;
 				if (record->serial < min_inflight_serial) {
@@ -3370,8 +3391,22 @@ void RenderingDeviceDriverMetal::_trim_arg_buffer_arena_idle() {
 			}
 		}
 	}
-	const uint64_t min_idle_epochs = tight_4gb_ios ? 2u : MAX(uint64_t(_frame_count) + 1u, 4u);
-	_arg_buffer_arena.trim_idle(allocator, min_idle_epochs, min_inflight_serial, snapshot_next_serial, all_gpu_idle);
+	const uint64_t min_idle_epochs = p_force ? 0u : (p_tight_4gb_ios ? 2u : MAX(uint64_t(p_frame_count) + 1u, 4u));
+	p_arena.trim_idle(p_allocator, min_idle_epochs, min_inflight_serial, snapshot_next_serial, all_gpu_idle);
+}
+
+void RenderingDeviceDriverMetal::_trim_arg_buffer_arena_idle() {
+	trim_arg_buffer_arena_idle_impl(
+			allocator,
+			completion_records_mutex,
+			open_command_buffers,
+			submitting_command_buffers,
+			next_native_call_serial,
+			completion_records,
+			_frame_count,
+			tight_4gb_ios,
+			false,
+			_arg_buffer_arena);
 }
 
 void RenderingDeviceDriverMetal::MDArgBufferArena::clear(MetalAllocator *p_allocator) {
@@ -9396,10 +9431,23 @@ Error RenderingDeviceDriverMetal::_copy_queue_initialize() {
 
 void RenderingDeviceDriverMetal::trim_memory_pressure() {
 	(void)_sweep_warm_lazy_libraries(0, true);
-	_trim_arg_buffer_arena_idle();
+	trim_arg_buffer_arena_idle_impl(
+			allocator,
+			completion_records_mutex,
+			open_command_buffers,
+			submitting_command_buffers,
+			next_native_call_serial,
+			completion_records,
+			_frame_count,
+			tight_4gb_ios,
+			true,
+			_arg_buffer_arena);
 	if (allocator != nullptr) {
 		allocator->trim_idle(true);
 	}
+	// Immediately release evicted MTL::Heap references retained by main_residency_set
+	// so iOS reclaims backing pages on world transitions and memory warnings.
+	(void)sync_main_residency_set();
 }
 
 uint64_t RenderingDeviceDriverMetal::get_total_memory_used() {

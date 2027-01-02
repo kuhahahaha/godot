@@ -248,7 +248,7 @@ void RenderAngeUnified::_prepare_external_color(const RenderListParameters &p_pa
 					ERR_FAIL_COND(view.release_checked() != OK);
 				}
 			}
-			shader_ready = (ready == OK);
+			shader_ready = (ready == OK) && native_shader.is_valid() && RD::get_singleton()->shader_prewarm_rid_async(native_shader);
 		}
 		prepared_external_pre_draw_items.push_back({ i, selected, request, shader_ready });
 	}

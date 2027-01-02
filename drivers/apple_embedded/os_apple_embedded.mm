@@ -814,10 +814,23 @@ void OS_AppleEmbedded::on_focus_out() {
 	}
 }
 
+#if defined(RD_ENABLED)
+extern void rendering_device_set_background_suspended(bool p_suspended);
+#endif
+#if defined(METAL_ENABLED)
+extern void metal_set_background_suspended(bool p_suspended);
+#endif
+
 void OS_AppleEmbedded::on_focus_in() {
 	if (!is_focused) {
 		is_focused = true;
 
+#if defined(RD_ENABLED)
+		rendering_device_set_background_suspended(false);
+#endif
+#if defined(METAL_ENABLED)
+		metal_set_background_suspended(false);
+#endif
 #if defined(RD_ENABLED)
 		if (std::shared_ptr<RendererRD::DeferredShaderWarmup> warmup = RendererRD::DeferredShaderWarmup::acquire_singleton()) {
 			warmup->set_paused(false);
@@ -840,6 +853,16 @@ void OS_AppleEmbedded::on_focus_in() {
 
 void OS_AppleEmbedded::on_enter_background() {
 	// Do not check for is_focused, because on_focus_out will always be fired first by applicationWillResignActive.
+
+	// Gate async Metal library compilation and background RD transfers immediately
+	// before notifying main loop or draining GPU queues so no post-background
+	// MTLCompilerService XPC or worker command-buffer commit can slip through.
+#if defined(RD_ENABLED)
+	rendering_device_set_background_suspended(true);
+#endif
+#if defined(METAL_ENABLED)
+	metal_set_background_suspended(true);
+#endif
 
 	CameraServer *camera_server = CameraServer::get_singleton();
 	if (camera_server) {
@@ -875,6 +898,12 @@ void OS_AppleEmbedded::on_enter_background() {
 }
 
 void OS_AppleEmbedded::on_exit_background() {
+#if defined(RD_ENABLED)
+	rendering_device_set_background_suspended(false);
+#endif
+#if defined(METAL_ENABLED)
+	metal_set_background_suspended(false);
+#endif
 	if (!is_focused) {
 		on_focus_in();
 

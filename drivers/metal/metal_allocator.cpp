@@ -154,14 +154,26 @@ uint64_t MetalHeapAllocator::_preferred_block_size(uint32_t p_pool) const {
 	}
 	switch (p_pool) {
 		case POOL_PRIVATE:
+#ifdef IOS_ENABLED
+			return 4ull * 1024 * 1024;
+#else
 			return 8ull * 1024 * 1024;
+#endif
 		case POOL_SHARED:
 		case POOL_SHARED_WC:
+#ifdef IOS_ENABLED
+			return 4ull * 1024 * 1024;
+#else
 			return 8ull * 1024 * 1024;
+#endif
 		case POOL_PRIVATE_SMALL:
 		case POOL_SHARED_SMALL:
 		case POOL_SHARED_WC_SMALL:
+#ifdef IOS_ENABLED
+			return 1ull * 1024 * 1024;
+#else
 			return 2ull * 1024 * 1024;
+#endif
 		default:
 			return 8ull * 1024 * 1024;
 	}
@@ -591,6 +603,13 @@ MetalBuffer MetalHeapAllocator::new_buffer(NS::UInteger p_length, MTL::ResourceO
 		// dedicated heaps so transient 512 KiB-1 MiB shared allocations do not pin 2 MiB blocks.
 		dedicated_threshold = MIN(dedicated_threshold, 512ull * 1024);
 	}
+#ifdef IOS_ENABLED
+	else if (pool_index == POOL_PRIVATE || pool_index == POOL_SHARED || pool_index == POOL_SHARED_WC) {
+		// On all iOS devices, route >1 MiB buffers to exact-sized dedicated heaps so
+		// transient hotfix/world allocations cannot pin 4-8 MiB placement blocks.
+		dedicated_threshold = MIN(dedicated_threshold, 1024ull * 1024);
+	}
+#endif
 	if (sa.size > dedicated_threshold) {
 		if (_dedicated_allocate(pool_index, sa.size, result.allocation, heap)) {
 			result.buffer = NS::TransferPtr(heap->newBuffer(p_length, heap_options, 0));

@@ -4549,26 +4549,19 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 			}
 			RID native_shader;
 			uint64_t input_mask = 0;
-			Error ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
+			const Error ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
 			if (ready == ERR_UNAVAILABLE || ready == ERR_BUSY) {
 				RendererRD::ExternalPacketViewLease view;
 				if (particles_storage->particles_external_view_acquire(surface, p_params.external_prepared_render_data, view) == OK) {
 					if (particles_storage->particles_external_view_can_prepare_shader(view)) {
-						// Enable the real renderer's exact precision group before the paid
-						// preparation begins. Its backend still observes shader readiness.
-						const RID variant = selected.shader->get_shader_variant(version, use_ubershader, indexed144, instance192);
-						if (variant.is_valid()) {
-							ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
-							if (ready == ERR_BUSY) {
-								selected.shader->is_valid(); // Join any other outstanding groups of this version.
-								ready = selected.shader->get_native_shader_if_ready(version, use_ubershader, indexed144, instance192, native_shader, input_mask);
-							}
-						}
+						// Kick async WorkerThreadPool compilation without stalling RenderThread;
+						// leave shader_ready = false so the surface draws cleanly once ready.
+						selected.shader->kick_shader_variant(version, use_ubershader, indexed144, instance192);
 					}
 					ERR_FAIL_COND(view.release_checked() != OK);
 				}
 			}
-			shader_ready = (ready == OK);
+			shader_ready = (ready == OK) && native_shader.is_valid() && RD::get_singleton()->shader_prewarm_rid_async(native_shader);
 		}
 		prepared_external_pre_draw_items.push_back({ i, selected, request, shader_ready });
 	}

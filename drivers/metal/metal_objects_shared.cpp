@@ -1261,6 +1261,8 @@ void MDLazyLibrary::_load_locked() {
 }
 
 namespace {
+std::atomic<bool> s_metal_background_suspended{ false };
+
 struct AsyncLazyCompileTask {
 	std::shared_ptr<MDLibrary> keep_alive;
 	MDLazyLibrary *lazy = nullptr;
@@ -1268,8 +1270,16 @@ struct AsyncLazyCompileTask {
 };
 } // namespace
 
+void metal_set_background_suspended(bool p_suspended) {
+	s_metal_background_suspended.store(p_suspended, std::memory_order_release);
+}
+
+bool metal_is_background_suspended() {
+	return s_metal_background_suspended.load(std::memory_order_acquire);
+}
+
 void MDLazyLibrary::start_async_compile(dispatch_group_t p_group) {
-	if (_loaded_atomic.load(std::memory_order_acquire)) {
+	if (_loaded_atomic.load(std::memory_order_acquire) || metal_is_background_suspended()) {
 		return;
 	}
 	if (_async_started.exchange(true, std::memory_order_acq_rel)) {
@@ -1294,7 +1304,7 @@ void MDLazyLibrary::start_async_compile(dispatch_group_t p_group) {
 		dispatch_semaphore_wait(async_compile_sem, DISPATCH_TIME_FOREVER);
 		{
 			std::unique_lock<std::shared_mutex> lock(t->lazy->_mu);
-			if (t->lazy->_async_cancelled.exchange(false, std::memory_order_acq_rel)) {
+			if (t->lazy->_async_cancelled.exchange(false, std::memory_order_acq_rel) || metal_is_background_suspended()) {
 				if (!t->lazy->_loaded) {
 					t->lazy->_async_started.store(false, std::memory_order_release);
 				}

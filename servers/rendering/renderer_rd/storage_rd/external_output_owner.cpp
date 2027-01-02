@@ -418,6 +418,17 @@ Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uin
 		selected = (free_view != UINT32_MAX) ? free_view : idle_reclaim_view;
 	}
 	if (selected == UINT32_MAX) {
+		// On Mobile UMA (max_views == 1), a new view_tag arriving while view 0
+		// still holds live SEALED_RECORDED/ADOPTED slots from a prior view_tag
+		// must initiate idempotent retirement when p_retire_stale_epoch is true,
+		// matching the same-view_tag stale-epoch retirement path above.
+		if (p_retire_stale_epoch && config.max_views == 1u && !views[0].closed) {
+			for (uint32_t old = 0u; old < config.max_inflight; ++old) {
+				if (slots[old].state == LeaseState::SEALED_RECORDED || slots[old].state == LeaseState::ADOPTED) {
+					(void)cancel_slot(old);
+				}
+			}
+		}
 		return ERR_BUSY;
 	}
 	uint32_t available = UINT32_MAX;

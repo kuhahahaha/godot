@@ -38,8 +38,11 @@
 #include "servers/rendering/renderer_rd/storage_rd/particles_collision_scene_rd.h"
 #include "servers/rendering/rendering_device.h"
 
+#include <atomic>
 #include <cstring>
 #include <optional>
+
+std::atomic<bool> g_production_force_trim_persistent_sets{ false };
 
 namespace GDExtensionDeviceExit {
 #ifdef TESTS_ENABLED
@@ -701,6 +704,8 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 			!p_rd->frame_wait_draining && !p_rd->draw_graph.has_driver_callbacks() &&
 			p_rd->frames[p_rd->frame].qualification_epoch != 0;
 	const uint64_t engine_frame = Engine::get_singleton() ? Engine::get_singleton()->get_frames_drawn() : 0ull;
+	const bool force_trim_idle = !p_unlock_rd_around_free && p_advance_idle_ttl &&
+			g_production_force_trim_persistent_sets.exchange(false, std::memory_order_acq_rel);
 	LocalVector<RID> to_free;
 	LocalVector<PersistentSetEntry *> to_free_entries;
 	LocalVector<ProductionAttachment *> to_free_attachments;
@@ -757,11 +762,12 @@ void Registry::production_persistent_sets_reap_and_retire_rt(RenderingDevice *p_
 					// trigger threshold; dependency/external-RID/close evictions remain
 					// immediate and exact, and active systems touch their sets every frame
 					// so lowering this threshold never evicts live working sets (B-021.2).
-					if (attachment->persistent_set_lookup.size() > ProductionAttachment::PERSISTENT_SET_IDLE_TTL_TRIGGER_LIVE) {
+					if (force_trim_idle || attachment->persistent_set_lookup.size() > ProductionAttachment::PERSISTENT_SET_IDLE_TTL_TRIGGER_LIVE) {
+						const uint64_t ttl_frames = force_trim_idle ? 4ull : ProductionAttachment::PERSISTENT_SET_IDLE_TTL_FRAMES;
 						PersistentSetEntry *cursor = attachment->persistent_set_lru_tail;
 						while (cursor != nullptr &&
 								cur_frame >= cursor->last_used_frame &&
-								(cur_frame - cursor->last_used_frame) >= ProductionAttachment::PERSISTENT_SET_IDLE_TTL_FRAMES) {
+								(cur_frame - cursor->last_used_frame) >= ttl_frames) {
 							PersistentSetEntry *prev = cursor->lru_prev;
 							if (!cursor->evicted && cursor->pin_count == 0u && cursor->physical.production_uses == nullptr) {
 								attachment->persistent_set_mark_evicted(cursor);

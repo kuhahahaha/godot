@@ -1317,6 +1317,21 @@ bool _is_tight_4gb_ios() {
 } // namespace
 #endif
 
+extern std::atomic<bool> g_production_force_trim_persistent_sets;
+
+namespace {
+std::atomic<bool> s_rd_background_suspended{ false };
+std::atomic<uint32_t> s_memory_pressure_trim_frames{ 0 };
+} // namespace
+
+void rendering_device_set_background_suspended(bool p_suspended) {
+	s_rd_background_suspended.store(p_suspended, std::memory_order_release);
+}
+
+bool rendering_device_is_background_suspended() {
+	return s_rd_background_suspended.load(std::memory_order_acquire);
+}
+
 void RenderingDevice::_trim_idle_staging_buffers(bool p_force) {
 	if (!driver || frames.is_empty() || native_disposal_active || frame_wait_draining || frames_drawn == 0) {
 		return;
@@ -1394,11 +1409,12 @@ void RenderingDevice::_trim_idle_staging_buffers(bool p_force) {
 				continue;
 			}
 			MutexScopeUnlock<BinaryMutex> worker_unlock(worker->thread_mutex);
+			const uint32_t worker_trim_threshold = p_force ? (256u * 1024u) : TRANSFER_WORKER_TRIM_BYTES;
 			if (!worker->submitted && !worker->recording && !worker->submission_pending &&
 					!worker->qualification_batch_sealed && !worker->qualification_observer_pending &&
 					!worker->height_observer_pending && !worker->production_observer_pending &&
 					!worker->poisoned && worker->staging_buffer_size_in_use == 0 &&
-					worker->staging_buffer.id != 0 && worker->staging_buffer_size_allocated > TRANSFER_WORKER_TRIM_BYTES) {
+					worker->staging_buffer.id != 0 && worker->staging_buffer_size_allocated > worker_trim_threshold) {
 				if (!p_force && worker->idle_frames < uint32_t(STAGING_IDLE_FRAMES)) {
 					++worker->idle_frames;
 				} else {
@@ -19361,7 +19377,28 @@ Error RenderingDevice::_begin_frame(bool p_presented, bool p_nonblocking) {
 		download_staging_buffers.used = false;
 	}
 
-	const bool force_trim = memory_pressure_trim_pending.exchange(false, std::memory_order_acq_rel);
+	bool force_trim = false;
+	if (this == singleton) {
+		if (memory_pressure_trim_pending.exchange(false, std::memory_order_acq_rel)) {
+			const uint32_t target_frames = uint32_t(frames.size()) + 1u;
+			uint32_t prev = s_memory_pressure_trim_frames.load(std::memory_order_relaxed);
+			while (prev < target_frames &&
+					!s_memory_pressure_trim_frames.compare_exchange_weak(prev, target_frames, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+			}
+		}
+		uint32_t rem = s_memory_pressure_trim_frames.load(std::memory_order_acquire);
+		while (rem > 0u) {
+			if (s_memory_pressure_trim_frames.compare_exchange_weak(rem, rem - 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+				force_trim = true;
+				break;
+			}
+		}
+		if (unlikely(force_trim)) {
+			g_production_force_trim_persistent_sets.store(true, std::memory_order_release);
+		}
+	} else {
+		force_trim = memory_pressure_trim_pending.exchange(false, std::memory_order_acq_rel);
+	}
 	_trim_idle_staging_buffers(force_trim);
 	if (unlikely(force_trim) && driver) {
 		driver->trim_memory_pressure();
@@ -21165,10 +21202,26 @@ void RenderingDevice::flush_and_stall_for_background() {
 			native_disposal_active || draw_list.active || compute_list.active || raytracing_list.active) {
 		return;
 	}
+	// Wait for any already-submitted transfer workers so no background copy
+	// command buffers remain in flight on iOS Metal after entering background.
+	if (transfer_worker_pool_size > 0) {
+		MutexLock transfer_worker_lock(transfer_worker_pool_mutex);
+		for (uint32_t i = 0; i < transfer_worker_pool_size; ++i) {
+			TransferWorker *worker = transfer_worker_pool[i];
+			if (!worker) {
+				continue;
+			}
+			MutexLock lock(worker->thread_mutex);
+			if (worker->submitted && !worker->recording && !worker->submission_pending && !worker->qualification_batch_sealed) {
+				(void)_wait_for_transfer_worker(worker, true);
+			}
+		}
+	}
 	if (_stall_for_previous_frames() != OK) {
 		return;
 	}
 	if (!frames[frame].primary_command_buffer_begun) {
+		(void)driver->end_segment_checked(false);
 		return;
 	}
 	if (_end_frame() != OK) {

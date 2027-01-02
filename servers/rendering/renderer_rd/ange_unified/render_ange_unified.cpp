@@ -4191,13 +4191,19 @@ void RenderAngeUnified::_render_scene(RenderDataRD *p_render_data, const Color &
 		if (prepare_external_color) {
 			prepare_external_list(RENDER_LIST_ALPHA_AFTER_DOF, PASS_MODE_SEPARATE_TRANSLUCENCY, sep_fmt, 0u, false, false);
 		}
+		RID rp_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA_AFTER_DOF, p_render_data, is_multiview, radiance_texture, samplers, true);
 		Vector<Color> sep_clears = { Color(0.0f, 0.0f, 0.0f, 0.0f), Color(1.0f, 1.0f, 1.0f, 1.0f) };
 		RD::DrawListID sep_dl = RD::get_singleton()->draw_list_begin(sep_fb, RD::DRAW_CLEAR_COLOR_0 | RD::DRAW_CLEAR_COLOR_1 | stencil_flags, sep_clears, 0.0f, 0, p_render_data->render_region);
-		RID rp_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA_AFTER_DOF, p_render_data, is_multiview, radiance_texture, samplers, true);
 		RenderListParameters params(render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.ptr(), render_list[RENDER_LIST_ALPHA_AFTER_DOF].element_info.ptr(), render_list[RENDER_LIST_ALPHA_AFTER_DOF].elements.size(), reverse_cull, PASS_MODE_SEPARATE_TRANSLUCENCY, rp_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, true);
 		params.allow_reflection_probes = quality.local_reflections;
 		params.forward_features = base_forward_features;
 		params.framebuffer_format = sep_fmt;
+		params.water_zbin = &tile_lights;
+		params.base_specialization.use_light_projector = tile_lights.projector;
+		params.base_specialization.use_light_soft_shadows = tile_lights.has_light_size;
+		params.base_specialization.omni_lights = SceneShaderAngeUnified::shader_count_for(tile_lights.types & 1u);
+		params.base_specialization.spot_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 1) & 1u);
+		params.base_specialization.area_lights = SceneShaderAngeUnified::shader_count_for((tile_lights.types >> 2) & 1u);
 		if (prepare_external_color && _select_native_pass(params.pass_mode, params.view_count, false, sep_fmt, 0u, params.native_pass)) {
 			params.external_prepared_render_data = p_render_data;
 		}
