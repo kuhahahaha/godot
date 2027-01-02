@@ -4518,6 +4518,7 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 			: (transparent ? GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA : GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE);
 	auto *particles_storage = RendererRD::ParticlesStorage::get_singleton();
 
+	const bool motion = p_params.native_pass.pass_mode == PASS_MODE_MOTION_VECTORS;
 	// BUG-227 Phase 1: Warm all external shader variants across every surface in the render list
 	// BEFORE committing any pipeline preparation row so cold multi-surface emitters (Surfaces 0..N)
 	// never stall mid-slot on shader compilation and strand Surfaces 1..N behind a stage deadline.
@@ -4526,7 +4527,8 @@ void RenderForwardMobile::_prepare_external_color(const RenderListParameters &p_
 		const auto &element = *p_params.elements[i];
 		const auto &surface = element.external_surface;
 		if (element.external_surface_index == UINT32_MAX || surface.is_empty() ||
-				!(surface.get_pass_mask() & pass) || !(element.flags & surface_flag)) {
+				!(surface.get_pass_mask() & pass) || !(element.flags & surface_flag) ||
+				(motion && surface.get_motion() != RendererRD::ExternalOutputConfig::REQUIRED)) {
 			continue;
 		}
 		NativeSurfacePipelineSelection selected;
@@ -4722,7 +4724,8 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 			}
 			const bool prepared_only = p_params->external_prepared_render_data != nullptr;
 			const RenderDataRD *external_render_data = prepared_only ? p_params->external_prepared_render_data : active_render_data;
-			if (!external_render_data || surf->external_surface.is_empty()) {
+			if (!external_render_data || surf->external_surface.is_empty() ||
+					(p_pass_mode == PASS_MODE_MOTION_VECTORS && surf->external_surface.get_motion() != RendererRD::ExternalOutputConfig::REQUIRED)) {
 				prev_ext_owner = nullptr;
 				continue;
 			}
@@ -6951,9 +6954,17 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 						: RenderSceneBuffersRD::get_depth_format(false, false, false);
 				if (RendererRD::CopyEffects *copy_fx = RendererRD::CopyEffects::get_singleton()) {
 					const RD::FramebufferFormatID composite_target_fb =
-							(unmerged_fb_format != RD::INVALID_FORMAT_ID) ? unmerged_fb_format : color_fb_format;
+							(unmerged_fb_format != RD::INVALID_FORMAT_ID &&
+									rd->framebuffer_format_get_texture_samples(unmerged_fb_format, 0) == RD::TEXTURE_SAMPLES_1)
+							? unmerged_fb_format
+							: ((color_subpass == 0u && color_fb_format != RD::INVALID_FORMAT_ID &&
+									   rd->framebuffer_format_get_texture_samples(color_fb_format, 0) == RD::TEXTURE_SAMPLES_1)
+											? color_fb_format
+											: RD::INVALID_FORMAT_ID);
 					copy_fx->warm_half_res_alpha_pipelines(composite_target_fb, half_depth_fmt);
-					if (color_subpass == 0u && color_fb_format != RD::INVALID_FORMAT_ID && color_fb_format != composite_target_fb) {
+					if (color_subpass == 0u && color_fb_format != RD::INVALID_FORMAT_ID &&
+							color_fb_format != composite_target_fb &&
+							rd->framebuffer_format_get_texture_samples(color_fb_format, 0) == RD::TEXTURE_SAMPLES_1) {
 						copy_fx->warm_half_res_alpha_pipelines(color_fb_format, RD::DATA_FORMAT_MAX);
 					}
 					// Also warm the 1-attachment color-only framebuffer format used by
@@ -6969,7 +6980,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 						color_only_attachments.push_back(color_only_att);
 						const RD::FramebufferFormatID color_only_fb_format = rd->framebuffer_format_create(color_only_attachments);
 						if (color_only_fb_format != RD::INVALID_FORMAT_ID && color_only_fb_format != composite_target_fb) {
-							copy_effects->warm_half_res_alpha_pipelines(color_only_fb_format, RD::DATA_FORMAT_MAX);
+							copy_fx->warm_half_res_alpha_pipelines(color_only_fb_format, RD::DATA_FORMAT_MAX);
 						}
 					};
 					warm_color_only_composite(buffers_color_format);

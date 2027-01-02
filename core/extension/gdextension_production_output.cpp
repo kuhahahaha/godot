@@ -817,6 +817,42 @@ Error Registry::production_output_preparation_finish(ProductionOutputPreparation
 	return scope.row->finish_error;
 }
 
+bool Registry::production_output_preparation_abort_unmodified(ProductionOutputPreparationScope &scope) {
+	Lock lock(*this);
+	ProductionRequest *request = nullptr;
+	if (!scope.device || production_output_preparation_cleanup_matches_locked(scope, *scope.device, request) != OK) {
+		return false;
+	}
+	auto *row = scope.row;
+	if (!row || row->tuple_state != RendererRD::ExternalPipelinePreparation::TupleState::SELECTED ||
+			row->finish_complete || row->geometry_adopted || row->material_adopted ||
+			row->pipeline_sealed || row->owned_pipeline_root.is_valid() || row->created_pipeline.is_valid() ||
+			row->native_cache_queried || row->geometry[0].is_active() || row->geometry[1].is_active() ||
+			row->material.is_active() || row->transforms_uniform_set.is_valid()) {
+		return false;
+	}
+	row->source_sealed = true;
+	row->backend_error = ERR_UNCONFIGURED;
+	row->finish_error = ERR_UNCONFIGURED;
+	row->pipeline_scope = nullptr;
+	production_output_preparation_scope = scope.previous;
+	--request->continuation_inflight;
+	if (row->owner && scope.selected_view) {
+		row->owner->unselect_preparation_tuple(scope.selected_view->slot, scope.preparation_index);
+	}
+	scope.registry = nullptr;
+	scope.request = nullptr;
+	scope.pin = nullptr;
+	scope.device = nullptr;
+	scope.previous = nullptr;
+	scope.original_root = nullptr;
+	scope.row = nullptr;
+	scope.original_source = nullptr;
+	scope.selected_view = nullptr;
+	scope.preparation_index = UINT32_MAX;
+	return true;
+}
+
 void Registry::production_output_preparation_end(ProductionOutputPreparationScope &scope) {
 	// Finish authenticates before and after its lock-free Mesh handshake.
 	production_output_preparation_finish(scope);
@@ -4443,6 +4479,11 @@ void Registry::production_output_acquire(ProductionPhysicalContextRef context, G
 	action.output_state = ProductionActionCell::OutputState::BOUND;
 	++request->next_action;
 	++request->revision;
+	if (owner.views[view].occupied && owner.views[view].tag != parsed.common.view_tag) {
+		for (auto &tuple : owner.views[view].consumed) {
+			tuple = {};
+		}
+	}
 	owner.views[view].tag = parsed.common.view_tag;
 	owner.views[view].epoch = parsed.view_epoch;
 	owner.views[view].last_present = parsed.common.present_seq;
@@ -5216,6 +5257,11 @@ void Registry::production_output_acquire_v2(ProductionPhysicalContextRef context
 	action.output_state = ProductionActionCell::OutputState::BOUND;
 	++request->next_action;
 	++request->revision;
+	if (owner.views[view].occupied && owner.views[view].tag != parsed.common.view_tag) {
+		for (auto &tuple : owner.views[view].consumed) {
+			tuple = {};
+		}
+	}
 	owner.views[view].tag = parsed.common.view_tag;
 	owner.views[view].epoch = parsed.view_epoch;
 	owner.views[view].last_present = parsed.common.present_seq;

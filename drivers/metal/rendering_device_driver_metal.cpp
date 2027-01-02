@@ -3168,8 +3168,26 @@ bool RenderingDeviceDriverMetal::MDArgBufferArena::allocate(uint32_t p_size, Met
 	MutexLock lock(mutex);
 	LocalVector<FreeSlot> &fl = free_lists[bucket];
 	if (!fl.is_empty()) {
-		const FreeSlot slot = fl[fl.size() - 1];
-		fl.remove_at(fl.size() - 1);
+		// Pick the lowest-indexed chunk instead of LIFO so active argument
+		// buffers pack into lower chunks and upper 1 MiB chunks drain to
+		// live_count == 0 instead of pinning 8 MiB Metal heaps across switches.
+		uint32_t best_idx = fl.size() - 1;
+		uint32_t best_chunk = fl[best_idx].chunk_index;
+		if (best_chunk > 0) {
+			const uint32_t scan_limit = fl.size() > 64 ? fl.size() - 64 : 0;
+			for (uint32_t i = fl.size() - 1; i > scan_limit;) {
+				--i;
+				if (fl[i].chunk_index < best_chunk) {
+					best_chunk = fl[i].chunk_index;
+					best_idx = i;
+					if (best_chunk == 0) {
+						break;
+					}
+				}
+			}
+		}
+		const FreeSlot slot = fl[best_idx];
+		fl.remove_at_unordered(best_idx);
 		Chunk &c = chunks[slot.chunk_index];
 		DEV_ASSERT(c.buffer.buffer.get() != nullptr);
 		c.live_count++;
@@ -6661,6 +6679,11 @@ uint64_t RenderingDeviceDriverMetal::shader_trim_cached_ir() {
 void RenderingDeviceDriverMetal::pipeline_cache_wait_pending_tasks() {
 	_wait_archive_release_task();
 	_wait_compute_archive_flush_task();
+	if (_async_prewarm_group != nullptr) {
+		// Bounded drain of async Metal library prewarm tasks before iOS
+		// background suspend to avoid post-background Metal XPC calls.
+		dispatch_group_wait(_async_prewarm_group, dispatch_time(DISPATCH_TIME_NOW, 1000LL * NSEC_PER_MSEC));
+	}
 }
 
 #pragma mark - Rendering

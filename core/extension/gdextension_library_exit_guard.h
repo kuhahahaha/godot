@@ -1186,6 +1186,7 @@ private:
 	Error production_output_preparation_begin_row(ProductionOutputPin &, RenderingDevice &, uint32_t, uint32_t, uint32_t, uint64_t, ProductionOutputPreparationScope &, const ::RendererRD::ExternalPacketViewLease * = nullptr);
 	Error production_output_preparation_begin_internal(ProductionOutputPin &, RenderingDevice &, uint32_t, uint32_t, uint64_t, ProductionOutputPreparationScope &, uint32_t, const ::RendererRD::ExternalPacketViewLease *);
 	Error production_output_preparation_finish(ProductionOutputPreparationScope &);
+	bool production_output_preparation_abort_unmodified(ProductionOutputPreparationScope &);
 	void production_output_preparation_end(ProductionOutputPreparationScope &);
 	Error production_output_preparation_matches_locked(const ProductionOutputPreparationScope &, RenderingDevice &, ProductionRequest *&);
 	Error production_output_preparation_validate_locked(ProductionOutputPin &, RenderingDevice &, uint32_t, uint32_t, uint64_t, RID *&, ::RendererRD::ExternalPipelinePreparation *&, const ProductionOutputPreparationScope * = nullptr, uint32_t = UINT32_MAX, const ::RendererRD::ExternalPacketViewLease * = nullptr, bool = false);

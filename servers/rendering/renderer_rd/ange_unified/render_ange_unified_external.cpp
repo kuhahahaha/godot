@@ -1279,7 +1279,8 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 					// Never pass multi-attachment or MSAA framebuffers (such as main_fb subpass 0,
 					// 2-attachment reactive FB, or MSAA single_forward_fb) to CopyEffects half-res composite warmup.
 					RD::FramebufferFormatID composite_target_fb = RD::INVALID_FORMAT_ID;
-					if (last_external_separate_transparent_fb_format != RD::INVALID_FORMAT_ID) {
+					if (last_external_separate_transparent_fb_format != RD::INVALID_FORMAT_ID &&
+							rd->framebuffer_format_get_texture_samples(last_external_separate_transparent_fb_format, 0) == RD::TEXTURE_SAMPLES_1) {
 						composite_target_fb = last_external_separate_transparent_fb_format;
 					} else if (fallback_1x_composite_fb_format != RD::INVALID_FORMAT_ID) {
 						composite_target_fb = fallback_1x_composite_fb_format;

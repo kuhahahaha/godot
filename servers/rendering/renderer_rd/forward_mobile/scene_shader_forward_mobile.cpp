@@ -1059,7 +1059,7 @@ void SceneShaderForwardMobile::ShaderData::kick_shader_variant(ShaderVersion p_s
 		}
 	}
 	if (group >= 0) {
-		s->shader.version_enable_group(version, group);
+		s->shader.version_start_group_compile(version, group);
 	}
 }
 

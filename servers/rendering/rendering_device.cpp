@@ -21333,6 +21333,13 @@ bool RenderingDevice::release_transition_memory(bool p_flush_pipeline_cache, boo
 		did_work = true;
 	}
 
+	// Schedule an idle staging + driver memory-pressure trim on the next RT
+	// _begin_frame() so world transitions release idle Metal/Vulkan heap blocks,
+	// warm lazy libraries, and arg-buffer arena chunks promptly.
+	if (p_purge_compiler_heap || p_trim_cached_shader_ir || p_release_pipeline_cache_ram) {
+		request_memory_pressure_trim();
+	}
+
 	return did_work;
 #else
 	(void)p_flush_pipeline_cache;

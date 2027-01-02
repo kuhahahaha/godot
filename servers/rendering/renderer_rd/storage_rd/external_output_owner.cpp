@@ -353,7 +353,7 @@ Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uin
 	if (!next_lease_serial) {
 		return ERR_PARAMETER_RANGE_ERROR;
 	}
-	uint32_t selected = UINT32_MAX, free_view = UINT32_MAX;
+	uint32_t selected = UINT32_MAX, free_view = UINT32_MAX, idle_reclaim_view = UINT32_MAX;
 	for (uint32_t view = 0; view < config.max_views; ++view) {
 		if (!views[view].occupied) {
 			if (free_view == UINT32_MAX) {
@@ -395,10 +395,27 @@ Error ExternalOutputOwner::select_slot(const ExternalOutputRequest &request, uin
 			}
 
 			break;
+		} else if (idle_reclaim_view == UINT32_MAX && !views[view].closed && views[view].history_slot == UINT32_MAX) {
+			// On Mobile UMA (max_views = 1) or viewport-switch transitions, an
+			// occupied view whose slots are all EMPTY/RELEASED with zero retained
+			// storage/surfaces/pins and no history_slot may be cleanly reclaimed
+			// for the incoming view_tag instead of returning ERR_BUSY permanently.
+			const uint32_t begin = view * config.max_inflight;
+			bool all_idle = true;
+			for (uint32_t s = begin; s < begin + config.max_inflight; ++s) {
+				if ((slots[s].state != LeaseState::EMPTY && slots[s].state != LeaseState::RELEASED) ||
+						slots[s].storage || slots[s].surfaces || !slots[s].original_pin.is_empty()) {
+					all_idle = false;
+					break;
+				}
+			}
+			if (all_idle) {
+				idle_reclaim_view = view;
+			}
 		}
 	}
 	if (selected == UINT32_MAX) {
-		selected = free_view;
+		selected = (free_view != UINT32_MAX) ? free_view : idle_reclaim_view;
 	}
 	if (selected == UINT32_MAX) {
 		return ERR_BUSY;

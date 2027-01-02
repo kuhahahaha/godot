@@ -2825,12 +2825,31 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_v1(
 			new_entry->last_used_tick = ++rechecked_att->persistent_set_tick;
 			rechecked_att->persistent_set_push_live(new_entry);
 			production_persistent_set_index_deps_locked(*rechecked_att, *new_entry);
-			if (!rechecked_att->persistent_set_lookup.has(new_entry->key)) {
+			if (PersistentSetEntry **existing = rechecked_att->persistent_set_lookup.getptr(new_entry->key)) {
+				PersistentSetEntry *old_entry = *existing;
+				const RenderingDevice::UniformSet *old_us =
+						(old_entry && !old_entry->evicted && !old_entry->physical.use_closed.load(std::memory_order_relaxed))
+						? target_rd->uniform_set_owner.get_or_null(old_entry->rid)
+						: nullptr;
+				const bool old_live = old_us && old_us->driver_id &&
+						old_us->shared_textures_to_update.is_empty() &&
+						old_us->pending_clear_textures.is_empty();
+				if (!old_live) {
+					if (old_entry) {
+						rechecked_att->persistent_set_mark_evicted(old_entry);
+					} else {
+						rechecked_att->persistent_set_lookup.erase(new_entry->key);
+					}
+					rechecked_att->persistent_set_lookup.insert(new_entry->key, new_entry);
+					rechecked_att->persistent_set_lru_touch(new_entry);
+					production_persistent_sets_evict_lru_locked(*rechecked_att);
+				} else {
+					rechecked_att->persistent_set_mark_evicted(new_entry);
+				}
+			} else {
 				rechecked_att->persistent_set_lookup.insert(new_entry->key, new_entry);
 				rechecked_att->persistent_set_lru_touch(new_entry);
 				production_persistent_sets_evict_lru_locked(*rechecked_att);
-			} else {
-				rechecked_att->persistent_set_mark_evicted(new_entry);
 			}
 			if (!reverify_after_unlock()) {
 				return r_result->status;
@@ -4193,12 +4212,31 @@ GDExtensionDeviceSessionResultV1 Registry::production_wave_execute_batch_v1(
 				new_entry->last_used_tick = ++rechecked_att->persistent_set_tick;
 				rechecked_att->persistent_set_push_live(new_entry);
 				production_persistent_set_index_deps_locked(*rechecked_att, *new_entry);
-				if (!rechecked_att->persistent_set_lookup.has(new_entry->key)) {
+				if (PersistentSetEntry **existing = rechecked_att->persistent_set_lookup.getptr(new_entry->key)) {
+					PersistentSetEntry *old_entry = *existing;
+					const RenderingDevice::UniformSet *old_us =
+							(old_entry && !old_entry->evicted && !old_entry->physical.use_closed.load(std::memory_order_relaxed))
+							? target_rd->uniform_set_owner.get_or_null(old_entry->rid)
+							: nullptr;
+					const bool old_live = old_us && old_us->driver_id &&
+							old_us->shared_textures_to_update.is_empty() &&
+							old_us->pending_clear_textures.is_empty();
+					if (!old_live) {
+						if (old_entry) {
+							rechecked_att->persistent_set_mark_evicted(old_entry);
+						} else {
+							rechecked_att->persistent_set_lookup.erase(new_entry->key);
+						}
+						rechecked_att->persistent_set_lookup.insert(new_entry->key, new_entry);
+						rechecked_att->persistent_set_lru_touch(new_entry);
+						production_persistent_sets_evict_lru_locked(*rechecked_att);
+					} else {
+						rechecked_att->persistent_set_mark_evicted(new_entry);
+					}
+				} else {
 					rechecked_att->persistent_set_lookup.insert(new_entry->key, new_entry);
 					rechecked_att->persistent_set_lru_touch(new_entry);
 					production_persistent_sets_evict_lru_locked(*rechecked_att);
-				} else {
-					rechecked_att->persistent_set_mark_evicted(new_entry);
 				}
 				if (!reverify_after_unlock()) {
 					prepass_aborted = true;

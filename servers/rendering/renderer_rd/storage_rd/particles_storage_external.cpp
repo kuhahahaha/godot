@@ -2236,6 +2236,12 @@ Error ParticlesStorage::particles_external_prepare_pipeline(const ExternalSurfac
 			row.prep_fail_site = "transforms_set";
 		}
 	}
+	if (row.backend_error == ERR_BUSY &&
+			slot.original_registry->production_output_preparation_abort_unmodified(scope)) {
+		out = nullptr;
+		last_external_prep_fail_site = "busy_retry";
+		return ERR_BUSY;
+	}
 	row.finish_error = slot.original_registry->production_output_preparation_finish(scope);
 	if (row.finish_error != OK && !row.prep_fail_site) {
 		row.prep_fail_site = "finish";
