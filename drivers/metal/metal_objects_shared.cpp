@@ -1074,6 +1074,7 @@ public:
 	NS::SharedPtr<MTL::Library> acquire_library() override;
 	bool release_loaded_library() override;
 	bool is_library_loaded() const override;
+	bool is_library_load_settled() const override { return _loaded_atomic.load(std::memory_order_acquire); }
 	bool is_library_loading_or_loaded() const override { return _async_started.load(std::memory_order_acquire) || is_library_loaded(); }
 	uint32_t get_stored_source_bytes() const override;
 	bool is_lazy_library() const override { return true; }

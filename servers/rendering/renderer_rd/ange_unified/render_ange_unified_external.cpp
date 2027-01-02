@@ -990,6 +990,7 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 		}
 		return group < 0 || scene_shader.shader.version_is_group_compile_done(shader_data->version, group);
 	};
+	bool compiled_cold_pso = false;
 	auto warm_single_pass = [&](SceneShaderAngeUnified::ShaderVersion p_version, RendererRD::ExternalPacketPass p_pass, RD::FramebufferFormatID p_fb_format, uint32_t p_subpass, bool p_reverse_cull, bool p_half_res_add_zero_alpha = false) -> Error {
 		if (p_fb_format == RD::INVALID_FORMAT_ID) {
 			return ERR_UNAVAILABLE;
@@ -1011,6 +1012,13 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 		}
 		if (ready != OK || native_shader.is_null()) {
 			return ready == OK ? ERR_UNAVAILABLE : ready;
+		}
+		// On Metal (ShaderLoadStrategy::LAZY), kick off-thread MTLLibrary
+		// compilation and yield ERR_BUSY until vertex/fragment libraries finish
+		// loading so render_pipeline_create() never blocks RenderThread on
+		// synchronous MTLDevice::newLibrary().
+		if (!rd->shader_prewarm_rid_async(native_shader)) {
+			return ERR_BUSY;
 		}
 
 		RD::VertexFormatID vertex_format_id = 0;
@@ -1064,6 +1072,13 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 		if (warmed_external_pipelines.has(warm_key)) {
 			return OK;
 		}
+		// Cap cold render_pipeline_create() calls to at most 1 per warm invocation
+		// so multi-pass transparent specs (color + separate_transparent + reactive +
+		// half_res + shadow) spread smoothly across frames instead of stacking 4-5
+		// synchronous Metal/Vulkan PSO compiles in a single frame.
+		if (compiled_cold_pso) {
+			return ERR_BUSY;
+		}
 
 		const RD::TextureSamples samples = rd->framebuffer_format_get_texture_samples(key.framebuffer_format_id, 0);
 		const SceneShaderAngeUnified::ShaderData::NativePipelineValueState state =
@@ -1088,6 +1103,7 @@ Error RenderAngeUnified::warm_external_particle_render_pipeline(RID p_material, 
 			warmed_external_pipelines.clear();
 		}
 		warmed_external_pipelines.insert(warm_key);
+		compiled_cold_pso = true;
 		return OK;
 	};
 

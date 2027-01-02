@@ -1062,6 +1062,7 @@ public:
 	virtual NS::SharedPtr<MTL::Library> acquire_library();
 	virtual bool release_loaded_library() { return false; }
 	virtual bool is_library_loaded() const { return true; }
+	virtual bool is_library_load_settled() const { return is_library_loaded(); }
 	virtual bool is_library_loading_or_loaded() const { return is_library_loaded(); }
 	virtual uint32_t get_stored_source_bytes() const { return 0; }
 	virtual bool is_lazy_library() const { return false; }

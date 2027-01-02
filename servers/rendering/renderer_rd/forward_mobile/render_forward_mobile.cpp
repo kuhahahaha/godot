@@ -6735,6 +6735,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 	}
 
 	const bool transparent = shader_data->uses_alpha_pass();
+	bool compiled_cold_pso = false;
 	auto warm_single_pass = [&](SceneShaderForwardMobile::ShaderVersion p_version, RendererRD::ExternalPacketPass p_pass, RD::FramebufferFormatID p_fb_format, uint32_t p_subpass, bool p_reverse_cull, bool p_half_res_add_zero_alpha = false) -> Error {
 		if (p_fb_format == RD::INVALID_FORMAT_ID) {
 			return ERR_UNAVAILABLE;
@@ -6754,6 +6755,9 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		}
 		if (ready != OK || native_shader.is_null()) {
 			return ready == OK ? ERR_UNAVAILABLE : ready;
+		}
+		if (!rd->shader_prewarm_rid_async(native_shader)) {
+			return ERR_BUSY;
 		}
 
 		RD::VertexFormatID vertex_format_id = 0;
@@ -6807,6 +6811,9 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		if (warmed_external_pipelines.has(warm_key)) {
 			return OK;
 		}
+		if (compiled_cold_pso) {
+			return ERR_BUSY;
+		}
 
 		const RD::TextureSamples samples = rd->framebuffer_format_get_texture_samples(key.framebuffer_format_id, 0);
 		const SceneShaderForwardMobile::ShaderData::NativePipelineValueState state =
@@ -6831,6 +6838,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 			warmed_external_pipelines.clear();
 		}
 		warmed_external_pipelines.insert(warm_key);
+		compiled_cold_pso = true;
 		return OK;
 	};
 
@@ -6863,6 +6871,14 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 			? uint32_t(RendererRD::ExternalOutputConfig::PASS_TRANSPARENT)
 			: uint32_t(RendererRD::ExternalOutputConfig::PASS_OPAQUE);
 	Error first_error = OK;
+	bool any_busy = false;
+	auto record_pass_err = [&](Error p_err) {
+		if (p_err == ERR_BUSY) {
+			any_busy = true;
+		} else if (first_error == OK && p_err != OK) {
+			first_error = p_err;
+		}
+	};
 	if (effective_pass_mask & color_pass_bit) {
 		RD::FramebufferFormatID color_fb_format = transparent ? last_external_transparent_fb_format : last_external_opaque_fb_format;
 		uint32_t color_subpass = transparent ? last_external_transparent_subpass : 0u;
@@ -6893,7 +6909,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 		const RendererRD::ExternalPacketPass color_pass = transparent
 				? RendererRD::ExternalPacketPass::TRANSPARENT
 				: RendererRD::ExternalPacketPass::OPAQUE;
-		first_error = warm_single_pass(color_version, color_pass, color_fb_format, color_subpass, false);
+		record_pass_err(warm_single_pass(color_version, color_pass, color_fb_format, color_subpass, false));
 		if (transparent) {
 			// Also warm the non-merged transparent framebuffer format (use_post_pass=false, subpass=0)
 			// used when refraction/screen_texture or depth_texture disables merge_transparent_pass.
@@ -6916,7 +6932,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 					1);
 			if (unmerged_fb_format != RD::INVALID_FORMAT_ID &&
 					(unmerged_fb_format != color_fb_format || color_subpass != 0u)) {
-				(void)warm_single_pass(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS, color_pass, unmerged_fb_format, 0u, false);
+				record_pass_err(warm_single_pass(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS, color_pass, unmerged_fb_format, 0u, false));
 			}
 			// Warm the 1-sample RGBA16F + depth half-res alpha framebuffer format & CopyEffects
 			// pipelines for eligible volumetric transparent shaders so first half-res offload
@@ -6976,7 +6992,7 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 				half_attachments.push_back(half_depth);
 				const RD::FramebufferFormatID half_res_fb_format = rd->framebuffer_format_create(half_attachments);
 				if (half_res_fb_format != RD::INVALID_FORMAT_ID) {
-					(void)warm_single_pass(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS, color_pass, half_res_fb_format, 0u, false, true);
+					record_pass_err(warm_single_pass(SceneShaderForwardMobile::SHADER_VERSION_COLOR_PASS, color_pass, half_res_fb_format, 0u, false, true));
 				}
 			}
 		}
@@ -7001,19 +7017,16 @@ Error RenderForwardMobile::warm_external_particle_render_pipeline(RID p_material
 			shadow_fb_format = _get_shadow_atlas_framebuffer_format_for_pipeline(use_16_bits);
 		}
 		if (shadow_fb_format != RD::INVALID_FORMAT_ID) {
-			const Error shadow_err = warm_single_pass(
+			record_pass_err(warm_single_pass(
 					SceneShaderForwardMobile::SHADER_VERSION_SHADOW_PASS,
 					RendererRD::ExternalPacketPass::SHADOW,
 					shadow_fb_format,
 					0u,
-					true);
-			if (first_error == OK && shadow_err != OK) {
-				first_error = shadow_err;
-			}
+					true));
 		}
 	}
 
-	return first_error;
+	return any_busy ? ERR_BUSY : first_error;
 }
 
 Error RenderForwardMobile::kick_external_particle_render_pipeline_shaders(RID p_material, RID p_mesh, uint32_t p_surface, RendererRD::ExternalOutputConfig::Profile p_profile, uint32_t p_pass_mask) {

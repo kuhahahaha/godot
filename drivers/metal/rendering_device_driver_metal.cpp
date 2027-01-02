@@ -2405,12 +2405,12 @@ bool RenderingDeviceDriverMetal::shader_prewarm_libraries_async(ShaderID p_shade
 	// lib_a (vertex) prewarm active and leaving all_loaded accurate.
 	const bool skip_frag_prewarm = is_render && shader->uses_framebuffer_fetch;
 	bool all_loaded = true;
-	if (lib_a && !lib_a->is_library_loaded()) {
+	if (lib_a && !lib_a->is_library_load_settled()) {
 		lib_a->start_async_compile(_async_prewarm_group);
 		_track_warm_lazy_library(lib_a, is_render);
 		all_loaded = false;
 	}
-	if (!skip_frag_prewarm && lib_b && !lib_b->is_library_loaded()) {
+	if (!skip_frag_prewarm && lib_b && !lib_b->is_library_load_settled()) {
 		lib_b->start_async_compile(_async_prewarm_group);
 		_track_warm_lazy_library(lib_b, is_render);
 		all_loaded = false;
